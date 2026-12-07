@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use otherdesk_platform::{
-    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, Rate, ScreenArea, Screens, VideoCodec,
-    VideoFormat, VideoOptions, Viewer, video_size,
+    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, PointerShape, Rate, ScreenArea, Screens,
+    VideoCodec, VideoFormat, VideoOptions, Viewer, video_size,
 };
 use otherdesk_proto::{
     Message, PROTOCOL_VERSION, ScreenUpdate, StreamQuality, read_message, read_update, write_message, write_update,
@@ -42,6 +42,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// they are shown skips the pictures in between instead. The watcher
 /// picks how many, from 1 to this.
 const MOST_IN_FLIGHT: u8 = 3;
+/// While the watcher moved the pointer this recently and the real one
+/// doesn't follow, it keeps a pointer of its own showing: it must never
+/// be left without one.
+const MOVING: Duration = Duration::from_millis(600);
 /// How many of the watcher's latest pointer positions count as its own.
 const POINTER_TRAIL: usize = 8;
 /// How often thumbnails of the monitors are taken while the watcher asks.
@@ -103,6 +107,11 @@ struct FromWatcher {
     shown: AtomicU64,
     /// Where the watcher put the pointer lately, latest last.
     pointer: Mutex<VecDeque<(u16, u16)>>,
+    /// When the watcher last moved the pointer.
+    moved_at: Mutex<Option<Instant>>,
+    /// When Windows last refused the watcher's input (a program running
+    /// as administrator in front, say).
+    refused_at: Mutex<Option<Instant>>,
     /// The monitor the watcher asked to see, until it shows.
     monitor: Mutex<Option<usize>>,
     /// Where the monitor showing is, for the pointer to land on it.
@@ -183,6 +192,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                                 trail.pop_front();
                             }
                             trail.push_back((x, y));
+                            *from.moved_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                         }
                         if let Some(injector) = &mut injector {
                             let now = *from.area.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,7 +202,9 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                             }
                             // Refused now and then (a UAC prompt in front):
                             // the next event tries again.
-                            let _ = injector.inject(&event);
+                            if injector.inject(&event).is_err() {
+                                *from.refused_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                            }
                         }
                     }
                     _ => {}
@@ -279,7 +291,18 @@ fn stream(
             told = status;
             last_sent = Instant::now();
         }
-        let stand_in = capture.stand_in_pointer();
+        let recent = |at: &Mutex<Option<Instant>>| {
+            at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < MOVING)
+        };
+        let stand_in = match capture.stand_in_pointer() {
+            // The watcher is moving the pointer and the real one isn't
+            // following (Windows refused the input, or the pointer is
+            // hidden): it keeps its own, showing why when it can.
+            None if recent(&from.moved_at) && !capture.pointer_follows() => {
+                Some(if recent(&from.refused_at) { PointerShape::NotAllowed } else { PointerShape::Arrow })
+            }
+            shape => shape,
+        };
         if pointer_told != Some(stand_in) {
             write_update(out, &ScreenUpdate::Pointer(stand_in))?;
             pointer_told = Some(stand_in);

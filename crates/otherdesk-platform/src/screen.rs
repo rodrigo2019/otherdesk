@@ -98,6 +98,11 @@ pub trait Capture: Send {
     fn stand_in_pointer(&self) -> Option<PointerShape> {
         None
     }
+    /// Whether the real pointer shows where the watcher put it lately (so
+    /// it sees its moves take effect, in the picture or stood in for).
+    fn pointer_follows(&self) -> bool {
+        true
+    }
     /// This computer's monitors, in the order [`Screens::capture`] numbers
     /// them; empty if it can't tell.
     fn monitors(&self) -> Vec<Monitor> {

@@ -54,6 +54,8 @@ pub(crate) struct DesktopCapture {
     put_at: Vec<(u16, u16)>,
     /// The pointer the watcher shows, while it is left out of the picture.
     stand_in: Option<PointerShape>,
+    /// The real pointer shows where the watcher put it.
+    follows: bool,
     hotspot: Option<(HCURSOR, POINT)>,
     retry_at: Option<Instant>,
     /// Every monitor, and which of them this captures.
@@ -128,6 +130,7 @@ impl DesktopCapture {
                 pointer: None,
                 put_at: Vec::new(),
                 stand_in: None,
+                follows: true,
                 hotspot: None,
                 retry_at: None,
                 monitors,
@@ -311,6 +314,7 @@ impl Capture for DesktopCapture {
         let pointer = self.current_pointer();
         // Where the watcher put it, with a shape it has too: it shows its
         // own there, so leave it out.
+        self.follows = pointer.is_some_and(|(_, at)| self.put_there(at));
         self.stand_in = pointer.and_then(|(cursor, at)| self.put_there(at).then(|| shape_of(cursor)).flatten());
         let pointer = if self.stand_in.is_some() { None } else { pointer };
         if !desktop_changed && pointer == self.pointer {
@@ -327,6 +331,10 @@ impl Capture for DesktopCapture {
 
     fn stand_in_pointer(&self) -> Option<PointerShape> {
         self.stand_in
+    }
+
+    fn pointer_follows(&self) -> bool {
+        self.follows
     }
 
     fn monitors(&self) -> Vec<Monitor> {
