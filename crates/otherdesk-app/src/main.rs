@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use otherdesk_core::{
-    ClipboardActivity, Computer, Copied, DeviceId, Event, Me, Node, NodeConfig, PairingCode, Settings, Snapshot, Status,
+    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, Event, Me, Node, NodeConfig, PairingCode,
+    Settings, Snapshot, Status,
 };
 use rune::tok::{self, radius, space, type_};
 use rune::{
@@ -110,6 +111,7 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         "None yet. Pair with a computer on this network below.",
     ));
     page = page.child(clipboard_section(net, t, dark));
+    page = page.child(screen_section(net, t, dark));
 
     let nearby: Vec<El> = net
         .computers
@@ -181,7 +183,7 @@ fn clipboard_section(net: &Snapshot, t: tok::Theme, dark: bool) -> El {
         rows.push(line("clipboard/off", "This computer's clipboard can't be shared.".into(), t.text_secondary));
         return section("clipboard", "Clipboard", t, rows, "");
     }
-    let settings = net.settings;
+    let settings = &net.settings;
     rows.push(line(
         "clipboard/how",
         if settings.share_files {
@@ -237,6 +239,107 @@ fn clipboard_section(net: &Snapshot, t: tok::Theme, dark: bool) -> El {
         );
     }
     section("clipboard", "Clipboard", t, rows, "")
+}
+
+/// Sharing this screen, and which virtual desktop shows which computer.
+fn screen_section(net: &Snapshot, t: tok::Theme, dark: bool) -> El {
+    let line = |key: &'static str, s: String, color| text(s).key(key).w_full().wrap().font(type_::BODY).color(color);
+    let mut rows = Vec::new();
+    let shared = net.settings.share_screen;
+    rows.push(setting_row(
+        "screen",
+        "Let paired computers see this screen",
+        t,
+        vec![button("screen/toggle", if shared { "On" } else { "Off" }, shared, t, dark, move |s, _| {
+            s.with_node(|n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))
+        })],
+    ));
+    if !net.watched_by.is_empty() {
+        rows.push(line("screen/watched", format!("Seen now by {}", net.watched_by.join(", ")), tok::accent(4, dark)));
+    }
+
+    if net.desktops.is_empty() {
+        rows.push(line(
+            "desktops/none",
+            "Virtual desktops aren't available on this computer.".into(),
+            t.text_secondary,
+        ));
+        return section("screen", "Screen", t, rows, "");
+    }
+    let paired: Vec<&Computer> = net.computers.iter().filter(|c| c.status.is_paired()).collect();
+    if net.can_make_desktops {
+        if paired.is_empty() {
+            return section("screen", "Screen", t, rows, "");
+        }
+        rows.push(line(
+            "desktops/how",
+            "Give a paired computer a desktop of its own, then switch to it with Ctrl+Win+→ to see its screen.".into(),
+            t.text_secondary,
+        ));
+        for c in &paired {
+            let computer = c.id;
+            let key = computer.to_hex();
+            let (detail, action) = match net.desktops.iter().find(|d| d.computer == Some(computer)) {
+                Some(d) => {
+                    let id = d.id.clone();
+                    let detail = if d.current {
+                        "Its desktop is showing".to_owned()
+                    } else {
+                        format!("On desktop \"{}\"", d.name)
+                    };
+                    (
+                        detail,
+                        button(&format!("desktop/remove/{key}"), "Remove desktop", false, t, dark, move |s, _| {
+                            s.with_node(|n| n.remove_desktop(&id))
+                        }),
+                    )
+                }
+                None => (
+                    "No desktop yet".to_owned(),
+                    button(&format!("desktop/make/{key}"), "Make a desktop", true, t, dark, move |s, _| {
+                        s.with_node(|n| n.make_desktop(computer).map(|_| ()))
+                    }),
+                ),
+            };
+            rows.push(computer_row(c, t, text(detail).font(type_::BODY).color(t.text_secondary), action));
+        }
+        return section("screen", "Screen", t, rows, "");
+    }
+
+    // This Windows doesn't let us make desktops: people make them and pick
+    // which computer each shows.
+    rows.push(line(
+        "desktops/how",
+        "Pick a desktop to show another computer's screen. Make a new desktop with Ctrl+Win+D and name it in Task View (Win+Tab)."
+            .into(),
+        t.text_secondary,
+    ));
+    for d in &net.desktops {
+        let mut choices = row().gap(space::S2).wrap();
+        let id = d.id.clone();
+        choices =
+            choices.child(button(&format!("desktop/{}/none", d.id.0), "Normal", d.computer.is_none(), t, dark, {
+                let id = id.clone();
+                move |s, _| s.with_node(|n| n.set_desktop(&id, None))
+            }));
+        for c in &paired {
+            let (id, computer) = (id.clone(), c.id);
+            let key = format!("desktop/{}/{}", d.id.0, computer.to_hex());
+            choices = choices.child(button(&key, &c.name, d.computer == Some(computer), t, dark, move |s, _| {
+                s.with_node(|n| n.set_desktop(&id, Some(computer)))
+            }));
+        }
+        let name = if d.current { format!("{} (you're on it)", d.name) } else { d.name.clone() };
+        rows.push(
+            col()
+                .key(format!("desktop/{}", d.id.0))
+                .w_full()
+                .gap(space::S2)
+                .child(text(name).font(type_::LABEL).color(t.text))
+                .child(choices),
+        );
+    }
+    section("screen", "Screen", t, rows, "")
 }
 
 fn setting_row(key: &'static str, label: &'static str, t: tok::Theme, controls: Vec<El>) -> El {
@@ -317,7 +420,7 @@ fn field(key: &'static str, label: &'static str, value: String, t: tok::Theme) -
 
 fn button(
     key: &str,
-    label: &'static str,
+    label: &str,
     primary: bool,
     t: tok::Theme,
     dark: bool,
@@ -327,7 +430,7 @@ fn button(
     let mut b = row()
         .key(key.to_owned())
         .role("button")
-        .label(label)
+        .label(label.to_owned())
         .focusable(true)
         .h(28.0)
         .px(space::S3)
@@ -335,7 +438,7 @@ fn button(
         .radius(radius::MD)
         .fill(fill)
         .on_press_tx(on_press)
-        .child(text(label).font(type_::LABEL).color(ink));
+        .child(text(label.to_owned()).font(type_::LABEL).color(ink));
     if !primary {
         b = b.border(1.0, t.card_border);
     }
@@ -464,7 +567,15 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
 }
 
 fn scene_empty(s: &mut Ui) {
-    s.net = Some(Snapshot { me: sample_me(), computers: vec![], clipboard: None, settings: Settings::default() });
+    s.net = Some(Snapshot {
+        me: sample_me(),
+        computers: vec![],
+        clipboard: None,
+        settings: Settings::default(),
+        watched_by: vec![],
+        desktops: vec![],
+        can_make_desktops: true,
+    });
 }
 
 fn scene_computers(s: &mut Ui) {
@@ -483,7 +594,18 @@ fn scene_computers(s: &mut Ui) {
             refused: None,
             at: Instant::now(),
         }),
-        settings: Settings { share_files: true, max_files_bytes: Some(1 << 30) },
+        settings: Settings { share_files: true, max_files_bytes: Some(1 << 30), ..Settings::default() },
+        watched_by: vec!["LAPTOP".into()],
+        desktops: vec![
+            DesktopView { id: DesktopId("{1}".into()), name: "Desktop 1".into(), current: true, computer: None },
+            DesktopView {
+                id: DesktopId("{2}".into()),
+                name: "LAPTOP".into(),
+                current: false,
+                computer: Some(DeviceId([0x51; 32])),
+            },
+        ],
+        can_make_desktops: true,
     });
 }
 

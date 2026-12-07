@@ -56,7 +56,7 @@ macro_rules! trace {
     };
 }
 
-fn trace_line(line: String) {
+pub(crate) fn trace_line(line: String) {
     use std::io::Write;
     let Some(to) = std::env::var_os("OTHERDESK_TRACE") else { return };
     let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();

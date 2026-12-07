@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "otherdesk-platform"
 description = "OS integration for Otherdesk: clipboard, input and virtual desktops."
 version.workspace = true
@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 otherdesk-proto.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -60,6 +60,205 @@ pub enum Message {
     /// The receiver's desktop was entered (`true`) or left (`false`) on the
     /// sender, so the receiver should start or stop taking remote input.
     Focus(bool),
+    /// Instead of `Hello`, on a connection of its own: show me your screen.
+    /// The answer is `Hello`, then `ScreenStart` and a stream of
+    /// [`ScreenUpdate`]s until the connection closes, or `ScreenError`.
+    /// `width` by `height` is the most the watcher shows (its screen, in
+    /// pixels): bigger pictures are made smaller before they are sent.
+    Watch {
+        width: u16,
+        height: u16,
+    },
+    /// The screen stream starts after this frame.
+    ScreenStart,
+    /// The screen can't be shown, and why.
+    ScreenError(String),
+    /// From the computer watching: the next picture should decode on its
+    /// own (the decoder lost track).
+    Keyframe,
+    /// From the computer watching: one more picture arrived and was
+    /// decoded. The screen's side keeps only a few pictures unanswered, so
+    /// a slow network or decoder drops pictures rather than lagging behind.
+    Shown,
+    /// From the computer watching: show this monitor (an index into the
+    /// last [`ScreenUpdate::Monitors`]).
+    ShowMonitor(u8),
+}
+
+/// One item of a screen stream: binary, not JSON, since it is most of what
+/// goes over the network while someone watches.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScreenUpdate {
+    /// Compressed video (H.264, Annex B) for a `width` by `height` picture;
+    /// `keyframe` when it decodes without the pictures before it.
+    Video { width: u16, height: u16, keyframe: bool, data: Vec<u8> },
+    /// Why there is no picture for now ("the screen is locked"); empty when
+    /// pictures resume.
+    Status(String),
+    /// Nothing new: sent now and then so a quiet screen still shows the
+    /// connection is alive.
+    Idle,
+    /// The pointer the watcher shows over the picture, standing in for the
+    /// real one so it moves without the video's delay; `None` when the
+    /// real one is in the picture (someone there moves it, or it has a
+    /// shape of the program's own) or hidden.
+    Pointer(Option<PointerShape>),
+    /// The monitors there are, left to right, and which one is showing.
+    Monitors { showing: u8, monitors: Vec<Monitor> },
+}
+
+/// One of a computer's monitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitor {
+    pub width: u16,
+    pub height: u16,
+    /// The main one, where the taskbar's clock is.
+    pub primary: bool,
+}
+
+/// The standard pointer shapes, as every system has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PointerShape {
+    Arrow,
+    Text,
+    Hand,
+    Wait,
+    /// An arrow with a small hourglass: busy, but still usable.
+    Busy,
+    Cross,
+    ResizeUpDown,
+    ResizeLeftRight,
+    /// Top-left to bottom-right.
+    ResizeDiagonal,
+    /// Top-right to bottom-left.
+    ResizeOtherDiagonal,
+    Move,
+    NotAllowed,
+    Help,
+}
+
+impl PointerShape {
+    const ALL: [PointerShape; 13] = [
+        PointerShape::Arrow,
+        PointerShape::Text,
+        PointerShape::Hand,
+        PointerShape::Wait,
+        PointerShape::Busy,
+        PointerShape::Cross,
+        PointerShape::ResizeUpDown,
+        PointerShape::ResizeLeftRight,
+        PointerShape::ResizeDiagonal,
+        PointerShape::ResizeOtherDiagonal,
+        PointerShape::Move,
+        PointerShape::NotAllowed,
+        PointerShape::Help,
+    ];
+
+    fn code(self) -> u8 {
+        Self::ALL.iter().position(|s| *s == self).expect("listed") as u8 + 1
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(code).checked_sub(1)?).copied()
+    }
+}
+
+const UPDATE_VIDEO: u8 = 1;
+const UPDATE_KEYFRAME: u8 = 2;
+const UPDATE_STATUS: u8 = 3;
+const UPDATE_IDLE: u8 = 4;
+const UPDATE_POINTER: u8 = 5;
+const UPDATE_MONITORS: u8 = 6;
+
+/// Writes a [`ScreenUpdate`]: a 4-byte length, a kind byte, then for video
+/// a 2-byte width and height and the data, for status UTF-8 text.
+pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Result<(), ProtoError> {
+    let mut head = Vec::with_capacity(9);
+    let list;
+    let body: &[u8] = match update {
+        ScreenUpdate::Monitors { showing, monitors } => {
+            let count = u8::try_from(monitors.len()).map_err(|_| ProtoError::TooLarge(monitors.len()))?;
+            head.extend([UPDATE_MONITORS, *showing, count]);
+            list = monitors
+                .iter()
+                .flat_map(|m| {
+                    let mut b = [0u8; 5];
+                    b[..2].copy_from_slice(&m.width.to_be_bytes());
+                    b[2..4].copy_from_slice(&m.height.to_be_bytes());
+                    b[4] = u8::from(m.primary);
+                    b
+                })
+                .collect::<Vec<u8>>();
+            &list
+        }
+        ScreenUpdate::Video { width, height, keyframe, data } => {
+            head.push(if *keyframe { UPDATE_KEYFRAME } else { UPDATE_VIDEO });
+            head.extend_from_slice(&width.to_be_bytes());
+            head.extend_from_slice(&height.to_be_bytes());
+            data
+        }
+        ScreenUpdate::Status(text) => {
+            head.push(UPDATE_STATUS);
+            text.as_bytes()
+        }
+        ScreenUpdate::Idle => {
+            head.push(UPDATE_IDLE);
+            &[]
+        }
+        ScreenUpdate::Pointer(shape) => {
+            head.extend([UPDATE_POINTER, shape.map_or(0, PointerShape::code)]);
+            &[]
+        }
+    };
+    let len = head.len() + body.len();
+    if len > MAX_FRAME_BYTES {
+        return Err(ProtoError::TooLarge(len));
+    }
+    w.write_all(&(len as u32).to_be_bytes())?;
+    w.write_all(&head)?;
+    w.write_all(body)?;
+    w.flush()?;
+    Ok(())
+}
+
+pub fn read_update<R: Read + ?Sized>(r: &mut R) -> Result<ScreenUpdate, ProtoError> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(ProtoError::TooLarge(len));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    let bad = || ProtoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed screen update"));
+    match body.first().copied() {
+        Some(kind @ (UPDATE_VIDEO | UPDATE_KEYFRAME)) if body.len() >= 5 => Ok(ScreenUpdate::Video {
+            width: u16::from_be_bytes([body[1], body[2]]),
+            height: u16::from_be_bytes([body[3], body[4]]),
+            keyframe: kind == UPDATE_KEYFRAME,
+            data: body.split_off(5),
+        }),
+        Some(UPDATE_STATUS) => String::from_utf8(body.split_off(1)).map(ScreenUpdate::Status).map_err(|_| bad()),
+        Some(UPDATE_IDLE) => Ok(ScreenUpdate::Idle),
+        Some(UPDATE_MONITORS) if body.len() >= 3 && body.len() == 3 + usize::from(body[2]) * 5 => {
+            let monitors = body[3..]
+                .as_chunks::<5>()
+                .0
+                .iter()
+                .map(|m| Monitor {
+                    width: u16::from_be_bytes([m[0], m[1]]),
+                    height: u16::from_be_bytes([m[2], m[3]]),
+                    primary: m[4] != 0,
+                })
+                .collect();
+            Ok(ScreenUpdate::Monitors { showing: body[1], monitors })
+        }
+        Some(UPDATE_POINTER) if body.len() == 2 => match body[1] {
+            0 => Ok(ScreenUpdate::Pointer(None)),
+            code => PointerShape::from_code(code).map(|s| ScreenUpdate::Pointer(Some(s))).ok_or_else(bad),
+        },
+        _ => Err(bad()),
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -132,18 +331,25 @@ pub enum MouseButton {
     Forward,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
     /// Relative pointer motion, in pixels.
     MouseMove {
         dx: i32,
         dy: i32,
     },
+    /// The pointer to a spot on the screen being shown: 0 is the left or
+    /// top edge, 65535 the right or bottom one.
+    MouseTo {
+        x: u16,
+        y: u16,
+    },
     MouseButton {
         button: MouseButton,
         pressed: bool,
     },
-    /// Wheel motion, in notches (120 units per notch on Windows).
+    /// Wheel motion, in Windows' units: 120 a notch, less on smooth wheels
+    /// and touchpads. Positive `dy` scrolls up, positive `dx` right.
     Wheel {
         dx: i32,
         dy: i32,
@@ -153,6 +359,10 @@ pub enum InputEvent {
         usage: u32,
         pressed: bool,
     },
+    /// Text typed with the sender's keyboard layout, so it comes out as
+    /// typed whatever layout the receiver uses. Keys that type nothing, and
+    /// shortcuts, still go as [`InputEvent::Key`].
+    Text(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -219,7 +429,7 @@ mod tests {
             Message::Hello { version: PROTOCOL_VERSION, name: "desk-a".into(), trusted: false, port: 47_480 },
             Message::PairConfirm,
             Message::Ping,
-            Message::Clipboard(ClipboardContent::Text("olá, outro desktop".into())),
+            Message::Clipboard(ClipboardContent::Text("olÃ¡, outro desktop".into())),
             Message::Clipboard(ClipboardContent::Image { width: 2, height: 1, png: vec![0, 1, 2, 254, 255] }),
             Message::Clipboard(ClipboardContent::Files {
                 offer: 7,
@@ -232,8 +442,16 @@ mod tests {
             Message::FileStart { len: 40 << 30 },
             Message::FileError("gone".into()),
             Message::Input(InputEvent::MouseMove { dx: -3, dy: 7 }),
+            Message::Input(InputEvent::MouseTo { x: 0, y: 65535 }),
             Message::Input(InputEvent::Key { usage: 0x04, pressed: true }),
+            Message::Input(InputEvent::Text("Ã§~Ã£".into())),
             Message::Focus(true),
+            Message::Watch { width: 1920, height: 1080 },
+            Message::ScreenStart,
+            Message::ScreenError("off".into()),
+            Message::Keyframe,
+            Message::Shown,
+            Message::ShowMonitor(1),
         ];
         let mut wire = Vec::new();
         for m in &messages {
@@ -244,6 +462,35 @@ mod tests {
             assert_eq!(&read_message(&mut reader).unwrap(), m);
         }
         assert!(read_message(&mut reader).unwrap_err().is_disconnect());
+    }
+
+    #[test]
+    fn screen_updates_survive_a_round_trip() {
+        let updates = [
+            ScreenUpdate::Video { width: 1920, height: 1080, keyframe: true, data: vec![0, 0, 1, 0x65, 9] },
+            ScreenUpdate::Video { width: 2, height: 2, keyframe: false, data: vec![] },
+            ScreenUpdate::Status("a tela estÃ¡ bloqueada".into()),
+            ScreenUpdate::Idle,
+            ScreenUpdate::Pointer(None),
+            ScreenUpdate::Pointer(Some(PointerShape::Arrow)),
+            ScreenUpdate::Pointer(Some(PointerShape::Help)),
+            ScreenUpdate::Monitors {
+                showing: 1,
+                monitors: vec![
+                    Monitor { width: 1920, height: 1080, primary: false },
+                    Monitor { width: 2880, height: 1800, primary: true },
+                ],
+            },
+            ScreenUpdate::Monitors { showing: 0, monitors: vec![] },
+        ];
+        let mut wire = Vec::new();
+        for u in &updates {
+            write_update(&mut wire, u).unwrap();
+        }
+        let mut reader = wire.as_slice();
+        for u in &updates {
+            assert_eq!(&read_update(&mut reader).unwrap(), u);
+        }
     }
 
     #[test]

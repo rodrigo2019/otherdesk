@@ -11,6 +11,7 @@ pub mod discovery;
 mod files;
 pub mod identity;
 pub mod node;
+mod screen;
 pub mod secure;
 mod settings;
 mod store;
@@ -19,7 +20,8 @@ use std::path::PathBuf;
 
 pub use clipboard::{Copied, human_bytes};
 pub use identity::{DeviceId, computer_name, default_home};
-pub use node::{ClipboardActivity, Computer, Event, Me, Node, NodeConfig, Snapshot, Status};
+pub use node::{ClipboardActivity, Computer, DesktopView, Event, Me, Node, NodeConfig, Snapshot, Status};
+pub use otherdesk_platform::DesktopId;
 pub use secure::PairingCode;
 pub use settings::Settings;
 
@@ -37,6 +39,8 @@ pub enum Error {
     Proto(#[from] otherdesk_proto::ProtoError),
     #[error("{0}")]
     Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Platform(#[from] otherdesk_platform::PlatformError),
     #[error("handshake failed: {0}")]
     Handshake(&'static str),
     #[error("{} is damaged; delete it to start over", .0.display())]

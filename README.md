@@ -3,15 +3,15 @@
 **Turn a virtual desktop into another computer.**
 
 Create a new virtual desktop, bind it to a second machine on your network, and
-switching to that desktop (`Ctrl+Win+→` on Windows) hands your mouse, keyboard
-and clipboard to that machine. Switch back and you are on your own computer
-again. No extra window, no remote screen: the other computer's own monitor
-shows it, and your desktop switcher becomes the KVM.
+switching to that desktop (`Ctrl+Win+→` on Windows) shows that machine's
+screen, full size, and will hand it your mouse and keyboard. Switch back and
+you are on your own computer again: your desktop switcher becomes the KVM, and
+the clipboard is shared between them.
 
 > **Status: early development.** Computers running Otherdesk find each other
-> on the local network, pair over an encrypted connection and share the
-> clipboard: text, images, files and folders. Input and desktop switching are
-> not implemented yet.
+> on the local network, pair over an encrypted connection, share the
+> clipboard (text, images, files and folders) and show a paired computer's
+> screen on a virtual desktop, with your mouse and keyboard working on it.
 > See the [roadmap](#roadmap).
 
 ## Try it
@@ -77,6 +77,59 @@ computer's settings cover what it sends and what it accepts, in
 `settings.json` next to `paired.json`. With `OTHERDESK_TRACE` set to a file
 path, Otherdesk logs there what Explorer asks for while pasting.
 
+## Another computer's screen on a virtual desktop
+
+In the **Screen** section of Otherdesk's window, press **Make a desktop** next
+to a paired computer: Otherdesk adds a virtual desktop named after it, and
+**Remove desktop** takes it away again. Windows has no public API for that, so
+Otherdesk uses Explorer's internal one, whose layout we read from the
+marshaling proxy Windows ships for it (`actxprxy.dll`); it is known for
+Windows 11 23H2 and 24H2 and later. On other versions, make a desktop with
+`Ctrl+Win+D`, name it in Task View (`Win+Tab`), and pick which computer it
+shows in the same section. From then on that desktop holds a
+full-screen window with the other computer's screen, live; it streams while
+the desktop shows and for 30 seconds after you switch away, so switching back
+is instant. The video is H.264, made by the graphics card when it can, and
+travels over the same encrypted connections as everything else. A screen
+bigger than the one showing it is sent at that screen's size (a 2880×1800
+notebook as 1728×1080 on a Full HD screen), since more pixels only add
+delay. At most two pictures are on their way at once: when the network
+or the other computer falls behind, pictures are skipped rather than
+showing ever later.
+
+On that desktop your mouse and keyboard work the other computer: the
+pointer goes where it points in the picture, and what you type comes out
+as on your keyboard: text is made with this computer's layout (accents,
+AltGr and all) and arrives as characters, so a Brazilian ABNT2 keyboard
+types `ç` and `á` on a computer set to US English, whose own keyboard keeps
+its layout. Shortcuts (with Ctrl, Alt or Win) and keys that type nothing
+(Enter, arrows, F1…) travel as physical keys. While the
+window is in front it takes every key, so no shortcut acts here: Alt+Tab,
+the Windows key and the rest all go to the other computer. The way out is
+switching desktops, with `Ctrl+Win+←/→` or a four-finger swipe on the
+touchpad, and leaving lets go of every key and button on the other side.
+Only `Win+L` and `Ctrl+Alt+Del` are kept by Windows for itself. The pointer over the picture is
+your own, with the shape the other computer's has (arrow, text, hand,
+resize…), so it moves without the video's delay; the real one is left out
+of the picture while it is where you put it, and shows in it when someone
+moves it over there or a program gives it a shape of its own. Windows
+doesn't let this reach the
+other computer's lock screen, UAC prompts or programs running as
+administrator, unless Otherdesk runs as administrator there.
+
+The main monitor of the other computer shows first. When it has more than
+one, a small tab sits at the top middle of the window: point at it and it
+opens into a button for each monitor (its number and size, a star on the
+main one); click one to see it instead. The pointer and clicks then land on
+that monitor.
+
+Each computer decides whether paired computers may see its screen (the switch
+at the top of the Screen section; CLI: `screen on|off`) and shows who is
+watching. Nothing can be seen while the other computer is locked or showing a
+UAC prompt: the window says so. CLI: `desktops` lists the desktops,
+`desktop new 1` makes one for computer 1, `desktop 2 1` makes desktop 2 show
+computer 1, `desktop 2 none` undoes it and `desktop 2 remove` removes it.
+
 ## Roadmap
 
 - [x] Peer protocol: framed messages, handshake with protocol version
@@ -86,9 +139,13 @@ path, Otherdesk logs there what Explorer asks for while pasting.
 - [x] Shared clipboard: text and images (Windows)
 - [x] Shared clipboard: files and folders of any size, sent when pasted, with an optional size limit (Windows)
 - [ ] Trust computers signed in to the same Microsoft account without a code
-- [ ] Windows: detect virtual desktop switches
-- [ ] Bind a virtual desktop to a peer
-- [ ] Capture mouse and keyboard while a bound desktop is active, replay them on the peer
+- [x] Windows: detect virtual desktop switches
+- [x] Bind a virtual desktop to a peer
+- [x] Show the peer's screen on its desktop (Windows)
+- [x] Mouse and keyboard on the peer's screen (Windows)
+- [x] Pick which of the other computer's monitors to see
+- [ ] Adapt video quality to the network
+- [ ] Sound; the lock screen and UAC prompts (needs a service)
 - [ ] Linux and macOS
 
 ## How it is built
@@ -97,9 +154,9 @@ path, Otherdesk logs there what Explorer asks for while pasting.
 |---|---|
 | [`otherdesk-app`](crates/otherdesk-app) | Tray icon and settings window, built with [Rune](https://github.com/anomalyco/rune) |
 | [`otherdesk`](crates/otherdesk) | The same without a window: `otherdesk run` |
-| [`otherdesk-core`](crates/otherdesk-core) | The engine: identity, encrypted connections, discovery, pairing, clipboard sharing |
+| [`otherdesk-core`](crates/otherdesk-core) | The engine: identity, encrypted connections, discovery, pairing, clipboard and screen sharing |
 | [`otherdesk-proto`](crates/otherdesk-proto) | Messages peers exchange, and how they are framed on the wire |
-| [`otherdesk-platform`](crates/otherdesk-platform) | What Otherdesk needs from the OS: clipboard (done for Windows), input, virtual desktops |
+| [`otherdesk-platform`](crates/otherdesk-platform) | What Otherdesk needs from the OS: clipboard, screen capture and video, virtual desktops (done for Windows), input |
 
 Only `otherdesk-app` depends on Rune. Rune is pre-release and pinned to one
 revision in the root `Cargo.toml`; to bump it, change that revision everywhere

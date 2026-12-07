@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use otherdesk_platform::{Clipboard, FileSource};
+use otherdesk_platform::{Clipboard, DesktopEditor, DesktopId, Desktops, FileSource, Screens};
 use otherdesk_proto::{
     DEFAULT_PORT, Message, PROTOCOL_VERSION, encode_frame, read_message, write_frame, write_message,
 };
@@ -23,11 +23,11 @@ use crate::settings::Settings;
 use crate::store::PairedStore;
 use crate::{Error, Result};
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_EVERY: Duration = Duration::from_secs(3);
 /// A connection with nothing received for this long is treated as gone.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long a file transfer may stall (Explorer asking whether to replace a
 /// file, a slow disk) before it is given up.
 const FILE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -51,6 +51,11 @@ pub struct NodeConfig {
     pub local_only: bool,
     /// The clipboard to share with paired computers; `None` shares nothing.
     pub clipboard: Option<Box<dyn Clipboard>>,
+    /// Screen capture, video and viewer windows; `None` shares no screens.
+    pub screens: Option<Arc<dyn Screens>>,
+    /// This computer's virtual desktops, to show other computers on;
+    /// `None` shows none.
+    pub desktops: Option<Box<dyn Desktops>>,
 }
 
 impl Default for NodeConfig {
@@ -68,6 +73,8 @@ impl Default for NodeConfig {
                     None
                 }
             },
+            screens: otherdesk_platform::system_screens().ok(),
+            desktops: otherdesk_platform::system_desktops().ok(),
         }
     }
 }
@@ -88,6 +95,23 @@ pub struct Snapshot {
     /// The last copy shared with or from another computer.
     pub clipboard: Option<ClipboardActivity>,
     pub settings: Settings,
+    /// This computer's virtual desktops, and which computer each shows.
+    pub desktops: Vec<DesktopView>,
+    /// Paired computers watching this one's screen now.
+    pub watched_by: Vec<String>,
+    /// Whether Otherdesk can make and remove desktops here
+    /// ([`Node::make_desktop`]), or people have to do it themselves.
+    pub can_make_desktops: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesktopView {
+    pub id: DesktopId,
+    pub name: String,
+    /// The one showing now.
+    pub current: bool,
+    /// The paired computer it shows, if any.
+    pub computer: Option<DeviceId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -143,27 +167,33 @@ impl Status {
 
 /// A handle to the running node. Clones share it.
 #[derive(Clone)]
-pub struct Node(Arc<Inner>);
+pub struct Node(pub(crate) Arc<Inner>);
 
-struct Inner {
-    me: Identity,
+pub(crate) struct Inner {
+    pub(crate) me: Identity,
     home: PathBuf,
     settings: Mutex<Settings>,
     port: u16,
     state: Mutex<State>,
     notify: Box<dyn Fn(Event) + Send + Sync>,
-    next_serial: AtomicU64,
+    pub(crate) next_serial: AtomicU64,
     discovery: Mutex<Option<Discovery>>,
     clipboard: Option<SharedClipboard>,
-    stopped: AtomicBool,
+    pub(crate) screens: Option<Arc<dyn Screens>>,
+    desktop_editor: Option<Arc<dyn DesktopEditor>>,
+    pub(crate) stopped: AtomicBool,
 }
 
-struct State {
-    paired: PairedStore,
+pub(crate) struct State {
+    pub(crate) paired: PairedStore,
     found: HashMap<DeviceId, FoundComputer>,
-    sessions: HashMap<DeviceId, Session>,
+    pub(crate) sessions: HashMap<DeviceId, Session>,
     dialing: HashSet<DeviceId>,
     last_clip: Option<ClipboardActivity>,
+    /// Computers watching this one's screen: (connection serial, name).
+    pub(crate) watchers: Vec<(u64, String)>,
+    /// This computer's virtual desktops, as last seen.
+    pub(crate) desktops: Vec<DesktopView>,
 }
 
 struct FoundComputer {
@@ -172,20 +202,20 @@ struct FoundComputer {
     fullname: String,
 }
 
-struct Session {
+pub(crate) struct Session {
     serial: u64,
-    name: String,
+    pub(crate) name: String,
     /// Who dialed: decides which connection survives when both dial at once.
     initiator: DeviceId,
     writer: Arc<Mutex<SecureWriter>>,
     code: PairingCode,
-    phase: Phase,
+    pub(crate) phase: Phase,
     /// Where it listens, for fetching the files it offers.
-    listens_on: SocketAddr,
+    pub(crate) listens_on: SocketAddr,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Phase {
+pub(crate) enum Phase {
     Pairing { here: bool, there: bool },
     Connected,
 }
@@ -214,11 +244,15 @@ impl Node {
                 sessions: HashMap::new(),
                 dialing: HashSet::new(),
                 last_clip: None,
+                watchers: Vec::new(),
+                desktops: Vec::new(),
             }),
             notify: Box::new(notify),
             next_serial: AtomicU64::new(1),
             discovery: Mutex::new(None),
             clipboard: config.clipboard.map(SharedClipboard::new),
+            desktop_editor: config.desktops.as_ref().and_then(|d| d.editor()),
+            screens: config.screens,
             stopped: AtomicBool::new(false),
         });
 
@@ -229,6 +263,10 @@ impl Node {
         if inner.clipboard.is_some() {
             let weak = Arc::downgrade(&inner);
             spawn("otherdesk-clipboard", move || clipboard_loop(weak));
+        }
+        if let (Some(_), Some(desktops)) = (&inner.screens, config.desktops) {
+            let weak = Arc::downgrade(&inner);
+            spawn("otherdesk-desktops", move || crate::screen::desktops_loop(weak, desktops));
         }
 
         if config.discovery && !config.local_only {
@@ -293,7 +331,45 @@ impl Node {
             computers,
             clipboard: st.last_clip.clone(),
             settings: inner.settings(),
+            desktops: st.desktops.clone(),
+            watched_by: st.watchers.iter().map(|(_, name)| name.clone()).collect(),
+            can_make_desktops: inner.desktop_editor.is_some() && inner.screens.is_some(),
         }
+    }
+
+    /// Makes virtual desktop `desktop` show `computer`'s screen, or nothing
+    /// special with `None`.
+    pub fn set_desktop(&self, desktop: &DesktopId, computer: Option<DeviceId>) -> Result<()> {
+        let mut settings = self.settings();
+        match computer {
+            Some(c) => {
+                // One desktop per computer: tying it to another unties it here.
+                let hex = c.to_hex();
+                settings.desktops.retain(|_, v| *v != hex);
+                settings.desktops.insert(desktop.0.clone(), hex);
+            }
+            None => {
+                settings.desktops.remove(&desktop.0);
+            }
+        }
+        self.set_settings(settings)
+    }
+
+    /// Makes a virtual desktop named after paired computer `computer` that
+    /// shows its screen.
+    pub fn make_desktop(&self, computer: DeviceId) -> Result<DesktopId> {
+        let editor = self.0.desktop_editor.clone().ok_or(otherdesk_platform::PlatformError::Unsupported)?;
+        let name = self.0.state().paired.get(&computer).map(|p| p.name.clone()).ok_or(Error::NotFound)?;
+        let desktop = editor.create(&name)?;
+        self.set_desktop(&desktop, Some(computer))?;
+        Ok(desktop)
+    }
+
+    /// Removes virtual desktop `desktop`; its windows move next door.
+    pub fn remove_desktop(&self, desktop: &DesktopId) -> Result<()> {
+        let editor = self.0.desktop_editor.clone().ok_or(otherdesk_platform::PlatformError::Unsupported)?;
+        editor.remove(desktop)?;
+        self.set_desktop(desktop, None)
     }
 
     pub fn settings(&self) -> Settings {
@@ -385,16 +461,16 @@ impl Node {
 }
 
 impl Inner {
-    fn settings(&self) -> Settings {
-        *self.settings.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn settings(&self) -> Settings {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Never called with the state lock held: `notify` may read a snapshot.
-    fn changed(&self) {
+    pub(crate) fn changed(&self) {
         (self.notify)(Event::Changed);
     }
 }
@@ -403,7 +479,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+pub(crate) fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().name(name.into()).spawn(f).expect("spawning a thread");
 }
 
@@ -600,6 +676,11 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool) -> Result<()
             serve_file(inner, remote, ch, offer, index, offset);
             return Ok(());
         }
+        // A paired computer showing our screen.
+        Message::Watch { width, height } if !dialed => {
+            crate::screen::serve(inner, remote, ch, (u32::from(width), u32::from(height)));
+            return Ok(());
+        }
         _ => return Err(Error::Protocol),
     };
     let listens_on = SocketAddr::new(remote_ip, port);
@@ -736,12 +817,18 @@ fn read_loop(
             | Message::Focus(_)
             | Message::Fetch { .. }
             | Message::FileStart { .. }
-            | Message::FileError(_) => {}
+            | Message::FileError(_)
+            | Message::Watch { .. }
+            | Message::ScreenStart
+            | Message::ScreenError(_)
+            | Message::Keyframe
+            | Message::Shown
+            | Message::ShowMonitor(_) => {}
         }
     }
 }
 
-fn hello(inner: &Inner, trusted: bool) -> Message {
+pub(crate) fn hello(inner: &Inner, trusted: bool) -> Message {
     Message::Hello { version: PROTOCOL_VERSION, name: inner.me.name.clone(), trusted, port: inner.port }
 }
 
@@ -867,11 +954,11 @@ impl Read for Incoming {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use otherdesk_platform::{ClipData, Image, MemoryClipboard};
 
-    fn node(home: &std::path::Path, name: &str) -> Node {
+    pub(crate) fn node(home: &std::path::Path, name: &str) -> Node {
         node_with_clipboard(home, name, None)
     }
 
@@ -883,19 +970,21 @@ mod tests {
             discovery: false,
             local_only: true,
             clipboard: clipboard.map(|c| Box::new(c) as Box<dyn Clipboard>),
+            screens: None,
+            desktops: None,
         };
         Node::start(config, |_| {}).unwrap()
     }
 
-    fn addr(n: &Node) -> SocketAddr {
+    pub(crate) fn addr(n: &Node) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], n.port()))
     }
 
-    fn status_of(n: &Node, other: DeviceId) -> Option<Status> {
+    pub(crate) fn status_of(n: &Node, other: DeviceId) -> Option<Status> {
         n.snapshot().computers.into_iter().find(|c| c.id == other).map(|c| c.status)
     }
 
-    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    pub(crate) fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
         let start = Instant::now();
         while !ok() {
             assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
@@ -910,7 +999,7 @@ mod tests {
         }
     }
 
-    fn pair(a: &Node, b: &Node) {
+    pub(crate) fn pair(a: &Node, b: &Node) {
         a.pair_address(addr(b));
         wait_for("both sides to start pairing", || code_of(a, b.id()).is_some() && code_of(b, a.id()).is_some());
         assert_eq!(code_of(a, b.id()), code_of(b, a.id()), "both screens show the same code");
@@ -1072,7 +1161,7 @@ mod tests {
         let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
         let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
         pair(&a, &b);
-        b.set_settings(Settings { share_files: true, max_files_bytes: Some(1000) }).unwrap();
+        b.set_settings(Settings { max_files_bytes: Some(1000), ..Settings::default() }).unwrap();
 
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [7u8; 5000]).unwrap();

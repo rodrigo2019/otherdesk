@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use otherdesk_core::{Computer, DeviceId, Event, Node, NodeConfig, Settings, Status, human_bytes};
+use otherdesk_core::{Computer, DesktopId, DeviceId, Event, Node, NodeConfig, Settings, Status, human_bytes};
 
 #[derive(Parser)]
 #[command(name = "otherdesk", version, about = "Turn a virtual desktop into another computer")]
@@ -49,6 +49,12 @@ commands:
   connect IP:PORT    pair with a computer discovery can't see
   files on|off       share copied files and folders, or only text and images
   limit SIZE|none    largest copy of files to send or accept, like 500MB or 2GB
+  desktops           this computer's virtual desktops, numbered
+  desktop new N      make a desktop that shows computer N's screen
+  desktop D N        make desktop D show computer N's screen
+  desktop D none     make desktop D a normal desktop again
+  desktop D remove   remove desktop D
+  screen on|off      let paired computers see this one's screen
   settings           show the settings
   quit";
 
@@ -100,6 +106,40 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
         let line = line?;
         let mut words = line.split_whitespace();
         let result = match (words.next(), words.next()) {
+            (Some("desktops"), _) => {
+                desktops(&node);
+                Ok(())
+            }
+            (Some("desktop"), Some("new")) => match words.next() {
+                Some(n) => pick(&node, n).and_then(|c| {
+                    node.make_desktop(c)?;
+                    desktops(&node);
+                    Ok(())
+                }),
+                None => Err(anyhow::anyhow!("expected `desktop new N`")),
+            },
+            (Some("desktop"), Some(d)) => pick_desktop(&node, d).and_then(|desktop| {
+                let computer = match words.next() {
+                    Some("remove") => {
+                        node.remove_desktop(&desktop)?;
+                        println!("removed");
+                        return Ok(());
+                    }
+                    Some("none") => None,
+                    Some(n) => Some(pick(&node, n)?),
+                    None => bail!("expected `desktop D N` or `desktop D none`"),
+                };
+                node.set_desktop(&desktop, computer)?;
+                desktops(&node);
+                Ok(())
+            }),
+            (Some("screen"), Some(on)) => match on {
+                "on" | "off" => {
+                    let new = Settings { share_screen: on == "on", ..node.settings() };
+                    node.set_settings(new).map(|()| settings(&node)).map_err(Into::into)
+                }
+                _ => Err(anyhow::anyhow!("expected `screen on` or `screen off`")),
+            },
             (None, _) => Ok(()),
             (Some("help"), _) => {
                 println!("{HELP}");
@@ -145,6 +185,31 @@ fn settings(node: &Node) {
     let s = node.settings();
     println!("files: {}", if s.share_files { "on" } else { "off" });
     println!("limit: {}", s.max_files_bytes.map_or("none".into(), human_bytes));
+    println!("screen: {}", if s.share_screen { "shared with paired computers" } else { "not shared" });
+}
+
+fn desktops(node: &Node) {
+    let snapshot = node.snapshot();
+    if snapshot.desktops.is_empty() {
+        println!("no virtual desktops here (Windows only, for now)");
+    }
+    for (i, d) in snapshot.desktops.iter().enumerate() {
+        let shows = d.computer.map(|id| {
+            let name = snapshot.computers.iter().find(|c| c.id == id).map_or(id.short(), |c| c.name.clone());
+            format!("shows {name}")
+        });
+        let current = if d.current { " (showing now)" } else { "" };
+        println!("{:>3}  {:<24} {}{current}", i + 1, d.name, shows.unwrap_or_default());
+    }
+}
+
+fn pick_desktop(node: &Node, n: &str) -> Result<DesktopId> {
+    let list = node.snapshot().desktops;
+    let i: usize = n.parse().context("expected a number from `desktops`")?;
+    match list.get(i.wrapping_sub(1)) {
+        Some(d) => Ok(d.id.clone()),
+        None => bail!("no desktop {i}; type `desktops`"),
+    }
 }
 
 /// "500MB", "2 GB", "none".
@@ -213,6 +278,7 @@ fn addrs(c: &Computer) -> String {
 struct Seen {
     computers: HashMap<DeviceId, Computer>,
     clipboard_at: Option<Instant>,
+    watched_by: Vec<String>,
 }
 
 /// Prints a line for each computer whose status changed since last time, and
@@ -232,6 +298,13 @@ fn report_changes(node: &Node, seen: &Mutex<Seen>) {
         }
     }
     seen.computers = now;
+    if seen.watched_by != snapshot.watched_by {
+        match snapshot.watched_by.is_empty() {
+            true => println!("screen: nobody is watching"),
+            false => println!("screen: watched by {}", snapshot.watched_by.join(", ")),
+        }
+        seen.watched_by = snapshot.watched_by;
+    }
     if let Some(clip) = snapshot.clipboard
         && seen.clipboard_at != Some(clip.at)
     {

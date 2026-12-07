@@ -1,5 +1,6 @@
 //! What the person chose for this computer, kept in `settings.json`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use crate::Result;
 
 /// Settings apply to this computer only: to what it sends and to what it
 /// accepts from others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Share copied files and folders, not only text and images.
@@ -16,11 +17,17 @@ pub struct Settings {
     /// Largest copy of files (all of them together) to send or accept;
     /// `None` for no limit.
     pub max_files_bytes: Option<u64>,
+    /// Let paired computers see this one's screen (and, later, use its
+    /// mouse and keyboard).
+    pub share_screen: bool,
+    /// Virtual desktops that show another computer: desktop ID (as the OS
+    /// names it) → the computer's device ID, in hex.
+    pub desktops: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { share_files: true, max_files_bytes: None }
+        Settings { share_files: true, max_files_bytes: None, share_screen: true, desktops: BTreeMap::new() }
     }
 }
 
@@ -68,7 +75,12 @@ mod tests {
     fn settings_are_kept_and_missing_ones_get_defaults() {
         let home = tempfile::tempdir().unwrap();
         assert_eq!(Settings::load(home.path()).unwrap(), Settings::default());
-        let s = Settings { share_files: false, max_files_bytes: Some(1 << 30) };
+        let s = Settings {
+            share_files: false,
+            max_files_bytes: Some(1 << 30),
+            share_screen: false,
+            desktops: [("{D1}".to_owned(), "ab".repeat(32))].into(),
+        };
         s.save(home.path()).unwrap();
         assert_eq!(Settings::load(home.path()).unwrap(), s);
         // A file from an older version, without the newer settings.
@@ -78,10 +90,10 @@ mod tests {
 
     #[test]
     fn files_are_refused_when_off_or_too_large() {
-        let s = Settings { share_files: true, max_files_bytes: Some(1000) };
+        let s = Settings { max_files_bytes: Some(1000), ..Settings::default() };
         assert_eq!(s.refuse_files(1000), None);
         assert!(s.refuse_files(1001).unwrap().contains("limit"));
-        let off = Settings { share_files: false, max_files_bytes: None };
+        let off = Settings { share_files: false, ..Settings::default() };
         assert!(off.refuse_files(0).is_some());
     }
 }

@@ -1,0 +1,293 @@
+//! Replaying another computer's mouse and keyboard with `SendInput`, as
+//! scancodes so this computer's own keyboard layout applies.
+//!
+//! Windows won't let it reach windows of programs running as
+//! administrator, the lock screen or UAC prompts, unless Otherdesk runs
+//! elevated too.
+
+#![allow(unsafe_code)]
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+use super::keymap::scancode_of;
+use crate::input::{Held, InputEvent, InputInjector, MouseButton};
+use crate::screen::ScreenArea;
+use crate::{PlatformError, Result};
+
+/// Marks input Otherdesk makes itself, so its own keyboard hook can tell
+/// it apart from keys people press (some keyboards' software sends those
+/// as made-up input too).
+pub(crate) const MARK: usize = 0x07E5_DE5C;
+
+#[derive(Default)]
+pub(crate) struct SendInputInjector {
+    held: Held,
+    /// The monitor pointer moves are across, and the whole desktop around
+    /// it, in real pixels; `None` for the main monitor.
+    area: Option<(ScreenArea, ScreenArea)>,
+}
+
+impl InputInjector for SendInputInjector {
+    fn inject(&mut self, event: &InputEvent) -> Result<()> {
+        if !self.held.track(event) {
+            return Ok(());
+        }
+        let sent = match (event, self.area) {
+            (&InputEvent::MouseTo { x, y }, Some((area, desk))) => send(&[across(area, desk, x, y)]),
+            _ => inputs(event).and_then(|inputs| send(&inputs)),
+        };
+        if let InputEvent::Key { usage, pressed } = event {
+            super::virtual_files::trace_line(format!("injected key {usage:#x} pressed {pressed}: {sent:?}"));
+        } else if let Err(e) = &sent {
+            super::virtual_files::trace_line(format!("injecting {event:?}: {e}"));
+        }
+        sent
+    }
+
+    fn set_area(&mut self, area: Option<ScreenArea>) {
+        self.area = area.filter(|a| (a.x, a.y) != (0, 0)).map(|a| (a, desktop()));
+    }
+}
+
+/// The whole desktop, all monitors, in real pixels.
+fn desktop() -> ScreenArea {
+    // SAFETY: plain calls; the thread's DPI awareness is put back after.
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let desk = ScreenArea {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32,
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32,
+        };
+        if !was.is_invalid() {
+            SetThreadDpiAwarenessContext(was);
+        }
+        desk
+    }
+}
+
+/// A move to `x`, `y` (0 to 65535 across `area`) as an absolute move on
+/// the whole desktop `desk`, where 0 to 65535 spans every monitor.
+fn across(area: ScreenArea, desk: ScreenArea, x: u16, y: u16) -> INPUT {
+    let to = |at: u16, start: i32, len: u32, dstart: i32, dlen: u32| {
+        let px = i64::from(start) + i64::from(at) * i64::from(len) / 65536;
+        let d = i64::from(dlen);
+        (((px - i64::from(dstart)) * 65536 + d - 1) / d).clamp(0, 65535) as i32
+    };
+    mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        to(x, area.x, area.width, desk.x, desk.width),
+        to(y, area.y, area.height, desk.y, desk.height),
+        0,
+    )
+}
+
+impl Drop for SendInputInjector {
+    fn drop(&mut self) {
+        let inputs: Vec<INPUT> = self.held.release_all().iter().filter_map(|e| inputs(e).ok()).flatten().collect();
+        let _ = send(&inputs);
+    }
+}
+
+fn inputs(event: &InputEvent) -> Result<Vec<INPUT>> {
+    Ok(match event {
+        // Each UTF-16 unit pressed and let go as a character of its own,
+        // whatever this computer's keyboard layout.
+        InputEvent::Text(text) => text
+            .encode_utf16()
+            .flat_map(|unit| [key(unit, KEYEVENTF_UNICODE), key(unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)])
+            .collect(),
+        event => vec![to_input(event)?],
+    })
+}
+
+fn to_input(event: &InputEvent) -> Result<INPUT> {
+    Ok(match *event {
+        InputEvent::Text(_) => unreachable!("handled in `inputs`"),
+        // The main screen spans 0 to 65535 both ways in absolute moves,
+        // whatever its resolution and scaling.
+        InputEvent::MouseTo { x, y } => mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, i32::from(x), i32::from(y), 0),
+        InputEvent::MouseMove { dx, dy } => mouse(MOUSEEVENTF_MOVE, dx, dy, 0),
+        InputEvent::MouseButton { button, pressed } => {
+            let (down, up, data) = match button {
+                MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                MouseButton::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+                MouseButton::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+            };
+            mouse(if pressed { down } else { up }, 0, 0, data)
+        }
+        InputEvent::Wheel { dx: 0, dy } => mouse(MOUSEEVENTF_WHEEL, 0, 0, dy),
+        InputEvent::Wheel { dx, .. } => mouse(MOUSEEVENTF_HWHEEL, 0, 0, dx),
+        InputEvent::Key { usage, pressed } => {
+            let scancode =
+                scancode_of(usage).ok_or_else(|| PlatformError::Os(format!("no key for usage {usage:#x}")))?;
+            let mut flags = KEYEVENTF_SCANCODE;
+            if scancode & 0xE000 == 0xE000 {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !pressed {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            key(scancode & 0xFF, flags)
+        }
+    })
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, dwExtraInfo: MARK, ..Default::default() },
+        },
+    }
+}
+
+fn key(scancode: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wScan: scancode, dwFlags: flags, dwExtraInfo: MARK, ..Default::default() },
+        },
+    }
+}
+
+pub(crate) fn send(inputs: &[INPUT]) -> Result<()> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: a slice of fully built INPUTs and its element size.
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent as usize == inputs.len() {
+        Ok(())
+    } else {
+        Err(PlatformError::Os(format!("Windows refused the input: {}", windows::core::Error::from_thread().message())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SM_CXSCREEN, SM_CYSCREEN, SetCursorPos};
+
+    /// Moves this computer's pointer, then puts it back. Ignored by
+    /// default: `cargo test -p otherdesk-platform -- --ignored pointer`.
+    #[test]
+    #[ignore]
+    fn the_pointer_goes_where_it_is_sent() {
+        // SAFETY: plain Win32 calls with valid out-pointers.
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut was = POINT::default();
+            GetCursorPos(&mut was).unwrap();
+            let mut injector = SendInputInjector::default();
+            injector.inject(&InputEvent::MouseTo { x: 32768, y: 16384 }).unwrap();
+            let mut now = POINT::default();
+            GetCursorPos(&mut now).unwrap();
+            let _ = SetCursorPos(was.x, was.y);
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            assert!((now.x - w / 2).abs() <= 2 && (now.y - h / 4).abs() <= 2, "{now:?} on {w}x{h}");
+        }
+    }
+
+    /// Replays A as the watcher would and checks a window of ours in front
+    /// gets it. Ignored by default, since it takes the front:
+    /// `cargo test -p otherdesk-platform -- --ignored keys_sent`.
+    #[test]
+    #[ignore]
+    fn keys_sent_reach_the_window_in_front() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE,
+            PeekMessageW, RegisterClassW, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage, WM_CHAR,
+            WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+        static CHAR: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if msg == WM_CHAR {
+                CHAR.store(wparam.0 as u32, Ordering::SeqCst);
+            }
+            // SAFETY: default handling.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        // SAFETY: a window of our own on this thread, pumped below.
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("OtherdeskKeyTarget"),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                w!("OtherdeskKeyTarget"),
+                w!("Otherdesk key target"),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                300,
+                200,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let pump = |ms: u64| {
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+                while std::time::Instant::now() < until {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            pump(300);
+            assert_eq!(GetForegroundWindow(), hwnd, "Windows didn't let the test window come to the front");
+            let mut injector = SendInputInjector::default();
+            injector.inject(&InputEvent::Key { usage: 0x04, pressed: true }).unwrap();
+            injector.inject(&InputEvent::Key { usage: 0x04, pressed: false }).unwrap();
+            pump(300);
+            let _ = DestroyWindow(hwnd);
+        }
+        assert_eq!(CHAR.load(Ordering::SeqCst), u32::from('a'));
+    }
+
+    #[test]
+    fn moves_on_another_monitor_land_on_it() {
+        // A 1920x1080 main monitor with a 2560x1440 one to its left.
+        let desk = ScreenArea { x: -2560, y: 0, width: 4480, height: 1440 };
+        let left = ScreenArea { x: -2560, y: 0, width: 2560, height: 1440 };
+        let at = |x, y| {
+            // SAFETY: reading the mouse member of a mouse INPUT.
+            let mi = unsafe { across(left, desk, x, y).Anonymous.mi };
+            // Where Windows puts it: the inverse of the mapping.
+            (desk.x + (mi.dx as i64 * 4480 / 65536) as i32, (mi.dy as i64 * 1440 / 65536) as i32)
+        };
+        assert_eq!(at(0, 0), (-2560, 0));
+        assert_eq!(at(32768, 32768), (-1280, 720));
+        assert_eq!(at(65535, 65535), (-1, 1439));
+    }
+}

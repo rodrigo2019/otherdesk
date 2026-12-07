@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(shared.poll(true, &off), None);
         assert_eq!(shared.latest_offer(), None);
 
-        let small = Settings { share_files: true, max_files_bytes: Some(1000) };
+        let small = Settings { max_files_bytes: Some(1000), ..Settings::default() };
         user.set(ClipData::Files(vec![dir.path().to_owned()]));
         match shared.poll(true, &small) {
             Some(Polled::Refused { what: Copied::Files { files: 1, bytes: 2000 }, why }) => {
