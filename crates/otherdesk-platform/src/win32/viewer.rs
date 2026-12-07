@@ -14,7 +14,8 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +48,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RMENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
+use windows::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWL_EXSTYLE, GetClientRect, GetCursorPos, GetWindowRect, MA_NOACTIVATE, SWP_SHOWWINDOW, WM_MOUSEACTIVATE,
@@ -95,6 +97,9 @@ struct Slot {
     caps: bool,
     /// A dead key (an accent) waiting for the key it goes on.
     dead: Option<(u32, u32, [u8; 256])>,
+    /// Keys down on this keyboard (by `key_id`), whether the keyboard
+    /// hook kept each from this computer, and when it last saw it (ms).
+    down: HashMap<u32, (bool, u32)>,
     /// The other computer's monitors and which one shows, until the
     /// window takes them.
     monitors: Option<(Vec<Monitor>, usize)>,
@@ -299,6 +304,14 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                 notch: Notch { hwnd: notch, monitors: Vec::new(), showing: 0, open: false, hover: None },
             })
         });
+        // The keyboard hook stays as long as the window: Windows doesn't
+        // always say the window came to the front (switching desktops),
+        // and a key it doesn't take is a key both computers act on.
+        WINDOW.with(|w| {
+            if let Some(w) = w.borrow_mut().as_mut() {
+                w.keys = KeyThread::start(hwnd, w.slot.clone());
+            }
+        });
         if let Some(desktop) = desktop {
             // Windows moves only windows that are showing: show it fully
             // transparent, move it, then make it opaque over there.
@@ -486,14 +499,19 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 w.activated((wparam.0 & 0xFFFF) as u32 != WA_INACTIVE);
                 None
             }
-            // Keys the hook didn't take (it couldn't be set, or Windows
-            // didn't say the window is in front): the window has the
-            // keyboard, so they are for the other computer too.
+            // Keys the hook let through: ours, or ones it left for this
+            // computer, which go on as usual.
+            // SAFETY: plain query about the message being handled.
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+                if unsafe { GetMessageExtraInfo() }.0 as usize == super::input::MARK =>
+            {
+                None
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let scan = ((lparam.0 >> 16) & 0xFF) as u32;
                 let extended = (lparam.0 >> 24) & 1 == 1;
                 let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-                key(&w.slot, scan, extended, pressed, "window").then_some(LRESULT(0))
+                w.key_message(scan, extended, pressed)
             }
             // Alt goes to the other computer; don't open a window menu here.
             WM_SYSCOMMAND if (wparam.0 & 0xFFF0) as u32 == SC_KEYMENU => Some(LRESULT(0)),
@@ -525,6 +543,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             WM_DESTROY => {
                 w.activated(false);
+                w.keys = None;
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
                 Some(LRESULT(0))
@@ -578,9 +597,14 @@ struct KeyThread {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// A viewer window, the thread that runs it, and what it shares with it.
+type Hooked = (HWND, u32, Arc<Mutex<Slot>>);
+
 thread_local! {
-    /// The hook thread's viewer window and what it shares with it.
-    static KEYS: RefCell<Option<(HWND, Arc<Mutex<Slot>>)>> = const { RefCell::new(None) };
+    /// The viewer the hook thread's hook is for.
+    static KEYS: RefCell<Option<Hooked>> = const { RefCell::new(None) };
+    /// Whether the viewer was in front at the last key, for the trace.
+    static FRONT: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 impl KeyThread {
@@ -589,10 +613,12 @@ impl KeyThread {
         lock(&slot).caps = unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 == 1;
         let (tx, rx) = mpsc::channel();
         let raw = hwnd.0 as isize;
+        // SAFETY: plain query; this is the window's thread.
+        let window_thread = unsafe { GetCurrentThreadId() };
         let thread = std::thread::Builder::new()
             .name("otherdesk-keys".into())
             .spawn(move || {
-                KEYS.with(|k| *k.borrow_mut() = Some((HWND(raw as *mut _), slot)));
+                KEYS.with(|k| *k.borrow_mut() = Some((HWND(raw as *mut _), window_thread, slot)));
                 // SAFETY: a hook set and taken off by this thread, which
                 // runs a message loop in between.
                 unsafe {
@@ -616,11 +642,11 @@ impl KeyThread {
             .ok()?;
         match rx.recv() {
             Ok(Ok(id)) => {
-                trace("in front: taking the keyboard".into());
+                trace("keyboard hook set".into());
                 Some(KeyThread { id, thread: Some(thread) })
             }
             Ok(Err(e)) => {
-                trace(format!("in front, but can't take the keyboard: {e}"));
+                trace(format!("can't set the keyboard hook: {e}"));
                 let _ = thread.join();
                 None
             }
@@ -638,11 +664,11 @@ impl Drop for KeyThread {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        trace("left: keyboard given back".into());
+        trace("keyboard hook taken off".into());
     }
 }
 
-/// Sees every key while a viewer is in front (it is set only then).
+/// Sees every key typed on this computer while the viewer is open.
 extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, `lparam` points to the key's details.
@@ -651,24 +677,94 @@ extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
         // Not keys we made ourselves; but other made-up keys count, since
         // keyboard software (remappers, Logitech's, KVM programs) sends
         // the keys people press that way.
-        let take = k.dwExtraInfo != super::input::MARK
+        let keep = k.dwExtraInfo != super::input::MARK
             && KEYS.with(|keys| {
-                keys.borrow().as_ref().is_some_and(|(hwnd, slot)| {
-                    // SAFETY: just asks which window is in front.
-                    let front = unsafe { GetForegroundWindow() };
-                    if front != *hwnd {
-                        trace(format!("key {:#x} while {front:?} is in front, not the viewer {hwnd:?}", k.scanCode));
-                        return false;
-                    }
-                    key(slot, k.scanCode, k.flags.0 & LLKHF_EXTENDED.0 != 0, pressed, "hook")
-                })
+                keys.borrow().as_ref().is_some_and(|(hwnd, thread, slot)| hooked(*hwnd, *thread, slot, k, pressed))
             });
-        if take {
+        if keep {
             return LRESULT(1);
         }
     }
     // SAFETY: passing the key on as hooks must.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// The name `down` keeps a key by.
+fn key_id(scan: u32, extended: bool) -> u32 {
+    scan | if extended { 0x1_0000 } else { 0 }
+}
+
+/// Decides a key the hook sees: true to keep it from this computer. A
+/// key pressed with the viewer in front goes to the other computer, and
+/// its repeats and its release go wherever its press went, even if the
+/// front changed in between: Windows starts things (the Start menu) when
+/// the Windows key is let go, and a release kept from a press it saw would
+/// leave the key held down here.
+fn hooked(hwnd: HWND, thread: u32, slot: &Mutex<Slot>, k: &KBDLLHOOKSTRUCT, pressed: bool) -> bool {
+    // SAFETY: plain queries.
+    let front = unsafe {
+        let front = GetForegroundWindow();
+        // Any window of the viewer's: the notch is one too.
+        !front.is_invalid() && GetWindowThreadProcessId(front, None) == thread
+    };
+    if FRONT.replace(Some(front)) != Some(front) {
+        trace(if front {
+            "viewer in front: keys go to the other computer".into()
+        } else {
+            // SAFETY: plain query.
+            format!("{:?} in front, not the viewer {hwnd:?}: keys stay here", unsafe { GetForegroundWindow() })
+        });
+    }
+    if !front && !lock(slot).held.is_empty() {
+        // Gone from the front without Windows saying so.
+        release_input(slot);
+    }
+    let (scan, extended) = (k.scanCode, k.flags.0 & LLKHF_EXTENDED.0 != 0);
+    let id = key_id(scan, extended);
+    let earlier = lock(slot).down.get(&id).copied();
+    if pressed {
+        let keep = match earlier {
+            // Held down: it repeats. One not seen for a while was let go
+            // where the hook can't see (Ctrl+Alt+Del, Win+L).
+            Some((keep, at)) if k.time.wrapping_sub(at) < 1000 => {
+                if keep && front {
+                    key(slot, scan, extended, true, "hook");
+                }
+                keep
+            }
+            _ => front && key(slot, scan, extended, true, "hook"),
+        };
+        lock(slot).down.insert(id, (keep, k.time));
+        keep
+    } else {
+        lock(slot).down.remove(&id);
+        match earlier {
+            Some((true, _)) => {
+                key(slot, scan, extended, false, "hook");
+                true
+            }
+            Some((false, _)) => false,
+            None => front && key(slot, scan, extended, false, "hook"),
+        }
+    }
+}
+
+/// Keeps Windows from opening the Start menu when the Windows key, which
+/// it saw pressed, is let go: it does only if no key came in between.
+fn mask_windows_key() {
+    let key = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                // A key no keyboard has.
+                wVk: VIRTUAL_KEY(0xE8),
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwExtraInfo: super::input::MARK,
+                ..Default::default()
+            },
+        },
+    };
+    let _ = super::input::send(&[key(false), key(true)]);
 }
 
 /// Decides what to do with a key pressed while the viewer is in front:
@@ -844,12 +940,41 @@ impl Window {
     }
 
     fn activated(&mut self, active: bool) {
-        if active && self.keys.is_none() {
-            self.keys = KeyThread::start(self.hwnd, self.slot.clone());
-        } else if !active {
-            self.keys = None;
+        if active {
+            // A fresh hook, in case Windows quietly took the old one off
+            // (it does, with hooks it thinks too slow). It also reads Caps
+            // Lock again.
+            if let Some(keys) = KeyThread::start(self.hwnd, self.slot.clone()) {
+                self.keys = Some(keys);
+            }
+        } else {
             self.release();
         }
+    }
+
+    /// A key that came to the window as a message, so the hook let it
+    /// through and Windows saw it too.
+    fn key_message(&mut self, scan: u32, extended: bool, pressed: bool) -> Option<LRESULT> {
+        let (seen, sending) = {
+            let s = lock(&self.slot);
+            (s.down.contains_key(&key_id(scan, extended)), s.input.is_some())
+        };
+        // One the hook left for this computer on purpose.
+        if seen && self.keys.is_some() {
+            return None;
+        }
+        if pressed && sending {
+            // One the hook never saw: it is gone. Set it again, and keep
+            // Windows from acting on the Windows key when it's let go.
+            trace(format!("the keyboard hook missed key {scan:#x}: setting it again"));
+            if extended && matches!(scan, 0x5B | 0x5C) {
+                mask_windows_key();
+            }
+            if let Some(keys) = KeyThread::start(self.hwnd, self.slot.clone()) {
+                self.keys = Some(keys);
+            }
+        }
+        key(&self.slot, scan, extended, pressed, "window").then_some(LRESULT(0))
     }
 
     /// Where `lparam`'s point in the picture window is, 0 to 65535 both
@@ -1246,12 +1371,36 @@ mod tests {
     use std::time::Duration;
 
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
     };
     use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 
     use super::*;
     use crate::win32::keymap::usage;
+
+    /// Brings a test viewer to the front, as a click on it would.
+    fn to_front(hwnd: HWND) {
+        // SAFETY: plain Win32 calls on our own window.
+        unsafe {
+            // Windows lets a program take the front after a key press: an
+            // Alt, marked as ours so no viewer takes it.
+            let alt = |flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: 0x38,
+                        dwFlags: KEYEVENTF_SCANCODE | flags,
+                        dwExtraInfo: super::super::input::MARK,
+                        ..Default::default()
+                    },
+                },
+            };
+            super::super::input::send(&[alt(Default::default()), alt(KEYEVENTF_KEYUP)]).unwrap();
+            let _ = SetForegroundWindow(hwnd);
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(GetForegroundWindow(), hwnd, "Windows didn't let the test window come to the front");
+        }
+    }
 
     /// Opens a viewer, brings it to the front and presses A as a keyboard
     /// would (not marked as ours): the viewer must send it on and keep it
@@ -1267,21 +1416,84 @@ mod tests {
             let _ = tx.lock().unwrap().send(e);
         })));
         let hwnd = HWND(viewer.hwnd as *mut _);
-        // SAFETY: plain Win32 calls on our own window.
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-            std::thread::sleep(Duration::from_millis(300));
-            assert_eq!(GetForegroundWindow(), hwnd, "Windows didn't let the test window come to the front");
-            let key = |flags| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 { ki: KEYBDINPUT { wScan: 0x1E, dwFlags: flags, ..Default::default() } },
-            };
-            super::super::input::send(&[key(KEYEVENTF_SCANCODE), key(KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)]).unwrap();
-        }
+        to_front(hwnd);
+        let key = |flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wScan: 0x1E, dwFlags: flags, ..Default::default() } },
+        };
+        super::super::input::send(&[key(KEYEVENTF_SCANCODE), key(KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)]).unwrap();
         // A, on this computer's layout, types an "a"; letting go of it
         // sends nothing.
         let got: Vec<InputEvent> = (0..2).filter_map(|_| rx.recv_timeout(Duration::from_millis(500)).ok()).collect();
         assert_eq!(got, [InputEvent::Text("a".into())]);
+    }
+
+    /// Opens a viewer, brings it to the front and presses the Windows key
+    /// alone and with other keys as a keyboard would: all of it must go to
+    /// the other computer and none of it act here (no Start menu, no Run
+    /// box), so the viewer stays in front. Ignored by default, since it
+    /// takes the front: `cargo test -p otherdesk-platform -- --ignored windows_key`.
+    #[test]
+    #[ignore]
+    fn the_windows_key_in_front_of_a_viewer_goes_only_to_the_other_computer() {
+        let viewer = WindowViewer::open("Otherdesk Windows key test", None).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        viewer.set_input(Some(Arc::new(move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        })));
+        let hwnd = HWND(viewer.hwnd as *mut _);
+        let key = |scan: u16, extended: bool, up: bool| {
+            let mut flags = KEYEVENTF_SCANCODE;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wScan: scan, dwFlags: flags, ..Default::default() } },
+            }
+        };
+        let win = |down: bool| key(0x5B, true, !down);
+        to_front(hwnd);
+        // SAFETY: plain Win32 calls.
+        unsafe {
+            // Win alone (Start), then Win+R (Run) and Win+Tab (Task View).
+            for (scan, _) in [(0, ()), (0x13, ()), (0x0F, ())] {
+                let mut keys = vec![win(true)];
+                if scan != 0 {
+                    keys.extend([key(scan, false, false), key(scan, false, true)]);
+                }
+                keys.push(win(false));
+                super::super::input::send(&keys).unwrap();
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            assert_eq!(GetForegroundWindow(), hwnd, "the Windows key acted on this computer too");
+        }
+        let got: Vec<InputEvent> = rx.try_iter().collect();
+        let k = |usage, pressed| InputEvent::Key { usage, pressed };
+        let w = usage::LEFT_WIN;
+        // The USB names of R and Tab.
+        const R: u32 = 0x15;
+        const TAB: u32 = 0x2B;
+        assert_eq!(
+            got,
+            [
+                k(w, true),
+                k(w, false),
+                k(w, true),
+                k(R, true),
+                k(R, false),
+                k(w, false),
+                k(w, true),
+                k(TAB, true),
+                k(TAB, false),
+                k(w, false),
+            ]
+        );
     }
 
     /// Types on the Brazilian ABNT2 layout, loaded for the test and taken
