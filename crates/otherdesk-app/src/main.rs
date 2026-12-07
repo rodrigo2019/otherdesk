@@ -1,0 +1,427 @@
+//! Otherdesk's desktop app: an icon in the system tray and a window to find,
+//! pair and manage the computers it works with.
+//!
+//! Closing the window keeps Otherdesk running in the tray; "Quit" in the tray
+//! menu ends it.
+//!
+//! ```sh
+//! cargo run -p otherdesk-app                                                   # tray + window
+//! cargo run -p otherdesk-app -- --list-scenes                                  # sample states
+//! cargo run -p otherdesk-app -- --snap target/ui.png --scene pairing --scale 2 # render headless
+//! ```
+
+#![forbid(unsafe_code)]
+
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+
+use otherdesk_core::{Computer, DeviceId, Event, Me, Node, NodeConfig, PairingCode, Snapshot, Status};
+use rune::tok::{self, radius, space, type_};
+use rune::{
+    App, AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem,
+    TraySpec, Tx, col, el, row, text,
+};
+
+#[derive(Default)]
+struct Ui {
+    node: Option<Node>,
+    net: Option<Snapshot>,
+    error: Option<String>,
+}
+
+impl Ui {
+    fn refresh(&mut self) {
+        if let Some(node) = &self.node {
+            self.net = Some(node.snapshot());
+        }
+    }
+
+    fn with_node(&mut self, f: impl FnOnce(&Node) -> Result<(), otherdesk_core::Error>) {
+        if let Some(node) = &self.node
+            && let Err(e) = f(node)
+        {
+            self.error = Some(e.to_string());
+        }
+    }
+}
+
+const CODE_STYLE: TextStyle = TextStyle::new(30.0, 600.0);
+
+fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
+    let dark = cx.system_dark();
+    let t = tok::theme(dark);
+    let mut page = col()
+        .key("window")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .px(space::S6)
+        .py(space::S6)
+        .gap(space::S6)
+        .child(
+            col()
+                .key("header")
+                .gap(space::S1)
+                .child(text("Otherdesk").key("title").font(type_::TITLE).color(t.text))
+                .child(text("Turn a virtual desktop into another computer.").font(type_::BODY).color(t.text_secondary)),
+        );
+    if let Some(error) = &s.error {
+        page = page.child(
+            text(error.clone()).key("error").w_full().wrap().font(type_::BODY).color(tok::accent(3, dark)),
+        );
+    }
+    let Some(net) = &s.net else {
+        return page.child(text("Starting…").font(type_::BODY).color(t.text_secondary));
+    };
+
+    for c in net.computers.iter() {
+        if let Status::Pairing { code, confirmed_here, .. } = c.status {
+            page = page.child(pairing_card(c, code, confirmed_here, t, dark));
+        }
+    }
+
+    let paired: Vec<El> = net
+        .computers
+        .iter()
+        .filter(|c| c.status.is_paired())
+        .map(|c| {
+            let (dot, status) = match c.status {
+                Status::Connected => (tok::accent(4, dark), "Connected"),
+                _ if c.addresses.is_empty() => (t.text_secondary.alpha(0.5), "Not on the network"),
+                _ => (t.text_secondary.alpha(0.5), "Not connected"),
+            };
+            let id = c.id;
+            computer_row(
+                c,
+                t,
+                row()
+                    .gap(space::S2)
+                    .center_y()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+                    .child(text(status).font(type_::BODY).color(t.text_secondary)),
+                button(&format!("unpair/{}", id.to_hex()), "Unpair", false, t, dark, move |s, _| {
+                    s.with_node(|n| n.unpair(id))
+                }),
+            )
+        })
+        .collect();
+    page = page.child(section(
+        "paired",
+        "Paired computers",
+        t,
+        paired,
+        "None yet. Pair with a computer on this network below.",
+    ));
+
+    let nearby: Vec<El> = net
+        .computers
+        .iter()
+        .filter(|c| matches!(c.status, Status::Found | Status::Connecting))
+        .map(|c| {
+            let id = c.id;
+            let action = if c.status == Status::Connecting {
+                text("Connecting…").font(type_::BODY).color(t.text_secondary)
+            } else {
+                button(&format!("pair/{}", id.to_hex()), "Pair", true, t, dark, move |s, _| {
+                    s.with_node(|n| n.pair(id))
+                })
+            };
+            let addr = c.addresses.first().map(|a| a.ip().to_string()).unwrap_or_default();
+            computer_row(c, t, text(addr).font(type_::BODY).color(t.text_secondary), action)
+        })
+        .collect();
+    page = page.child(section(
+        "nearby",
+        "On this network",
+        t,
+        nearby,
+        "Looking for other computers running Otherdesk…",
+    ));
+
+    page.child(this_computer(&net.me, t))
+}
+
+/// "Pair with X?" with the code to compare and the buttons.
+fn pairing_card(c: &Computer, code: PairingCode, confirmed_here: bool, t: tok::Theme, dark: bool) -> El {
+    let id = c.id;
+    let key = id.to_hex();
+    let message = if confirmed_here {
+        format!("Waiting for {} to confirm…", c.name)
+    } else {
+        format!("Check that {} shows the same code, then confirm on both computers.", c.name)
+    };
+    let mut actions = row().gap(space::S2);
+    if !confirmed_here {
+        actions = actions.child(button(&format!("confirm/{key}"), "Codes match", true, t, dark, move |s, _| {
+            s.with_node(|n| {
+                n.confirm(id);
+                Ok(())
+            })
+        }));
+    }
+    actions = actions.child(button(&format!("reject/{key}"), "Cancel", false, t, dark, move |s, _| {
+        s.with_node(|n| {
+            n.reject(id);
+            Ok(())
+        })
+    }));
+    col()
+        .key(format!("pairing/{key}"))
+        .role("group")
+        .label(format!("Pair with {}", c.name))
+        .w_full()
+        .px(space::S3)
+        .py(space::S3)
+        .gap(space::S2)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.5, tok::accent(0, dark))
+        .child(text(format!("Pair with {}?", c.name)).font(type_::TITLE).color(t.text))
+        .child(text(message).w_full().wrap().font(type_::BODY).color(t.text_secondary))
+        .child(text(code.to_string()).key(format!("pairing/{key}/code")).font(CODE_STYLE).color(t.text))
+        .child(actions)
+}
+
+fn this_computer(me: &Me, t: tok::Theme) -> El {
+    // IPv4 is what people recognise; show IPv6 only when there's nothing else.
+    let v4: Vec<String> = me.addresses.iter().filter(|a| a.is_ipv4()).map(IpAddr::to_string).collect();
+    let addresses = if v4.is_empty() {
+        me.addresses.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ")
+    } else {
+        v4.join(", ")
+    };
+    section(
+        "me",
+        "This computer",
+        t,
+        vec![
+            field("name", "Name", me.name.clone(), t),
+            field("id", "ID", me.id.short(), t),
+            field("addresses", "Addresses", addresses, t),
+            field("port", "Port", me.port.to_string(), t),
+        ],
+        "",
+    )
+}
+
+fn section(key: &'static str, title: &'static str, t: tok::Theme, rows: Vec<El>, empty: &'static str) -> El {
+    let mut card = col()
+        .key(format!("{key}/card"))
+        .w_full()
+        .px(space::S3)
+        .py(space::S3)
+        .gap(space::S3)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border);
+    if rows.is_empty() {
+        card = card.child(text(empty).key(format!("{key}/empty")).w_full().wrap().font(type_::BODY).color(t.text_secondary));
+    }
+    for r in rows {
+        card = card.child(r);
+    }
+    col()
+        .key(key)
+        .w_full()
+        .gap(space::S2)
+        .child(text(title).font(type_::SECTION).color(t.text_secondary))
+        .child(card)
+}
+
+fn computer_row(c: &Computer, t: tok::Theme, detail: El, action: El) -> El {
+    row()
+        .key(format!("computer/{}", c.id.to_hex()))
+        .w_full()
+        .gap(space::S3)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .gap(space::S1)
+                .child(text(c.name.clone()).font(type_::LABEL).color(t.text).truncate())
+                .child(detail),
+        )
+        .child(action)
+}
+
+fn field(key: &'static str, label: &'static str, value: String, t: tok::Theme) -> El {
+    row()
+        .key(format!("field/{key}"))
+        .w_full()
+        .gap(space::S3)
+        .child(text(label).font(type_::LABEL).color(t.text).grow(1.0))
+        .child(text(value).font(type_::BODY).color(t.text_secondary).selectable(true))
+}
+
+fn button(
+    key: &str,
+    label: &'static str,
+    primary: bool,
+    t: tok::Theme,
+    dark: bool,
+    on_press: impl Fn(&mut Ui, &mut Tx) + 'static,
+) -> El {
+    let (fill, ink) = if primary { (tok::accent(0, dark), Color::WHITE) } else { (t.card, t.text) };
+    let mut b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(28.0)
+        .px(space::S3)
+        .center()
+        .radius(radius::MD)
+        .fill(fill)
+        .on_press_tx(on_press)
+        .child(text(label).font(type_::LABEL).color(ink));
+    if !primary {
+        b = b.border(1.0, t.card_border);
+    }
+    b
+}
+
+/// Ctrl/Cmd+W closes the window (Otherdesk stays in the tray), Ctrl/Cmd+Q quits.
+fn on_key(_: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Command('w') => tx.close_window(),
+        Key::Command('q') => tx.quit(),
+        _ => return false,
+    }
+    true
+}
+
+fn main() {
+    let app = App::new(AppSpec::<Ui> {
+        on_key: Some(on_key),
+        scenes: &[("empty", scene_empty), ("computers", scene_computers), ("pairing", scene_pairing)],
+        ..AppSpec::new("Otherdesk", (520.0, 720.0), Ui::default, view)
+    })
+    .keep_running();
+
+    // The tray must outlive `app.run()`: dropping it removes the icon.
+    let tray: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
+    // Started after the first frame so the window shows at once. Rune skips
+    // `on_ready` in headless runs, so those touch neither the network nor the tray.
+    let handle = app.handle();
+    let slot = tray.clone();
+    let app = app.on_ready(move |_| {
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        match make_tray(handle.clone()) {
+            Ok(t) => *slot = Some(t),
+            Err(err) => eprintln!("otherdesk: no tray icon: {err}"),
+        }
+        start_node(handle.clone());
+    });
+
+    app.run();
+    drop(tray.lock().unwrap_or_else(|e| e.into_inner()).take());
+}
+
+fn start_node(handle: AppHandle<Ui>) {
+    let events = handle.clone();
+    let notify = move |event: Event| {
+        if let Event::PairingRequested { .. } = event {
+            events.open();
+        }
+        events.update(|s: &mut Ui, _| s.refresh());
+    };
+    match Node::start(NodeConfig::default(), notify) {
+        Ok(node) => handle.update(move |s: &mut Ui, _| {
+            s.node = Some(node);
+            s.refresh();
+        }),
+        Err(e) => {
+            let message = format!("Otherdesk couldn't start: {e}");
+            handle.update(move |s: &mut Ui, _| s.error = Some(message));
+        }
+    }
+}
+
+fn make_tray(handle: AppHandle<Ui>) -> Result<Tray, impl std::fmt::Display> {
+    let spec = TraySpec::new("io.github.otherdesk", "Otherdesk", tray_icon())
+        .tooltip("Otherdesk")
+        .menu(vec![
+            TrayItem::action("open", "Open Otherdesk"),
+            TrayItem::Separator,
+            TrayItem::action("quit", "Quit"),
+        ]);
+    Tray::new(spec, move |event| match event {
+        TrayEvent::Activate { token: Some(token) } => handle.activate(token),
+        TrayEvent::Activate { token: None } => handle.open(),
+        TrayEvent::Menu(id) if id == "open" => handle.open(),
+        TrayEvent::Menu(id) if id == "quit" => handle.quit(),
+        _ => {}
+    })
+}
+
+/// Placeholder tray icon until the brand has a logo: two overlapping desktop
+/// outlines, drawn at 32×32.
+fn tray_icon() -> TrayIcon {
+    const SIZE: u32 = 32;
+    // (left, top, right, bottom) of each screen outline, in pixels.
+    const SCREENS: [(u32, u32, u32, u32); 2] = [(3, 5, 21, 19), (11, 13, 29, 27)];
+    const STROKE: u32 = 2;
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let on_outline = SCREENS.iter().any(|&(l, t, r, b)| {
+                let inside = x >= l && x < r && y >= t && y < b;
+                let interior = x >= l + STROKE && x < r - STROKE && y >= t + STROKE && y < b - STROKE;
+                inside && !interior
+            });
+            if on_outline {
+                let i = ((y * SIZE + x) * 4) as usize;
+                pixels[i..i + 4].copy_from_slice(&[240, 240, 240, 255]);
+            }
+        }
+    }
+    // A template icon lets macOS tint it for light and dark menu bars.
+    TrayIcon::rgba(SIZE, SIZE, pixels).template(true)
+}
+
+// Sample states for `--scene`, so the window can be checked without a network.
+
+fn sample_me() -> Me {
+    Me {
+        name: "DESK-A".into(),
+        id: DeviceId([0x3d; 32]),
+        port: 47_480,
+        addresses: vec!["192.168.100.20".parse().unwrap(), "2001:db8::8".parse().unwrap()],
+    }
+}
+
+fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
+    Computer {
+        id: DeviceId([byte; 32]),
+        name: name.into(),
+        addresses: if ip.is_empty() { vec![] } else { vec![format!("{ip}:47480").parse().unwrap()] },
+        status,
+    }
+}
+
+fn scene_empty(s: &mut Ui) {
+    s.net = Some(Snapshot { me: sample_me(), computers: vec![] });
+}
+
+fn scene_computers(s: &mut Ui) {
+    s.net = Some(Snapshot {
+        me: sample_me(),
+        computers: vec![
+            sample("LAPTOP", 0x51, "192.168.100.31", Status::Connected),
+            sample("MEDIA-PC", 0x62, "", Status::Paired),
+            sample("STUDIO", 0x73, "192.168.100.44", Status::Found),
+            sample("WORKSTATION", 0x84, "192.168.100.52", Status::Connecting),
+        ],
+    });
+}
+
+fn scene_pairing(s: &mut Ui) {
+    scene_computers(s);
+    if let Some(net) = &mut s.net {
+        net.computers[2].status =
+            Status::Pairing { code: PairingCode(482_913), confirmed_here: false, confirmed_there: true };
+    }
+}

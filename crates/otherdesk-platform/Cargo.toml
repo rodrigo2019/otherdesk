@@ -1,0 +1,12 @@
+[package]
+name = "otherdesk-platform"
+description = "OS integration for Otherdesk: clipboard, input and virtual desktops."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+otherdesk-proto.workspace = true
+thiserror.workspace = true
