@@ -1,6 +1,7 @@
-//! The notch: a sliver of glass floating under the top middle of a viewer
-//! window. As the pointer comes near it is drawn toward it, grows and
-//! brightens; when the pointer rests on it, it grows into a frosted panel
+//! The notch: a sliver of glass floating, still, under the top middle of a
+//! viewer window. When the pointer comes right by it, a drop gathers on its
+//! edge and leans toward the pointer, like a thin film of water drawn by a
+//! finger; when the pointer rests on it, it grows into a frosted panel
 //! with a live thumbnail of each of the other computer's monitors, and
 //! clicking one shows it. It is drawn here, in software, into a window with
 //! per-pixel alpha (rounded corners, a soft shadow, springs and eased
@@ -68,26 +69,23 @@ const HOVERING: Duration = Duration::from_millis(120);
 const THUMB_FADE: Duration = Duration::from_millis(160);
 
 // Sizes in pixels at 100%, scaled by the window's DPI.
-/// The handle at rest: a sliver of glass just under the top edge.
-const HANDLE_W: f32 = 44.0;
-const HANDLE_H: f32 = 4.0;
-const HANDLE_Y: f32 = 5.0;
-/// How far off the pointer is felt, across and down.
-const REACH_X: f32 = 200.0;
-const REACH_Y: f32 = 110.0;
-/// How the handle answers a pointer right by it: drawn toward it (a share
-/// of the distance, up to a point), longer on each side and more so on the
-/// pointer's, thicker, and lower.
-const PULL: f32 = 0.24;
-const PULL_MOST: f32 = 32.0;
-const GROW_W: f32 = 14.0;
-const LEAN: f32 = 12.0;
-const GROW_H: f32 = 3.0;
-const DROP: f32 = 2.5;
-/// The springs: stiffness and damping, a little under critical, so the
-/// handle overshoots a touch as it is pulled, like something with weight.
-const SPRING: (f32, f32) = (300.0, 26.0);
-const GLOW_SPRING: (f32, f32) = (180.0, 27.0);
+/// The handle: a sliver of glass just under the top edge. It never moves.
+const HANDLE_W: f32 = 36.0;
+const HANDLE_H: f32 = 3.0;
+const HANDLE_Y: f32 = 4.0;
+/// How far off the pointer is felt, across and down: only close by.
+const REACH_X: f32 = 90.0;
+const REACH_Y: f32 = 60.0;
+/// The drop the pointer draws from the handle's lower edge: its radius
+/// from first sign to fully drawn, how far below the edge its middle goes,
+/// and how softly it joins the handle (like surface tension).
+const DROP_R: (f32, f32) = (0.9, 1.6);
+const DROP_FALL: f32 = 2.2;
+const DROP_JOIN: f32 = 2.2;
+/// Springs (stiffness, damping): the drop slides and swells gently, a
+/// touch under critical so it settles like liquid.
+const SLIDE_SPRING: (f32, f32) = (220.0, 26.0);
+const SWELL_SPRING: (f32, f32) = (160.0, 22.0);
 /// Where the pointer opens the handle: wider and taller than it looks.
 const HOT_W: f32 = 180.0;
 const HOT_H: f32 = 16.0;
@@ -380,51 +378,38 @@ impl Spring {
     }
 }
 
-/// The handle at rest, in window pixels: its edges, and how lit it is.
+/// The drop on the handle: where along it, and how drawn (0 to 1).
 #[derive(Clone, Copy, Debug)]
 struct Handle {
-    left: Spring,
-    right: Spring,
-    top: Spring,
-    bottom: Spring,
-    glow: Spring,
+    drop_x: Spring,
+    pull: Spring,
 }
 
-impl Handle {
-    fn edges(&self) -> (f32, f32, f32, f32) {
-        (self.left.at, self.right.at, self.top.at, self.bottom.at)
-    }
-
-    fn middle(&self) -> f32 {
-        (self.left.at + self.right.at) / 2.0
-    }
+/// The handle's edges in a window `middle` across, at `scale`: left,
+/// right, top, bottom.
+fn handle_rect(middle: f32, scale: f32) -> (f32, f32, f32, f32) {
+    let (half, top) = (HANDLE_W * scale / 2.0, HANDLE_Y * scale);
+    (middle - half, middle + half, top, top + HANDLE_H * scale)
 }
 
-/// Where the handle heads with the pointer at `x`, `y` (in the window),
-/// felt `pull` strongly (0 to 1), for a window `middle` across, at `scale`:
-/// left, right, top, bottom.
-fn handle_goal(middle: f32, scale: f32, x: f32, pull: f32) -> [f32; 4] {
-    let s = scale;
-    let dx = x - middle;
-    let off = (dx * PULL).clamp(-PULL_MOST * s, PULL_MOST * s) * pull;
-    let half = (HANDLE_W / 2.0 + GROW_W * pull) * s;
-    let lean = (dx / (REACH_X * s)).clamp(-1.0, 1.0) * LEAN * s * pull;
-    let top = (HANDLE_Y + DROP * pull) * s;
-    [
-        middle + off - half + lean.min(0.0),
-        middle + off + half + lean.max(0.0),
-        top,
-        top + (HANDLE_H + GROW_H * pull) * s,
-    ]
+/// Where along the handle the drop gathers for a pointer at `x`: under
+/// it, kept off the rounded ends.
+fn drop_x(middle: f32, scale: f32, x: f32) -> f32 {
+    let (left, right, top, bottom) = handle_rect(middle, scale);
+    let end = (bottom - top) / 2.0 + 2.0 * scale;
+    x.clamp(left + end, right - end)
 }
 
 /// How strongly a pointer at `x`, `y` (in the window) is felt by a handle
-/// at `middle`, at `scale`: 1 right by it, fading out smoothly.
+/// at `middle`, at `scale`: 1 right by it, falling away fast.
 fn pull_at(middle: f32, scale: f32, x: f32, y: f32) -> f32 {
-    let across = (x - middle) / (REACH_X * scale);
-    let down = (y - HANDLE_Y * scale).max(0.0) / (REACH_Y * scale);
+    let (left, right, _, bottom) = handle_rect(middle, scale);
+    // From the handle itself, not its middle.
+    let across = (x - x.clamp(left, right)) / (REACH_X * scale);
+    let down = (y - bottom).max(0.0) / (REACH_Y * scale);
     let t = (1.0 - (across * across + down * down).sqrt()).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    let t = t * t * (3.0 - 2.0 * t);
+    t * t
 }
 
 /// One monitor's card, in window pixels.
@@ -592,13 +577,7 @@ impl State {
             surface: None,
             pull: 0.0,
             pointer_x: 0.0,
-            handle: Handle {
-                left: Spring::still(0.0),
-                right: Spring::still(0.0),
-                top: Spring::still(0.0),
-                bottom: Spring::still(0.0),
-                glow: Spring::still(0.0),
-            },
+            handle: Handle { drop_x: Spring::still(0.0), pull: Spring::still(0.0) },
             stepped: Instant::now(),
             sensing: false,
             backdrop: None,
@@ -700,14 +679,14 @@ impl State {
         let p = self.openness(Instant::now());
         if p < 0.05 {
             let s = l.scale;
-            return (x - self.handle.middle()).abs() <= HOT_W * s / 2.0 && y <= HOT_H * s;
+            return (x - l.middle).abs() <= HOT_W * s / 2.0 && y <= HOT_H * s;
         }
         let shape = self.shape(p);
         rounded_box(x, y, shape.middle, shape.w, shape.h, shape.radius) <= 0.5
     }
 
-    /// The panel's outline at openness `p`: from the handle, wherever the
-    /// pointer drew it, to the full panel in the middle.
+    /// The panel's outline at openness `p`: from the handle to the full
+    /// panel.
     fn shape(&self, p: f32) -> Shape {
         let s = self.layout.scale;
         let p = if self.animations {
@@ -718,9 +697,9 @@ impl State {
             0.0
         };
         let lerp = |a: f32, b: f32| a + (b - a) * p;
-        let (left, right, top, bottom) = self.handle.edges();
+        let (left, right, top, bottom) = handle_rect(self.layout.middle, s);
         Shape {
-            middle: lerp(self.handle.middle(), self.layout.middle),
+            middle: self.layout.middle,
             w: lerp(right - left, self.layout.panel_w),
             h: lerp(bottom, self.layout.panel_h),
             radius: lerp((bottom - top) / 2.0, PANEL_RADIUS * s),
@@ -728,18 +707,14 @@ impl State {
         }
     }
 
-    /// Puts the handle where it rests, at once.
+    /// Puts the drop away, at once.
     fn settle_handle(&mut self) {
-        let [l, r, t, b] = handle_goal(self.layout.middle, self.layout.scale, self.layout.middle, 0.0);
-        self.handle.left = Spring::still(l);
-        self.handle.right = Spring::still(r);
-        self.handle.top = Spring::still(t);
-        self.handle.bottom = Spring::still(b);
-        self.handle.glow = Spring::still(0.0);
+        self.handle.drop_x = Spring::still(self.layout.middle);
+        self.handle.pull = Spring::still(0.0);
         self.pull = 0.0;
     }
 
-    /// Feels where the pointer is: the handle leans toward it when near.
+    /// Feels where the pointer is: right by the handle, a drop gathers.
     /// Also keeps the glass behind an open panel fresh.
     fn sense(&mut self) {
         let mut c = POINT::default();
@@ -775,21 +750,20 @@ impl State {
         self.backdrop_at = Instant::now();
     }
 
-    /// Moves the handle's springs on to `now`: true while they move.
+    /// Moves the drop's springs on to `now`: true while they move.
     fn step_handle(&mut self, now: Instant) -> bool {
         let dt = now.saturating_duration_since(self.stepped).as_secs_f32().min(0.05);
         self.stepped = now;
         let l = &self.layout;
-        // Without Windows' animations it only brightens.
-        let shape_pull = if self.animations { self.pull } else { 0.0 };
-        let goal = handle_goal(l.middle, l.scale, self.pointer_x, shape_pull);
+        let x = drop_x(l.middle, l.scale, self.pointer_x);
         let h = &mut self.handle;
-        let mut moving = false;
-        for (spring, to) in [&mut h.left, &mut h.right, &mut h.top, &mut h.bottom].into_iter().zip(goal) {
-            moving |= spring.step(to, dt, SPRING);
+        // Where the drop gathers moves only while it shows.
+        if h.pull.at < 0.01 && self.pull > 0.0 {
+            h.drop_x = Spring::still(x);
         }
-        moving |= h.glow.step(self.pull, dt, GLOW_SPRING);
-        moving
+        let sliding = h.drop_x.step(x, dt, SLIDE_SPRING);
+        let swelling = h.pull.step(self.pull, dt, SWELL_SPRING);
+        sliding || swelling
     }
 
     fn card_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -1015,7 +989,7 @@ impl State {
         if p < 0.05 {
             // Where the pointer opens it, all but invisible (Windows passes
             // the pointer through where nothing is drawn).
-            let (hot, mid) = (HOT_W * s / 2.0, self.handle.middle());
+            let (hot, mid) = (HOT_W * s / 2.0, l.middle);
             canvas.fill_rect(mid - hot, 0.0, mid + hot, HOT_H * s, WHITE, 1.0 / 255.0);
         }
         if p > 0.001 {
@@ -1027,8 +1001,11 @@ impl State {
         }
         let glass = if self.animations { 1.0 - (p / 0.22).min(1.0) } else { 1.0 - fade };
         if glass > 0.0 {
-            let (left, right, top, bottom) = self.handle.edges();
-            canvas.glass(left, top, right, bottom, self.handle.glow.at.clamp(0.0, 1.0), glass, s);
+            let pull = self.handle.pull.at.clamp(0.0, 1.2);
+            // Without Windows' animations, no drop: it only brightens.
+            let drop = if self.animations { pull } else { 0.0 };
+            let edges = handle_rect(l.middle, s);
+            canvas.glass(edges, self.handle.drop_x.at, drop, pull.min(1.0), glass, s);
         }
 
         if p > 0.25 && !self.monitors.is_empty() {
@@ -1310,36 +1287,49 @@ impl Canvas<'_> {
         }
     }
 
-    /// The handle: a sliver of frosted glass, `glow` (0 to 1) lit, at
-    /// `alpha`: a soft shadow so it shows on light pictures too, a faint
-    /// halo when lit, a body lighter on top, a bright rim.
-    #[allow(clippy::too_many_arguments)]
-    fn glass(&mut self, left: f32, top: f32, right: f32, bottom: f32, glow: f32, alpha: f32, scale: f32) {
-        let (hw, hh) = (((right - left) / 2.0).max(0.5), ((bottom - top) / 2.0).max(0.5));
+    /// The handle: a sliver of frosted glass with its `edges`, at `alpha`,
+    /// `glow` (0 to 1) lit: a soft shadow so it shows on light pictures too,
+    /// a body lighter on top, a bright rim. A drop `drop` drawn (0 to 1)
+    /// hangs from its lower edge at `drop_x`, joined to it smoothly, like
+    /// water held by surface tension.
+    fn glass(&mut self, edges: (f32, f32, f32, f32), drop_x: f32, drop: f32, glow: f32, alpha: f32, scale: f32) {
+        let (left, right, top, bottom) = edges;
+        let (hw, hh) = ((right - left) / 2.0, (bottom - top) / 2.0);
         let (cx, cy) = (left + hw, top + hh);
-        let r = hh;
-        let (blur, halo, drop) = (3.0 * scale, 10.0 * scale, 1.0 * scale);
-        let reach = halo.max(blur + drop) + 1.0;
-        let (xs, ys) = self.span(left - reach, top - reach, right + reach, bottom + reach);
+        let (blur, below) = (2.5 * scale, 1.0 * scale);
+        // The drop: a small circle sinking out of the edge as it is drawn.
+        let dr = (DROP_R.0 + (DROP_R.1 - DROP_R.0) * drop.min(1.0)) * scale;
+        let dy = bottom - dr + (dr + DROP_FALL * scale) * drop;
+        let join = DROP_JOIN * scale;
+        let shape = |x: f32, y: f32| {
+            let d = rounded_rect(x - cx, y - cy, hw, hh, hh);
+            if drop < 0.01 {
+                return d;
+            }
+            // A smooth union: the two meet in a soft neck.
+            let e = ((x - drop_x).powi(2) + (y - dy).powi(2)).sqrt() - dr;
+            let k = join * drop.min(1.0);
+            let t = (0.5 + 0.5 * (e - d) / k).clamp(0.0, 1.0);
+            e + (d - e) * t - k * t * (1.0 - t)
+        };
+        let reach = blur + below + 1.0;
+        let low = bottom.max(dy + dr);
+        let (xs, ys) = self.span(left - reach, top - reach, right + reach, low + reach);
         for y in ys {
             for x in xs.clone() {
                 let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let d = rounded_rect(fx - cx, fy - cy, hw, hh, r);
-                let under = rounded_rect(fx - cx, fy - cy - drop, hw, hh, r);
+                let under = shape(fx, fy - below);
                 let shade = (1.0 - (under / blur).clamp(0.0, 1.0)).powi(2);
-                self.blend(x, y, [0.0; 3], (0.20 + 0.10 * glow) * shade * alpha);
-                if d > 0.0 && glow > 0.0 {
-                    let f = (1.0 - (d / halo).clamp(0.0, 1.0)).powi(2);
-                    self.blend(x, y, WHITE, 0.16 * glow * f * alpha);
-                }
+                self.blend(x, y, [0.0; 3], (0.14 + 0.04 * glow) * shade * alpha);
+                let d = shape(fx, fy);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    let v = ((fy - top) / (bottom - top).max(1.0)).clamp(0.0, 1.0);
-                    let body = 0.30 - 0.12 * v + 0.40 * glow;
+                    let v = ((fy - top) / (low - top).max(1.0)).clamp(0.0, 1.0);
+                    let body = 0.24 - 0.08 * v + 0.14 * glow;
                     self.blend(x, y, WHITE, body * cov * alpha);
                     // The rim, brightest along the top.
                     let rim = (1.0 - (d + 0.5).abs()).clamp(0.0, 1.0);
-                    self.blend(x, y, WHITE, (0.30 + 0.35 * glow) * (1.2 - v) * rim * alpha);
+                    self.blend(x, y, WHITE, (0.22 + 0.18 * glow) * (1.2 - v) * rim * alpha);
                 }
             }
         }
@@ -1789,35 +1779,30 @@ mod tests {
     }
 
     #[test]
-    fn the_handle_leans_toward_a_near_pointer_and_rests_when_it_leaves() {
+    fn a_drop_gathers_only_right_by_the_handle_and_settles() {
         let (middle, scale) = (300.0, 1.0);
-        assert_eq!(pull_at(middle, scale, middle, 0.0), 1.0);
-        assert_eq!(pull_at(middle, scale, middle + REACH_X + 1.0, 0.0), 0.0);
-        assert_eq!(pull_at(middle, scale, middle, HANDLE_Y + REACH_Y + 1.0), 0.0);
-        let rest = handle_goal(middle, scale, middle, 0.0);
-        assert_eq!(rest, [middle - HANDLE_W / 2.0, middle + HANDLE_W / 2.0, HANDLE_Y, HANDLE_Y + HANDLE_H]);
-        // A pointer off to the right draws it right, longer on that side.
-        let near = handle_goal(middle, scale, middle + 100.0, 1.0);
-        assert!(near[0] > rest[0] && near[1] > rest[1] + GROW_W);
-        assert!(near[1] - (middle + 24.0) > (middle + 24.0) - near[0]);
-        assert!(near[3] - near[2] > HANDLE_H);
-        // Far off, the pull is capped.
-        let far = handle_goal(middle, scale, middle + 1000.0, 1.0);
-        assert!((far[0] + far[1]) / 2.0 - middle <= PULL_MOST + LEAN / 2.0 + 0.01);
+        let (left, right, _, bottom) = handle_rect(middle, scale);
+        assert_eq!(right - left, HANDLE_W);
+        // Right under it, fully; off past its reach, not at all.
+        assert_eq!(pull_at(middle, scale, middle, bottom), 1.0);
+        assert_eq!(pull_at(middle, scale, right + REACH_X + 1.0, bottom), 0.0);
+        assert_eq!(pull_at(middle, scale, middle, bottom + REACH_Y + 1.0), 0.0);
+        // Falls away fast: halfway out it is faint.
+        assert!(pull_at(middle, scale, middle, bottom + REACH_Y / 2.0) < 0.3);
+        // The drop stays on the handle, off its rounded ends.
+        assert!(drop_x(middle, scale, middle + 500.0) < right);
+        assert_eq!(drop_x(middle, scale, middle + 3.0), middle + 3.0);
         // A spring gets there and stops.
         let mut spring = Spring::still(0.0);
-        let mut overshot = false;
         let mut steps = 0;
-        while spring.step(10.0, 1.0 / 120.0, SPRING) {
-            overshot |= spring.at > 10.0;
+        while spring.step(10.0, 1.0 / 120.0, SWELL_SPRING) {
             steps += 1;
             assert!(steps < 240, "a spring that never settles");
         }
-        assert!(overshot, "a touch of overshoot gives it weight");
         assert_eq!(spring.at, 10.0);
     }
 
-    /// Paints the notch at rest, drawn toward a near pointer, half open
+    /// Paints the notch at rest, with a pointer right by it, half open
     /// and open, over a made-up picture of the other computer, with labels
     /// and fake thumbnails, into raw BGRA files in `target` for a look:
     /// `cargo test -p otherdesk-platform -- --ignored notch_pictures`,
@@ -1878,19 +1863,13 @@ mod tests {
                 backdrop.blur(3);
             }
             s.backdrop = Some(backdrop);
-            let near = s.layout.middle + 120.0 * scale;
-            for (name, p, pull) in [("rest", 0.0, 0.0), ("near", 0.0, 0.85), ("half", 0.5, 0.85), ("open", 1.0, 0.85)] {
+            let near = s.layout.middle + 9.0 * scale;
+            for (name, p, pull) in [("rest", 0.0, 0.0), ("near", 0.0, 1.0), ("half", 0.5, 0.0), ("open", 1.0, 0.0)] {
                 s.open = Tween::still(p);
                 s.pull = pull;
                 s.pointer_x = near;
-                let [l, r, t, b] = handle_goal(s.layout.middle, scale, near, pull);
-                s.handle = Handle {
-                    left: Spring::still(l),
-                    right: Spring::still(r),
-                    top: Spring::still(t),
-                    bottom: Spring::still(b),
-                    glow: Spring::still(pull),
-                };
+                s.handle =
+                    Handle { drop_x: Spring::still(drop_x(s.layout.middle, scale, near)), pull: Spring::still(pull) };
                 s.stepped = Instant::now();
                 let mut px = vec![0u8; (w * h * 4) as usize];
                 s.paint(&mut px, Instant::now());
