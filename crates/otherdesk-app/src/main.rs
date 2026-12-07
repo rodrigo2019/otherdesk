@@ -25,18 +25,23 @@ use otherdesk_core::{
 };
 use rune::tok::{self, radius, space, type_};
 use rune::{
-    App, AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextStyle, Tray, TrayError, TrayEvent, TrayIcon, TrayItem,
-    TraySpec, Tx, col, el, row, text,
+    App, AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, Pixels, ScrollSpec, TextStyle, Titlebar, Tray, TrayError,
+    TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, el, row, text,
 };
 
-#[derive(Default)]
 struct Ui {
     node: Option<Node>,
     net: Option<Snapshot>,
     error: Option<String>,
+    /// The logo in the window's own titlebar, decoded once.
+    logo: Pixels,
 }
 
 impl Ui {
+    fn new() -> Self {
+        Ui { node: None, net: None, error: None, logo: logo() }
+    }
+
     fn refresh(&mut self) {
         if let Some(node) = &self.node {
             self.net = Some(node.snapshot());
@@ -54,15 +59,41 @@ impl Ui {
 
 const CODE_STYLE: TextStyle = TextStyle::new(30.0, 600.0);
 
+/// The window draws its own titlebar instead of Windows' (see `main`), this
+/// many points tall, with the caption buttons Rune draws at its trailing end.
+const TITLEBAR_HEIGHT: f32 = 40.0;
+
 fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let dark = cx.system_dark();
     let t = tok::theme(dark);
-    let mut page = col().key("window").w_full().h_full().fill(t.bg).px(space::S6).py(space::S6).gap(space::S6).child(
-        col()
-            .key("header")
-            .gap(space::S1)
-            .child(text("Otherdesk").key("title").font(type_::TITLE).color(t.text))
-            .child(text("Turn a virtual desktop into another computer.").font(type_::BODY).color(t.text_secondary)),
+    let insets = cx.chrome_insets();
+    cx.caption_color(t.text);
+    col().key("window").w_full().h_full().fill(t.bg).child(titlebar(s, insets, t)).child(
+        col().key("page/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(page(s, t, dark)),
+    )
+}
+
+/// The band at the top of the window: drags it, double-click maximizes,
+/// right-click opens the window menu, with Otherdesk's logo and name in it.
+fn titlebar(s: &Ui, insets: rune::ChromeInsets, t: tok::Theme) -> El {
+    row()
+        .key("titlebar")
+        .w_full()
+        .h(TITLEBAR_HEIGHT)
+        .pl(insets.leading + space::S6)
+        .pr(insets.trailing + space::S6)
+        .gap(space::S2)
+        .center_y()
+        .fill(t.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.card_border)
+        .window_drag()
+        .child(el().key("logo").size(18.0, 18.0).pixels(&s.logo).a11y_hidden())
+        .child(text("Otherdesk").key("title").font(type_::LABEL).color(t.text))
+}
+
+fn page(s: &Ui, t: tok::Theme, dark: bool) -> El {
+    let mut page = col().key("page").w_full().px(space::S6).py(space::S6).gap(space::S6).child(
+        text("Turn a virtual desktop into another computer.").key("tagline").font(type_::BODY).color(t.text_secondary),
     );
     if let Some(error) = &s.error {
         page =
@@ -541,8 +572,11 @@ fn main() {
     let app = App::new(AppSpec::<Ui> {
         on_key: Some(on_key),
         scenes: &[("empty", scene_empty), ("computers", scene_computers), ("pairing", scene_pairing)],
-        ..AppSpec::new("Otherdesk", (520.0, 720.0), Ui::default, view)
+        ..AppSpec::new("Otherdesk", (520.0, 720.0), Ui::new, view)
     })
+    // Our own titlebar in place of Windows': the view draws it, Rune adds the
+    // caption buttons and keeps snap layouts, resizing and the window menu.
+    .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
     .keep_running();
 
     // The tray must outlive `app.run()`: dropping it removes the icon.
@@ -613,6 +647,26 @@ const TRAY_PNGS: [&[u8]; 6] = [
     include_bytes!("../../../assets/brand/png/otherdesk-32.png"),
     include_bytes!("../../../assets/brand/png/otherdesk-44.png"),
 ];
+
+/// The logo for the titlebar: the 64 px drawing, sharp up to 3× scaling.
+fn logo() -> Pixels {
+    const PNG: &[u8] = include_bytes!("../../../assets/brand/png/otherdesk-64.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let decoded = decoder.read_info().ok().and_then(|mut reader| {
+        let mut buf = vec![0; reader.output_buffer_size()?];
+        let info = reader.next_frame(&mut buf).ok()?;
+        buf.truncate(info.buffer_size());
+        let rgba = match info.color_type {
+            png::ColorType::Rgba => buf,
+            png::ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+            _ => return None,
+        };
+        Some(Pixels::from_rgba(info.width, info.height, rgba))
+    });
+    // The file is built in, so this only fails if it's replaced by a broken one.
+    decoded.unwrap_or_default()
+}
 
 /// The id `build.rs` gives the .exe's icon resource.
 #[cfg(windows)]
