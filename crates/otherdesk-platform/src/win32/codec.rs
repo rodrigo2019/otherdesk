@@ -77,6 +77,9 @@ fn subtype(codec: VideoCodec) -> GUID {
         VideoCodec::H264 => MFVideoFormat_H264,
         VideoCodec::Hevc => MFVideoFormat_HEVC,
         VideoCodec::Av1 => MFVideoFormat_AV1,
+        // Not one of Media Foundation's (see `crate::lossless`): no
+        // encoder or decoder is found for it.
+        VideoCodec::Lossless => GUID::zeroed(),
     }
 }
 
@@ -326,7 +329,7 @@ impl MfEncoder {
                     eAVEncH264VProfile_Base.0 as u32,
                 ],
                 VideoCodec::Hevc => &[eAVEncH265VProfile_Main_420_8.0 as u32],
-                VideoCodec::Av1 => &[],
+                VideoCodec::Av1 | VideoCodec::Lossless => &[],
             };
             let mut set = false;
             for &p in profiles {
@@ -490,7 +493,7 @@ pub(crate) fn is_keyframe(data: &[u8], codec: VideoCodec) -> bool {
     match codec {
         VideoCodec::H264 => nal_types(data, codec).any(|t| t == 5),
         VideoCodec::Hevc => nal_types(data, codec).any(|t| (16..=21).contains(&t)),
-        VideoCodec::Av1 => true,
+        VideoCodec::Av1 | VideoCodec::Lossless => true,
     }
 }
 
@@ -498,7 +501,7 @@ fn has_parameters(data: &[u8], codec: VideoCodec) -> bool {
     match codec {
         VideoCodec::H264 => nal_types(data, codec).any(|t| t == 7),
         VideoCodec::Hevc => nal_types(data, codec).any(|t| t == 32),
-        VideoCodec::Av1 => true,
+        VideoCodec::Av1 | VideoCodec::Lossless => true,
     }
 }
 

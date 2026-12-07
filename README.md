@@ -146,6 +146,15 @@ asked, and a change takes effect at once.
 | **Best (LAN)** (default) | a wired local network | 60 | about 50 Mbit/s | the same as the screen to the eye |
 | **Balanced** | Wi-Fi | 60 | about 20 Mbit/s | the same as the screen to the eye |
 | **Data saver** | a VPN or the internet | 30 | a few Mbit/s | sharp text, after a moment |
+| **Lossless** | a wired gigabit network | 60 | about 280 Mbit/s | exactly the screen, always |
+
+**Lossless** sends no video at all: the screen is cut into 64×64 squares,
+only the squares that changed are sent, every pixel exactly, compressed
+with [zstd](https://facebook.github.io/zstd/) in as many parts as the
+processor has threads. A word typed costs a few KB; a whole 1920×1200 screen
+of text scrolling about 560 KB a picture (16 times smaller than the pixels
+themselves), 3 ms to pack and 3 ms to unpack. If the network can't keep up,
+pictures are skipped, never blurred.
 
 What makes it sharp:
 
@@ -165,6 +174,11 @@ What makes it sharp:
 - **Shrinking by area.** A screen sent smaller is resampled with each
   pixel's exact coverage (BT.709 color throughout) instead of averaging
   whole blocks of pixels.
+- **Enlarging sharply.** A screen smaller than the one showing it (a Full
+  HD desktop on a 2880×1800 notebook) is made bigger by Otherdesk with a
+  Catmull-Rom filter, to exactly the size it shows at, instead of being
+  left to Windows' bilinear stretch, which blurs text. It can't add detail
+  the smaller screen doesn't have: text there is drawn with fewer pixels.
 
 Measured on a 2880×1800 screen of text sent at 1728×1080 (Snapdragon X
 encoder, Microsoft's software decoder), against the screen shrunk exactly;
@@ -185,9 +199,9 @@ network or decoder lags, **Smoothest** lets two wait. **Codec** (CLI:
 `codec auto|h264|hevc|av1`) is H.264 unless you pick another: HEVC needs
 less data but Microsoft's decoder holds each picture back by one, AV1 needs
 the least but encodes slower; a codec either computer lacks falls back to
-H.264. CLI: `quality best|balanced|saver`.
+H.264. CLI: `quality best|balanced|saver|lossless`.
 
-The two computers must run the same version of Otherdesk (protocol 10).
+The two computers must run the same version of Otherdesk (protocol 11).
 
 ## Roadmap
 

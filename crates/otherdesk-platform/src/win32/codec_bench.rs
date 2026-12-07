@@ -401,3 +401,92 @@ fn video_quality() {
         save_shots(&r, (w / 2 - 200, h / 3, 400, 220), 2);
     }
 }
+
+/// How sharp a picture sent smaller than the screen showing it comes out
+/// once made bigger, by filter; and what sending pictures exactly costs.
+/// Run with `cargo test --release -p otherdesk-platform --lib -- --ignored
+/// --nocapture lossless_and_enlarging`.
+#[test]
+#[ignore]
+fn lossless_and_enlarging() {
+    use crate::screen::{catmull_rom, resize, resize_with};
+    let screen = screen();
+    let (big_w, big_h) = (screen.width, screen.height);
+    // The same screen as a computer with fewer pixels would show it.
+    let (w, h) = ((big_w * 2 / 3) & !1, (big_h * 2 / 3) & !1);
+    let small = resize(&screen, w, h);
+    let want = reference(&screen, big_w, big_h);
+    let bilinear = |t: f64| (1.0 - t.abs()).max(0.0);
+    let lanczos3 = |t: f64| {
+        let t = t.abs();
+        if t < 1e-9 {
+            1.0
+        } else if t < 3.0 {
+            let pt = std::f64::consts::PI * t;
+            3.0 * pt.sin() * (pt / 3.0).sin() / (pt * pt)
+        } else {
+            0.0
+        }
+    };
+    type Kernel = fn(f64) -> f64;
+    let filters: [(&str, usize, Kernel); 3] =
+        [("bilinear (Windows)", 1, bilinear), ("catmull-rom", 2, catmull_rom), ("lanczos-3", 3, lanczos3)];
+    let mut shots = vec![crop(&screen, big_w / 2 - 300, big_h / 3, 600, 330, 1)];
+    for (name, support, kernel) in filters {
+        let t = Instant::now();
+        let up = resize_with(&small, big_w, big_h, support, kernel);
+        let took = t.elapsed();
+        let p = psnr(&want, &up);
+        println!("{w}x{h} made {big_w}x{big_h} with {name:<20} {:.1}/{:.1} dB, {took:?}", p.0, p.1);
+        shots.push(crop(&up, big_w / 2 - 300, big_h / 3, 600, 330, 1));
+    }
+    if let Some(dir) = std::env::var_os("OTHERDESK_BENCH_OUT") {
+        save_png(&Path::new(&dir).join("enlarging.png"), &side_by_side(&shots));
+    }
+
+    // Sending the smaller one exactly: a keyframe, then a scroll.
+    let mut enc = crate::LosslessEncoder::new(w, h);
+    let mut dec = crate::LosslessDecoder::new();
+    let t = Instant::now();
+    let key = enc.encode(&small, true).unwrap();
+    let key_took = t.elapsed();
+    let t = Instant::now();
+    assert_eq!(dec.decode(&key, w, h).unwrap().unwrap(), small);
+    println!(
+        "lossless {w}x{h}: keyframe {} KB ({:.1}x smaller), encode {key_took:?}, decode {:?}",
+        key.len() / 1024,
+        (w * h * 4) as f64 / key.len() as f64,
+        t.elapsed()
+    );
+    let (mut bytes, mut enc_t, mut dec_t) = (0, Vec::new(), Vec::new());
+    let frames = 60;
+    for i in 1..=frames {
+        let f = scrolled(&small, i * 5);
+        let t = Instant::now();
+        let data = enc.encode(&f, false).unwrap();
+        enc_t.push(t.elapsed());
+        let t = Instant::now();
+        let back = dec.decode(&data, w, h).unwrap().unwrap();
+        dec_t.push(t.elapsed());
+        assert!(back == f, "came back different");
+        bytes += data.len();
+    }
+    let per = bytes / frames as usize;
+    println!(
+        "lossless scrolling: {} KB/frame ({} Mbit/s at 60), encode {:?}, decode {:?}",
+        per / 1024,
+        per * 8 * 60 / 1_000_000,
+        mid(&mut enc_t),
+        mid(&mut dec_t)
+    );
+    // Typing: a word's worth of pixels changes.
+    let mut typed = small.clone();
+    for y in 300..316 {
+        for x in 400..460 {
+            typed.bgra[(y * w as usize + x) * 4] ^= 0x40;
+        }
+    }
+    let _ = enc.encode(&small, true).unwrap();
+    let data = enc.encode(&typed, false).unwrap();
+    println!("lossless typing a word: {} bytes", data.len());
+}

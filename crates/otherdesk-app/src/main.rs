@@ -358,6 +358,7 @@ fn stream_section(stream: &StreamSettings, t: tok::Theme, dark: bool) -> El {
         ("max", "Best (LAN)", StreamQuality::Max),
         ("balanced", "Balanced", StreamQuality::Balanced),
         ("saver", "Data saver", StreamQuality::Saver),
+        ("lossless", "Lossless", StreamQuality::Lossless),
     ]
     .into_iter()
     .map(|(key, label, quality)| pick(format!("quality/{key}"), label, StreamSettings { quality, ..stream }))
@@ -369,6 +370,9 @@ fn stream_section(stream: &StreamSettings, t: tok::Theme, dark: bool) -> El {
         StreamQuality::Balanced => "Sharp text with less data: about 20 Mbit/s while text scrolls.",
         StreamQuality::Saver => {
             "For a slow or far network (a VPN, the internet): 30 pictures a second, a few Mbit/s. Text sharpens when the screen stops changing."
+        }
+        StreamQuality::Lossless => {
+            "Every pixel exactly as on the other screen, moving or still: no video at all. Only for a wired gigabit network, up to about 300 Mbit/s while the whole screen scrolls."
         }
     };
     rows.push(choices("quality", "Quality", Some(about), quality, t));
@@ -397,8 +401,12 @@ fn stream_section(stream: &StreamSettings, t: tok::Theme, dark: bool) -> El {
         None | Some(VideoCodec::H264) => "H.264 works everywhere and its decoder shows each picture at once.",
         Some(VideoCodec::Hevc) => "HEVC needs less data, but its decoder holds each picture back by one.",
         Some(VideoCodec::Av1) => "AV1 needs the least data, but encodes slower. H.264 is used where it's missing.",
+        Some(VideoCodec::Lossless) => "",
     };
-    rows.push(choices("codec", "Codec", Some(about), codec, t));
+    // Lossless pictures aren't video: no codec to pick.
+    if stream.quality != StreamQuality::Lossless {
+        rows.push(choices("codec", "Codec", Some(about), codec, t));
+    }
     section("stream", "Streaming other screens here", t, rows, "")
 }
 
