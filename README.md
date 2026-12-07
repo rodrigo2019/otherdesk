@@ -135,6 +135,28 @@ UAC prompt: the window says so. CLI: `desktops` lists the desktops,
 `desktop new 1` makes one for computer 1, `desktop 2 1` makes desktop 2 show
 computer 1, `desktop 2 none` undoes it and `desktop 2 remove` removes it.
 
+## Another computer's files in This PC
+
+A paired computer can show up in Explorer's **This PC** as a drive of its
+own, named after it, next to your disks, the way a phone does with Phone
+Link. Inside are its drives (`C`, `D`…) as folders, and you can open, copy,
+change, rename and delete anything there, as the person signed in on that
+computer could.
+
+That is a lot to hand over, so each computer decides: it is off until you
+turn on **Let paired computers open this computer's files** in the **Files**
+section on the computer whose files they are (CLI: `drives on|off`). Turning
+it off takes the drive away from the others at once. The Files section shows
+which computers have yours open, and next to each connected computer, where
+its files are here (**Open** shows them in Explorer; CLI: `open N`).
+
+Showing the drive needs [WinFsp](https://winfsp.dev), a free driver that lets
+programs add drives to Windows, installed on the computer that *looks*; the
+computer whose files they are needs nothing extra. Without WinFsp, Otherdesk
+says so in the Files section and works as before. Files travel over the same
+encrypted connection as everything else, read and written as you use them, so
+nothing is copied ahead of time.
+
 ## Roadmap
 
 - [x] Peer protocol: framed messages, handshake with protocol version
@@ -149,6 +171,7 @@ computer 1, `desktop 2 none` undoes it and `desktop 2 remove` removes it.
 - [x] Show the peer's screen on its desktop (Windows)
 - [x] Mouse and keyboard on the peer's screen (Windows)
 - [x] Pick which of the other computer's monitors to see
+- [x] The other computer's files in This PC, as a drive (Windows, with WinFsp)
 - [ ] Adapt video quality to the network
 - [ ] Sound; the lock screen and UAC prompts (needs a service)
 - [ ] Linux and macOS
@@ -159,9 +182,9 @@ computer 1, `desktop 2 none` undoes it and `desktop 2 remove` removes it.
 |---|---|
 | [`otherdesk-app`](crates/otherdesk-app) | Tray icon and settings window, built with [Rune](https://github.com/anomalyco/rune) |
 | [`otherdesk`](crates/otherdesk) | The same without a window: `otherdesk run` |
-| [`otherdesk-core`](crates/otherdesk-core) | The engine: identity, encrypted connections, discovery, pairing, clipboard and screen sharing |
+| [`otherdesk-core`](crates/otherdesk-core) | The engine: identity, encrypted connections, discovery, pairing, clipboard, screen and file sharing |
 | [`otherdesk-proto`](crates/otherdesk-proto) | Messages peers exchange, and how they are framed on the wire |
-| [`otherdesk-platform`](crates/otherdesk-platform) | What Otherdesk needs from the OS: clipboard, screen capture and video, virtual desktops (done for Windows), input |
+| [`otherdesk-platform`](crates/otherdesk-platform) | What Otherdesk needs from the OS: clipboard, screen capture and video, virtual desktops, drives (done for Windows), input |
 
 Only `otherdesk-app` depends on Rune. Rune is pre-release and pinned to one
 revision in the root `Cargo.toml`; to bump it, change that revision everywhere

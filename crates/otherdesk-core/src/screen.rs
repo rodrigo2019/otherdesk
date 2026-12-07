@@ -10,9 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use otherdesk_platform::{
-    Capture, DesktopId, Desktops, Encoder, InputEvent, ScreenArea, Screens, Viewer, video_size,
-};
+use otherdesk_platform::{Capture, DesktopId, Desktops, Encoder, InputEvent, ScreenArea, Screens, Viewer, video_size};
 use otherdesk_proto::{
     Message, PROTOCOL_VERSION, ScreenUpdate, read_message, read_update, write_message, write_update,
 };
@@ -578,6 +576,7 @@ mod tests {
             clipboard: None,
             screens: Some(Arc::new(screens.clone())),
             desktops: Some(Box::new(desktops.clone())),
+            mounter: None,
         };
         Node::start(config, |_| {}).unwrap()
     }

@@ -1,0 +1,1044 @@
+//! Paired computers' drives: serving this computer's files to the ones
+//! allowed to open them, and showing theirs here as a drive.
+//!
+//! Opening another computer's drives uses a connection of its own: after
+//! `OpenDrives`, it carries file requests one way and their answers the
+//! other, many at a time. The computer whose files they are answers as the
+//! person signed in there, so whatever that person can open, change or
+//! delete, a paired computer can too, once this is turned on there.
+
+use std::collections::HashMap;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use otherdesk_platform::{DriveSource, MountedDrive};
+use otherdesk_proto::{
+    FsError, FsInfo, FsOk, FsOp, FsReply, FsRequest, Message, PROTOCOL_VERSION, read_fs_reply, read_fs_request,
+    read_message, write_fs_reply, write_fs_request, write_message,
+};
+
+use crate::identity::DeviceId;
+use crate::node::{CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, Inner, Phase, spawn};
+use crate::secure::{self, Channel, SecureWriter};
+
+/// How often an idle drives connection says it is still there.
+const PING_EVERY: Duration = Duration::from_secs(20);
+/// A drives connection with nothing received for this long is gone.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one request may take: a slow disk, a big read.
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Requests the computer whose files they are works on at once.
+const WORKERS: usize = 8;
+/// Most files one connection may hold open.
+const MAX_OPEN: usize = 10_000;
+/// Most bytes one read answers with; Explorer asks for far less.
+const MAX_READ: u32 = 16 << 20;
+
+/// Another computer's drives as seen here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveState {
+    /// Connecting and making the drive.
+    Opening,
+    /// Its drives are here, at this path (`Z:`).
+    Ready(String),
+    /// They can't be shown here, and why.
+    Failed(String),
+}
+
+/// A paired computer's drives shown here (or on their way).
+pub(crate) struct Mount {
+    /// The connection they came with: a newer one replaces them.
+    pub(crate) serial: u64,
+    pub(crate) state: DriveState,
+    drive: Option<Box<dyn MountedDrive>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Showing other computers' drives here.
+
+/// A paired computer said whether we may open its drives.
+pub(crate) fn offered(inner: &Arc<Inner>, peer: DeviceId, serial: u64, open: bool) {
+    if !open {
+        return forget(inner, peer, None);
+    }
+    let Some(mounter) = inner.mounter.clone() else { return };
+    let (name, replaced) = {
+        let mut st = inner.state();
+        let Some(session) = st.sessions.get(&peer).filter(|s| s.serial == serial && s.phase == Phase::Connected) else {
+            return;
+        };
+        let name = session.name.clone();
+        // Already there or on its way; one that failed is tried again.
+        if st.mounts.get(&peer).is_some_and(|m| m.serial == serial && !matches!(m.state, DriveState::Failed(_))) {
+            return;
+        }
+        let replaced = st.mounts.insert(peer, Mount { serial, state: DriveState::Opening, drive: None });
+        (name, replaced)
+    };
+    // Unmounting waits for operations under way: not with the state locked.
+    drop(replaced);
+    inner.changed();
+    let weak = Arc::downgrade(inner);
+    spawn("otherdesk-mount", move || {
+        let Some(inner) = weak.upgrade() else { return };
+        let result = DriveClient::connect(&inner, peer)
+            .and_then(|client| mounter.mount(&name, client).map_err(|e| e.to_string()));
+        let mut stale = None;
+        {
+            let mut st = inner.state();
+            match st.mounts.get_mut(&peer) {
+                Some(m) if m.serial == serial && m.state == DriveState::Opening => match result {
+                    Ok(drive) => {
+                        m.state = DriveState::Ready(drive.path());
+                        m.drive = Some(drive);
+                    }
+                    Err(e) => m.state = DriveState::Failed(e),
+                },
+                // Taken back, or the connection changed, meanwhile.
+                _ => stale = result.ok(),
+            }
+        }
+        drop(stale);
+        inner.changed();
+    });
+}
+
+/// Removes a paired computer's drives from here: all of them, or only
+/// those that came with connection `serial`.
+pub(crate) fn forget(inner: &Inner, peer: DeviceId, serial: Option<u64>) {
+    let gone = {
+        let mut st = inner.state();
+        match st.mounts.get(&peer) {
+            Some(m) if serial.is_none_or(|s| s == m.serial) => st.mounts.remove(&peer),
+            _ => None,
+        }
+    };
+    // Unmounting waits for operations under way: not with the state locked.
+    if let Some(m) = gone {
+        drop(m);
+        inner.changed();
+    }
+}
+
+/// Removes every drive shown here.
+pub(crate) fn forget_all(inner: &Inner) {
+    let gone: Vec<Mount> = inner.state().mounts.drain().map(|(_, m)| m).collect();
+    drop(gone);
+}
+
+/// A connection to another computer's drives.
+pub(crate) struct DriveClient {
+    writer: Mutex<SecureWriter>,
+    shared: Arc<Waiting>,
+    next: AtomicU64,
+}
+
+/// An answer to a request, and the bytes it brought.
+type Reply = (Result<FsOk, FsError>, Vec<u8>);
+
+/// Requests sent and not answered yet.
+#[derive(Default)]
+struct Waiting {
+    replies: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
+    closed: AtomicBool,
+}
+
+impl Waiting {
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        // Dropping the senders wakes everyone still waiting.
+        lock(&self.replies).clear();
+    }
+}
+
+impl DriveClient {
+    pub(crate) fn connect(inner: &Arc<Inner>, peer: DeviceId) -> Result<Arc<DriveClient>, String> {
+        let addr = inner
+            .state()
+            .sessions
+            .get(&peer)
+            .filter(|s| s.phase == Phase::Connected)
+            .map(|s| s.listens_on)
+            .ok_or("that computer isn't connected")?;
+        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
+        let setup = |tcp: &TcpStream| -> io::Result<()> {
+            tcp.set_nodelay(true)?;
+            tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+            tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+        };
+        setup(&tcp).map_err(|e| e.to_string())?;
+        let mut ch = secure::connect(tcp, &inner.me).map_err(|e| e.to_string())?;
+        if ch.remote != peer {
+            return Err("a different computer answered".into());
+        }
+        let unexpected = || "the other computer answered something unexpected".to_owned();
+        write_message(&mut ch.writer, &Message::OpenDrives).map_err(|e| e.to_string())?;
+        match read_message(&mut ch.reader).map_err(|e| e.to_string())? {
+            Message::Hello { version, .. } if version == PROTOCOL_VERSION => {}
+            _ => return Err(unexpected()),
+        }
+        match read_message(&mut ch.reader).map_err(|e| e.to_string())? {
+            Message::DrivesStart => {}
+            Message::DrivesError(e) => return Err(e),
+            _ => return Err(unexpected()),
+        }
+        let _ = ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT));
+        let _ = ch.reader.tcp().set_write_timeout(Some(CALL_TIMEOUT));
+
+        let shared = Arc::new(Waiting::default());
+        let client =
+            Arc::new(DriveClient { writer: Mutex::new(ch.writer), shared: shared.clone(), next: AtomicU64::new(1) });
+        let mut reader = ch.reader;
+        spawn("otherdesk-drives-in", move || {
+            while let Ok((reply, data)) = read_fs_reply(&mut reader) {
+                if let Some(tx) = lock(&shared.replies).remove(&reply.id) {
+                    let _ = tx.send((reply.result, data));
+                }
+            }
+            shared.close();
+        });
+        let weak = Arc::downgrade(&client);
+        spawn("otherdesk-drives-ping", move || ping_loop(weak));
+        Ok(client)
+    }
+}
+
+fn ping_loop(client: Weak<DriveClient>) {
+    loop {
+        std::thread::sleep(PING_EVERY);
+        let Some(client) = client.upgrade() else { return };
+        if client.shared.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if client.call(FsOp::Ping, &[]).is_err() {
+            lock(&client.writer).shutdown();
+            return;
+        }
+    }
+}
+
+impl Drop for DriveClient {
+    fn drop(&mut self) {
+        lock(&self.writer).shutdown();
+    }
+}
+
+impl DriveSource for DriveClient {
+    fn call(&self, op: FsOp, data: &[u8]) -> Result<(FsOk, Vec<u8>), FsError> {
+        let lost = || FsError::Other("the connection to the other computer was lost".into());
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(lost());
+        }
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        lock(&self.shared.replies).insert(id, tx);
+        let sent = {
+            let mut w = lock(&self.writer);
+            let sent = write_fs_request(&mut *w, &FsRequest { id, op }, data);
+            if sent.is_err() {
+                w.shutdown();
+            }
+            sent
+        };
+        if sent.is_err() {
+            lock(&self.shared.replies).remove(&id);
+            return Err(lost());
+        }
+        match rx.recv_timeout(CALL_TIMEOUT) {
+            Ok((result, data)) => result.map(|ok| (ok, data)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.shared.replies).remove(&id);
+                Err(FsError::Other("the other computer took too long to answer".into()))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(lost()),
+        }
+    }
+}
+
+// Serving this computer's drives.
+
+/// Answers a paired computer's file requests on the connection it opened
+/// for them, until it closes it or may no longer.
+pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel) {
+    let allowed = |inner: &Inner| inner.settings().share_drives && inner.state().paired.contains(&remote);
+    let Some(name) = inner.state().paired.get(&remote).map(|p| p.name.clone()) else {
+        let _ = write_message(&mut ch.writer, &Message::DrivesError("this computer isn't paired".into()));
+        return ch.writer.shutdown();
+    };
+    if !allowed(inner) {
+        let why = "that computer doesn't let others open its drives";
+        let _ = write_message(&mut ch.writer, &Message::DrivesError(why.into()));
+        return ch.writer.shutdown();
+    }
+    if write_message(&mut ch.writer, &Message::DrivesStart).is_err() {
+        return;
+    }
+    let serial = inner.next_serial.fetch_add(1, Ordering::SeqCst);
+    inner.state().browsers.push((serial, name));
+    inner.changed();
+
+    let _ = ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT));
+    let _ = ch.reader.tcp().set_write_timeout(Some(CALL_TIMEOUT));
+    let writer = Arc::new(Mutex::new(ch.writer));
+    let local = Arc::new(Local::default());
+    let (tx, rx) = mpsc::channel::<(FsRequest, Vec<u8>)>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..WORKERS {
+        let (rx, writer, local) = (rx.clone(), writer.clone(), local.clone());
+        spawn("otherdesk-drives-work", move || {
+            loop {
+                let next = lock(&rx).recv();
+                let Ok((request, data)) = next else { return };
+                let (result, out) = match local.run(request.op, &data) {
+                    Ok((ok, out)) => (Ok(ok), out),
+                    Err(e) => (Err(e), Vec::new()),
+                };
+                let mut w = lock(&writer);
+                if write_fs_reply(&mut *w, &FsReply { id: request.id, result }, &out).is_err() {
+                    w.shutdown();
+                }
+            }
+        });
+    }
+    let mut reader = ch.reader;
+    while let Ok(request) = read_fs_request(&mut reader) {
+        if !allowed(inner) {
+            break;
+        }
+        if tx.send(request).is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    lock(&writer).shutdown();
+    inner.state().browsers.retain(|(s, _)| *s != serial);
+    inner.changed();
+}
+
+/// This computer's files, as one connection uses them.
+#[derive(Default)]
+struct Local {
+    open: Mutex<HashMap<u64, Arc<File>>>,
+    next: AtomicU64,
+}
+
+type Answer = Result<(FsOk, Vec<u8>), FsError>;
+
+impl Local {
+    fn run(&self, op: FsOp, data: &[u8]) -> Answer {
+        let ok = |ok| Ok((ok, Vec::new()));
+        match op {
+            FsOp::Ping => ok(FsOk::Done),
+            FsOp::Stat { path } => ok(FsOk::Info(stat(&path)?)),
+            FsOp::List { path } => ok(FsOk::List(list(&path)?)),
+            FsOp::Open { path, write, create } => {
+                let local = file_path(&path)?;
+                if !create && fs::metadata(&local).map_err(fs_error)?.is_dir() {
+                    return Err(FsError::IsADirectory);
+                }
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(write || create)
+                    .create_new(create)
+                    .open(&local)
+                    .map_err(fs_error)?;
+                let info = info_of(name_of(&path), &file.metadata().map_err(fs_error)?);
+                let mut open = lock(&self.open);
+                if open.len() >= MAX_OPEN {
+                    return Err(FsError::Other("too many open files".into()));
+                }
+                let handle = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+                open.insert(handle, Arc::new(file));
+                ok(FsOk::Opened { handle, info })
+            }
+            FsOp::MakeDir { path } => {
+                let local = file_path(&path)?;
+                fs::create_dir(&local).map_err(fs_error)?;
+                ok(FsOk::Info(info_of(name_of(&path), &fs::metadata(&local).map_err(fs_error)?)))
+            }
+            FsOp::Read { handle, offset, len } => {
+                let file = self.file(handle)?;
+                let mut buf = vec![0u8; len.min(MAX_READ) as usize];
+                let mut got = 0;
+                while got < buf.len() {
+                    match read_at(&file, &mut buf[got..], offset + got as u64) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(fs_error(e)),
+                    }
+                }
+                buf.truncate(got);
+                Ok((FsOk::Data { len: got as u32 }, buf))
+            }
+            FsOp::Write { handle, offset, within, .. } => {
+                let file = self.file(handle)?;
+                let size = file.metadata().map_err(fs_error)?.len();
+                let offset = offset.unwrap_or(size);
+                let len = if within { data.len().min(size.saturating_sub(offset) as usize) } else { data.len() };
+                let mut done = 0;
+                while done < len {
+                    match write_at(&file, &data[done..len], offset + done as u64) {
+                        Ok(0) => return Err(FsError::Full),
+                        Ok(n) => done += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(fs_error(e)),
+                    }
+                }
+                let info = info_of(String::new(), &file.metadata().map_err(fs_error)?);
+                ok(FsOk::Written { len: len as u32, info })
+            }
+            FsOp::SetSize { handle, size } => {
+                let file = self.file(handle)?;
+                file.set_len(size).map_err(fs_error)?;
+                ok(FsOk::Info(info_of(String::new(), &file.metadata().map_err(fs_error)?)))
+            }
+            FsOp::SetInfo { path, attributes, created, accessed, modified } => {
+                let local = file_path(&path)?;
+                set_times(&local, created, accessed, modified)?;
+                if let Some(a) = attributes {
+                    otherdesk_platform::set_attributes(&local, a & !0x10).map_err(|e| FsError::Other(e.to_string()))?;
+                }
+                ok(FsOk::Info(info_of(name_of(&path), &fs::metadata(&local).map_err(fs_error)?)))
+            }
+            FsOp::Flush { handle } => {
+                self.file(handle)?.sync_all().map_err(fs_error)?;
+                ok(FsOk::Done)
+            }
+            FsOp::Close { handle } => {
+                lock(&self.open).remove(&handle);
+                ok(FsOk::Done)
+            }
+            FsOp::Delete { path, dir } => {
+                let local = file_path(&path)?;
+                if dir { fs::remove_dir(&local) } else { fs::remove_file(&local) }.map_err(fs_error)?;
+                ok(FsOk::Done)
+            }
+            FsOp::Rename { from, to, replace } => {
+                let (local_from, local_to) = (file_path(&from)?, file_path(&to)?);
+                // A change of case only is the same file, not one in the way.
+                let same = from.to_lowercase() == to.to_lowercase();
+                if !replace && !same && fs::symlink_metadata(&local_to).is_ok() {
+                    return Err(FsError::Exists);
+                }
+                fs::rename(&local_from, &local_to).map_err(fs_error)?;
+                ok(FsOk::Done)
+            }
+            FsOp::Space => {
+                let (total, free) = roots()
+                    .iter()
+                    .filter_map(|(_, root)| otherdesk_platform::disk_space(root))
+                    .fold((0, 0), |(t, f), (dt, df)| (t + dt, f + df));
+                ok(FsOk::Space { total, free })
+            }
+        }
+    }
+
+    fn file(&self, handle: u64) -> Result<Arc<File>, FsError> {
+        lock(&self.open).get(&handle).cloned().ok_or_else(|| FsError::Other("that file isn't open".into()))
+    }
+}
+
+/// The top level: one folder per drive, by name, and where it is.
+fn roots() -> Vec<(String, PathBuf)> {
+    #[cfg(windows)]
+    {
+        // Looking at every drive takes a while, and every request needs
+        // the list: keep it for a few seconds.
+        // Not locked while looking: looking at a drive another computer's
+        // files are shown on may take a while.
+        static CACHE: Mutex<Option<(Instant, Vec<char>)>> = Mutex::new(None);
+        let cached = lock(&CACHE).clone().filter(|(at, _)| at.elapsed() < Duration::from_secs(10));
+        let letters = match cached {
+            Some((_, letters)) => letters,
+            None => {
+                let letters = otherdesk_platform::local_drives();
+                *lock(&CACHE) = Some((Instant::now(), letters.clone()));
+                letters
+            }
+        };
+        letters.into_iter().map(|l| (l.to_string(), PathBuf::from(format!("{l}:\\")))).collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec![("root".to_owned(), PathBuf::from("/"))]
+    }
+}
+
+/// Where `path` (as the protocol writes it) is on this computer. Only
+/// inside a drive: the top level and the drives themselves are not files.
+fn file_path(path: &str) -> Result<PathBuf, FsError> {
+    let mut parts = path.split('/');
+    let drive = parts.next().unwrap_or_default();
+    let mut local = roots().into_iter().find(|(name, _)| name.eq_ignore_ascii_case(drive)).ok_or(FsError::NotFound)?.1;
+    let mut any = false;
+    for part in parts {
+        let bad = part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':', '\0']);
+        if bad {
+            return Err(FsError::Other(format!("\"{part}\" isn't a valid name")));
+        }
+        local.push(part);
+        any = true;
+    }
+    if !any {
+        return Err(FsError::Denied);
+    }
+    Ok(local)
+}
+
+fn name_of(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+fn stat(path: &str) -> Result<FsInfo, FsError> {
+    if path.is_empty() {
+        return Ok(folder(String::new()));
+    }
+    if !path.contains('/') {
+        let (name, root) = roots().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(path)).ok_or(FsError::NotFound)?;
+        return Ok(fs::metadata(&root).map(|m| info_of(name.clone(), &m)).unwrap_or_else(|_| folder(name)));
+    }
+    Ok(info_of(name_of(path), &fs::metadata(file_path(path)?).map_err(fs_error)?))
+}
+
+fn list(path: &str) -> Result<Vec<FsInfo>, FsError> {
+    if path.is_empty() {
+        // Drives without a disk in them still show, as empty folders.
+        return Ok(roots()
+            .into_iter()
+            .map(|(name, root)| fs::metadata(&root).map(|m| info_of(name.clone(), &m)).unwrap_or_else(|_| folder(name)))
+            .collect());
+    }
+    let dir = if path.contains('/') {
+        file_path(path)?
+    } else {
+        roots().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(path)).ok_or(FsError::NotFound)?.1
+    };
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(fs_error)? {
+        let Ok(entry) = entry else { continue };
+        // A name that isn't valid Unicode couldn't be asked for again.
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        let Ok(mut meta) = entry.metadata() else { continue };
+        // Links show as what they point to, when that can be seen.
+        if meta.file_type().is_symlink()
+            && let Ok(target) = fs::metadata(entry.path())
+        {
+            meta = target;
+        }
+        out.push(info_of(name, &meta));
+    }
+    Ok(out)
+}
+
+fn folder(name: String) -> FsInfo {
+    FsInfo { name, dir: true, size: 0, attributes: 0x10, created: 0, accessed: 0, modified: 0 }
+}
+
+#[cfg(windows)]
+fn info_of(name: String, meta: &Metadata) -> FsInfo {
+    use std::os::windows::fs::MetadataExt;
+    let dir = meta.is_dir();
+    FsInfo {
+        name,
+        dir,
+        size: if dir { 0 } else { meta.len() },
+        attributes: meta.file_attributes() & !0x400,
+        created: meta.creation_time(),
+        accessed: meta.last_access_time(),
+        modified: meta.last_write_time(),
+    }
+}
+
+#[cfg(not(windows))]
+fn info_of(name: String, meta: &Metadata) -> FsInfo {
+    let dir = meta.is_dir();
+    let time = |t: io::Result<SystemTime>| t.map(filetime).unwrap_or(0);
+    let mut attributes = if dir { 0x10 } else { 0x20 };
+    if meta.permissions().readonly() {
+        attributes |= 0x1;
+    }
+    if name.starts_with('.') {
+        attributes |= 0x2;
+    }
+    FsInfo {
+        name,
+        dir,
+        size: if dir { 0 } else { meta.len() },
+        attributes,
+        created: time(meta.created()),
+        accessed: time(meta.accessed()),
+        modified: time(meta.modified()),
+    }
+}
+
+const FROM_1601: u64 = 116_444_736_000_000_000;
+
+#[cfg_attr(windows, allow(dead_code))]
+fn filetime(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| FROM_1601 + (d.as_nanos() / 100) as u64)
+}
+
+fn system_time(filetime: u64) -> SystemTime {
+    let since_1970 = filetime.saturating_sub(FROM_1601);
+    UNIX_EPOCH + Duration::from_nanos(since_1970.saturating_mul(100))
+}
+
+fn set_times(
+    path: &std::path::Path,
+    created: Option<u64>,
+    accessed: Option<u64>,
+    modified: Option<u64>,
+) -> Result<(), FsError> {
+    if created.is_none() && accessed.is_none() && modified.is_none() {
+        return Ok(());
+    }
+    let mut times = fs::FileTimes::new();
+    if let Some(t) = accessed {
+        times = times.set_accessed(system_time(t));
+    }
+    if let Some(t) = modified {
+        times = times.set_modified(system_time(t));
+    }
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        if let Some(t) = created {
+            times = times.set_created(system_time(t));
+        }
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        // Folders open only with this flag.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .map_err(fs_error)?
+    };
+    #[cfg(not(windows))]
+    let file = File::open(path).map_err(fs_error)?;
+    file.set_times(times).map_err(fs_error)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_write(file, buf, offset)
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+#[cfg(unix)]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::write_at(file, buf, offset)
+}
+
+fn fs_error(e: io::Error) -> FsError {
+    #[cfg(windows)]
+    if let Some(code) = e.raw_os_error() {
+        match code {
+            2 | 3 => return FsError::NotFound,
+            5 => return FsError::Denied,
+            32 | 33 => return FsError::InUse,
+            39 | 112 => return FsError::Full,
+            80 | 183 => return FsError::Exists,
+            145 => return FsError::NotEmpty,
+            267 => return FsError::NotADirectory,
+            _ => {}
+        }
+    }
+    match e.kind() {
+        io::ErrorKind::NotFound => FsError::NotFound,
+        io::ErrorKind::PermissionDenied => FsError::Denied,
+        io::ErrorKind::AlreadyExists => FsError::Exists,
+        io::ErrorKind::DirectoryNotEmpty => FsError::NotEmpty,
+        io::ErrorKind::NotADirectory => FsError::NotADirectory,
+        io::ErrorKind::IsADirectory => FsError::IsADirectory,
+        io::ErrorKind::StorageFull => FsError::Full,
+        _ => FsError::Other(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::tests::{addr, pair, wait_for};
+    use crate::{Node, NodeConfig};
+    use otherdesk_platform::DriveMounter;
+
+    /// Shows drives nowhere; keeps what it was given, for the test to use.
+    #[derive(Default)]
+    struct FakeMounter {
+        sources: Mutex<Vec<Arc<dyn DriveSource>>>,
+        mounted: Arc<AtomicU64>,
+    }
+
+    struct FakeDrive(Arc<AtomicU64>);
+
+    impl MountedDrive for FakeDrive {
+        fn path(&self) -> String {
+            "Z:".into()
+        }
+    }
+
+    impl Drop for FakeDrive {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl DriveMounter for FakeMounter {
+        fn mount(
+            &self,
+            _label: &str,
+            source: Arc<dyn DriveSource>,
+        ) -> otherdesk_platform::Result<Box<dyn MountedDrive>> {
+            lock(&self.sources).push(source);
+            self.mounted.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeDrive(self.mounted.clone())))
+        }
+
+        fn show(&self, _path: &str) -> otherdesk_platform::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn node(home: &std::path::Path, name: &str, mounter: Option<Arc<FakeMounter>>) -> Node {
+        let config = NodeConfig {
+            name: name.into(),
+            home: home.to_owned(),
+            port: Some(0),
+            discovery: false,
+            local_only: true,
+            clipboard: None,
+            screens: None,
+            desktops: None,
+            mounter: mounter.map(|m| m as Arc<dyn DriveMounter>),
+        };
+        Node::start(config, |_| {}).unwrap()
+    }
+
+    fn drive_of(n: &Node, other: &Node) -> Option<DriveState> {
+        n.snapshot().computers.into_iter().find(|c| c.id == other.id()).and_then(|c| c.drive)
+    }
+
+    fn share_drives(n: &Node, on: bool) {
+        let mut s = n.settings();
+        s.share_drives = on;
+        n.set_settings(s).unwrap();
+    }
+
+    /// A folder here as the protocol names it: `C/Users/...`.
+    fn wire(path: &std::path::Path) -> String {
+        let path = path.canonicalize().unwrap().to_str().unwrap().to_owned();
+        #[cfg(windows)]
+        {
+            let path = path.trim_start_matches(r"\\?\");
+            path.replacen(":\\", "/", 1).replace('\\', "/")
+        }
+        #[cfg(not(windows))]
+        format!("root{path}")
+    }
+
+    fn names(source: &dyn DriveSource, path: &str) -> Vec<String> {
+        match source.call(FsOp::List { path: path.into() }, &[]).unwrap().0 {
+            FsOk::List(list) => {
+                let mut names: Vec<String> = list.into_iter().map(|i| i.name).collect();
+                names.sort();
+                names
+            }
+            other => panic!("not a listing: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_paired_computer_opens_the_drives_it_was_let_into() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mounter = Arc::new(FakeMounter::default());
+        let a = node(ha.path(), "desk-a", Some(mounter.clone()));
+        let b = node(hb.path(), "desk-b", None);
+        pair(&a, &b);
+
+        // Off until B's person turns it on.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(drive_of(&a, &b), None);
+        share_drives(&b, true);
+        wait_for("B's drives to show on A", || drive_of(&a, &b) == Some(DriveState::Ready("Z:".into())));
+        assert_eq!(a.snapshot().computers[0].drive, Some(DriveState::Ready("Z:".into())));
+        let source = lock(&mounter.sources)[0].clone();
+        assert!(!names(&*source, "").is_empty(), "the top level lists the drives");
+        wait_for("B to see A looking", || b.snapshot().browsed_by == ["desk-a"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = wire(dir.path());
+        std::fs::write(dir.path().join("hello.txt"), b"hello").unwrap();
+        assert_eq!(names(&*source, &root), ["hello.txt"]);
+
+        // Reading.
+        let (FsOk::Opened { handle, info }, _) =
+            source.call(FsOp::Open { path: format!("{root}/hello.txt"), write: false, create: false }, &[]).unwrap()
+        else {
+            panic!("not opened")
+        };
+        assert_eq!(info.size, 5);
+        let (ok, data) = source.call(FsOp::Read { handle, offset: 1, len: 100 }, &[]).unwrap();
+        assert_eq!((ok, data.as_slice()), (FsOk::Data { len: 4 }, &b"ello"[..]));
+        source.call(FsOp::Close { handle }, &[]).unwrap();
+
+        // Making a file and writing it.
+        let new = format!("{root}/new.txt");
+        let (FsOk::Opened { handle, .. }, _) =
+            source.call(FsOp::Open { path: new.clone(), write: true, create: true }, &[]).unwrap()
+        else {
+            panic!("not created")
+        };
+        let write = |offset, data: &[u8], within| {
+            let op = FsOp::Write { handle, offset, len: data.len() as u32, within };
+            source.call(op, data).unwrap()
+        };
+        write(Some(0), b"abcdef", false);
+        write(None, b"gh", false);
+        // Within the file only: two of the four bytes fit.
+        let (FsOk::Written { len, info }, _) = write(Some(6), b"XYZW", true) else { panic!() };
+        assert_eq!((len, info.size), (2, 8));
+        source.call(FsOp::Close { handle }, &[]).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("new.txt")).unwrap(), b"abcdefXY");
+        let again = source.call(FsOp::Open { path: new.clone(), write: true, create: true }, &[]);
+        assert_eq!(again.unwrap_err(), FsError::Exists);
+
+        // Folders, renaming and deleting.
+        source.call(FsOp::MakeDir { path: format!("{root}/sub") }, &[]).unwrap();
+        let moved = format!("{root}/sub/moved.txt");
+        source.call(FsOp::Rename { from: new.clone(), to: moved.clone(), replace: false }, &[]).unwrap();
+        let clash = FsOp::Rename { from: moved.clone(), to: format!("{root}/hello.txt"), replace: false };
+        assert_eq!(source.call(clash, &[]).unwrap_err(), FsError::Exists);
+        assert_eq!(names(&*source, &format!("{root}/sub")), ["moved.txt"]);
+        let not_empty = source.call(FsOp::Delete { path: format!("{root}/sub"), dir: true }, &[]);
+        assert_eq!(not_empty.unwrap_err(), FsError::NotEmpty);
+        source.call(FsOp::Delete { path: moved, dir: false }, &[]).unwrap();
+        source.call(FsOp::Delete { path: format!("{root}/sub"), dir: true }, &[]).unwrap();
+        assert_eq!(names(&*source, &root), ["hello.txt"]);
+        let gone = source.call(FsOp::Stat { path: new }, &[]);
+        assert_eq!(gone.unwrap_err(), FsError::NotFound);
+        assert!(matches!(source.call(FsOp::Space, &[]).unwrap().0, FsOk::Space { total, .. } if total > 0));
+
+        // Turned off there: gone from here, and the connection with it.
+        share_drives(&b, false);
+        wait_for("B's drives to leave A", || drive_of(&a, &b).is_none());
+        assert_eq!(mounter.mounted.load(Ordering::SeqCst), 0);
+        assert!(source.call(FsOp::Ping, &[]).is_err());
+        wait_for("B to stop seeing A", || b.snapshot().browsed_by.is_empty());
+    }
+
+    #[test]
+    fn drives_come_back_when_the_connection_does() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mounter = Arc::new(FakeMounter::default());
+        let a = node(ha.path(), "desk-a", Some(mounter.clone()));
+        let b = node(hb.path(), "desk-b", None);
+        share_drives(&b, true);
+        pair(&a, &b);
+        wait_for("B's drives to show on A", || matches!(drive_of(&a, &b), Some(DriveState::Ready(_))));
+
+        // A reconnect: B restarts.
+        b.shutdown();
+        wait_for("B's drives to leave A", || drive_of(&a, &b).is_none());
+        assert_eq!(mounter.mounted.load(Ordering::SeqCst), 0);
+        drop(b);
+        let b = node(hb.path(), "desk-b", None);
+        a.pair_address(addr(&b));
+        wait_for("B's drives to come back", || matches!(drive_of(&a, &b), Some(DriveState::Ready(_))));
+        assert_eq!(mounter.mounted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn only_paired_computers_that_were_let_in_open_drives() {
+        let (ha, hb, hc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a", None);
+        let b = node(hb.path(), "desk-b", None);
+        let c = node(hc.path(), "desk-c", None);
+        pair(&a, &c);
+        let refused = |from: &Node| {
+            let tcp = TcpStream::connect(addr(&a)).unwrap();
+            let mut ch = secure::connect(tcp, &from.0.me).unwrap();
+            write_message(&mut ch.writer, &Message::OpenDrives).unwrap();
+            assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
+            match read_message(&mut ch.reader).unwrap() {
+                Message::DrivesError(e) => e,
+                other => panic!("let in: {other:?}"),
+            }
+        };
+        // Paired, but A doesn't share its drives.
+        assert!(refused(&c).contains("doesn't let"));
+        // Shared, but B isn't paired.
+        share_drives(&a, true);
+        assert!(refused(&b).contains("isn't paired"));
+        // And C, paired and let in, is.
+        let client = DriveClient::connect(&c.0, a.id()).unwrap();
+        assert!(client.call(FsOp::Ping, &[]).is_ok());
+    }
+
+    /// Through the real drive, the way programs use it: needs WinFsp.
+    /// `cargo test -p otherdesk-core real_drive -- --ignored --nocapture`;
+    /// with `OTHERDESK_HOLD_SECS=300` the drive stays up that long after,
+    /// to look at in Explorer.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs WinFsp installed"]
+    fn real_drive() {
+        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+        let mounter = otherdesk_platform::system_drive_mounter().expect("a Windows mounter");
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let config = |home: &std::path::Path, name: &str, mounter| NodeConfig {
+            name: name.into(),
+            home: home.to_owned(),
+            port: Some(0),
+            discovery: false,
+            local_only: true,
+            clipboard: None,
+            screens: None,
+            desktops: None,
+            mounter,
+        };
+        let a = Node::start(config(ha.path(), "LOOKS", Some(mounter)), |_| {}).unwrap();
+        let b = Node::start(config(hb.path(), "SHARES", None), |_| {}).unwrap();
+        share_drives(&b, true);
+        pair(&a, &b);
+        wait_for("the drive", || drive_of(&a, &b).is_some_and(|d| d != DriveState::Opening));
+        let letter = match drive_of(&a, &b) {
+            Some(DriveState::Ready(path)) => path,
+            other => panic!("no drive: {other:?}"),
+        };
+        println!("mounted at {letter}");
+
+        let top: Vec<String> = fs::read_dir(format!("{letter}\\"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        println!("top level: {top:?}");
+        assert!(top.iter().any(|n| n == "C"), "C is there");
+
+        let dir = tempfile::tempdir().unwrap();
+        let there = |name: &str| dir.path().join(name);
+        let remote_dir = PathBuf::from(format!("{letter}\\{}", wire(dir.path()).replace('/', "\\")));
+        let here = |name: &str| remote_dir.join(name);
+        println!("working in {}", remote_dir.display());
+
+        // Reading what is there.
+        fs::write(there("hello.txt"), b"hello from there").unwrap();
+        assert_eq!(fs::read(here("hello.txt")).unwrap(), b"hello from there");
+        assert_eq!(fs::metadata(here("hello.txt")).unwrap().len(), 16);
+        let names: Vec<_> = fs::read_dir(&remote_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["hello.txt"]);
+
+        // Writing a big file, then parts of it.
+        let big: Vec<u8> = (0..5_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        fs::write(here("big.bin"), &big).unwrap();
+        assert!(fs::read(there("big.bin")).unwrap() == big, "written whole");
+        assert!(fs::read(here("big.bin")).unwrap() == big, "read back whole");
+        {
+            let mut f = OpenOptions::new().read(true).write(true).open(here("big.bin")).unwrap();
+            f.seek(SeekFrom::Start(1_000_000)).unwrap();
+            f.write_all(b"PATCH").unwrap();
+            f.seek(SeekFrom::Start(999_998)).unwrap();
+            let mut got = [0u8; 9];
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(&got[2..7], b"PATCH");
+            f.set_len(1_000_005).unwrap();
+        }
+        let local = fs::read(there("big.bin")).unwrap();
+        assert_eq!(local.len(), 1_000_005);
+        assert_eq!(&local[1_000_000..], b"PATCH");
+        let mut log = OpenOptions::new().append(true).create(true).open(here("log.txt")).unwrap();
+        log.write_all(b"one\n").unwrap();
+        log.write_all(b"two\n").unwrap();
+        drop(log);
+        assert_eq!(fs::read(there("log.txt")).unwrap(), b"one\ntwo\n");
+
+        // Copying in, as Explorer does (CopyFileEx).
+        let src = tempfile::NamedTempFile::new().unwrap();
+        fs::write(src.path(), b"copied").unwrap();
+        fs::copy(src.path(), here("copied.txt")).unwrap();
+        assert_eq!(fs::read(there("copied.txt")).unwrap(), b"copied");
+
+        // Folders, renaming, deleting.
+        fs::create_dir(here("sub")).unwrap();
+        fs::rename(here("copied.txt"), here("sub\\moved.txt")).unwrap();
+        assert!(there("sub").join("moved.txt").exists());
+        assert!(!there("copied.txt").exists());
+        fs::rename(here("hello.txt"), here("Hello.TXT")).unwrap();
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.unwrap().file_name().into_string().ok())
+                .find(|n| n.eq_ignore_ascii_case("hello.txt")),
+            Some("Hello.TXT".into()),
+        );
+        assert!(fs::remove_dir(here("sub")).is_err(), "not empty");
+        fs::remove_file(here("sub\\moved.txt")).unwrap();
+        fs::remove_dir(here("sub")).unwrap();
+        assert!(!there("sub").exists());
+        let mut readonly = fs::metadata(here("log.txt")).unwrap().permissions();
+        readonly.set_readonly(true);
+        fs::set_permissions(here("log.txt"), readonly).unwrap();
+        assert!(fs::metadata(there("log.txt")).unwrap().permissions().readonly());
+        assert!(fs::write(here("log.txt"), b"no").is_err(), "read-only stays read-only");
+
+        // Changes there show up here.
+        fs::write(there("later.txt"), b"new").unwrap();
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(here("later.txt").exists(), "a file made there shows up");
+        fs::remove_file(there("later.txt")).unwrap();
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(!here("later.txt").exists(), "and goes away");
+
+        if let Some(secs) = std::env::var("OTHERDESK_HOLD_SECS").ok().and_then(|s| s.parse().ok()) {
+            println!("holding {letter} for {secs} s; files in {}", remote_dir.display());
+            std::thread::sleep(Duration::from_secs(secs));
+        }
+        let mut readonly = fs::metadata(there("log.txt")).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        readonly.set_readonly(false);
+        fs::set_permissions(there("log.txt"), readonly).unwrap();
+
+        share_drives(&b, false);
+        wait_for("the drive to go", || drive_of(&a, &b).is_none());
+        assert!(!std::path::Path::new(&format!("{letter}\\")).exists(), "{letter} is gone");
+    }
+
+    #[test]
+    fn paths_stay_inside_a_drive() {
+        let drive = &roots()[0].0;
+        assert_eq!(file_path(drive), Err(FsError::Denied));
+        assert_eq!(file_path(""), Err(FsError::NotFound));
+        assert!(matches!(file_path(&format!("{drive}/..")), Err(FsError::Other(_))));
+        assert!(matches!(file_path(&format!("{drive}/a/../../b")), Err(FsError::Other(_))));
+        assert!(matches!(file_path(&format!("{drive}/a:stream")), Err(FsError::Other(_))));
+        assert!(matches!(file_path(&format!("{drive}/a\\b")), Err(FsError::Other(_))));
+        assert!(matches!(file_path(&format!("{drive}//b")), Err(FsError::Other(_))));
+        assert!(file_path(&format!("{drive}/Users/ana")).unwrap().ends_with("ana"));
+    }
+
+    #[test]
+    fn times_survive_the_trip() {
+        let t = SystemTime::now();
+        let back = system_time(filetime(t));
+        let diff = back.duration_since(t).or_else(|_| t.duration_since(back)).unwrap();
+        assert!(diff < Duration::from_micros(1));
+    }
+}

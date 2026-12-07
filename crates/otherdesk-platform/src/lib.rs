@@ -9,6 +9,7 @@
 
 mod clipboard;
 mod desktops;
+mod drives;
 mod input;
 mod screen;
 #[cfg(windows)]
@@ -16,11 +17,13 @@ mod win32;
 
 pub use clipboard::{ClipData, Clipboard, FileSource, Image, MemoryClipboard, VirtualFile, system_clipboard};
 pub use desktops::{Desktop, DesktopEditor, DesktopId, Desktops, MemoryDesktops, system_desktops};
+pub use drives::{
+    DriveMounter, DriveSource, MountedDrive, disk_space, local_drives, set_attributes, system_drive_mounter,
+};
 pub use input::{Held, InputEvent, InputInjector, InputSink, MouseButton};
 pub use screen::{
-    Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, ScreenArea, Screens,
-    Viewer, bgra_to_nv12,
-    nv12_to_bgra, system_screens, video_size,
+    Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, ScreenArea,
+    Screens, Viewer, bgra_to_nv12, nv12_to_bgra, system_screens, video_size,
 };
 
 pub type Result<T> = std::result::Result<T, PlatformError>;
@@ -31,4 +34,7 @@ pub enum PlatformError {
     Unsupported,
     #[error("{0}")]
     Os(String),
+    /// Needs a program that isn't installed (its name).
+    #[error("{0} isn't installed")]
+    NotInstalled(&'static str),
 }

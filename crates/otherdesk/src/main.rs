@@ -9,7 +9,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use otherdesk_core::{Computer, DesktopId, DeviceId, Event, Node, NodeConfig, Settings, Status, human_bytes};
+use otherdesk_core::{
+    Computer, DesktopId, DeviceId, DriveState, Event, Node, NodeConfig, Settings, Status, human_bytes,
+};
 
 #[derive(Parser)]
 #[command(name = "otherdesk", version, about = "Turn a virtual desktop into another computer")]
@@ -55,6 +57,8 @@ commands:
   desktop D none     make desktop D a normal desktop again
   desktop D remove   remove desktop D
   screen on|off      let paired computers see this one's screen
+  drives on|off      let paired computers open this one's files (all of them)
+  open N             open computer N's files in Explorer
   settings           show the settings
   quit";
 
@@ -140,6 +144,14 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 }
                 _ => Err(anyhow::anyhow!("expected `screen on` or `screen off`")),
             },
+            (Some("drives"), Some(on)) => match on {
+                "on" | "off" => {
+                    let new = Settings { share_drives: on == "on", ..node.settings() };
+                    node.set_settings(new).map(|()| settings(&node)).map_err(Into::into)
+                }
+                _ => Err(anyhow::anyhow!("expected `drives on` or `drives off`")),
+            },
+            (Some("open"), Some(n)) => pick(&node, n).and_then(|id| Ok(node.show_drive(id)?)),
             (None, _) => Ok(()),
             (Some("help"), _) => {
                 println!("{HELP}");
@@ -186,6 +198,7 @@ fn settings(node: &Node) {
     println!("files: {}", if s.share_files { "on" } else { "off" });
     println!("limit: {}", s.max_files_bytes.map_or("none".into(), human_bytes));
     println!("screen: {}", if s.share_screen { "shared with paired computers" } else { "not shared" });
+    println!("drives: {}", if s.share_drives { "paired computers may open them" } else { "not shared" });
 }
 
 fn desktops(node: &Node) {
@@ -254,7 +267,7 @@ fn pick(node: &Node, n: &str) -> Result<DeviceId> {
 fn describe(c: &Computer) -> String {
     match c.status {
         Status::Found => format!("on the network ({})", addrs(c)),
-        Status::Connecting => "connecting…".into(),
+        Status::Connecting => "connectingâ€¦".into(),
         Status::Pairing { code, confirmed_here, confirmed_there } => format!(
             "pairing, code {code}{}",
             match (confirmed_here, confirmed_there) {
@@ -264,7 +277,12 @@ fn describe(c: &Computer) -> String {
                 (true, true) => "",
             }
         ),
-        Status::Connected => "paired, connected".into(),
+        Status::Connected => match &c.drive {
+            None => "paired, connected".into(),
+            Some(DriveState::Opening) => "paired, connected, adding its files to This PCâ€¦".into(),
+            Some(DriveState::Ready(path)) => format!("paired, connected, its files in {path}"),
+            Some(DriveState::Failed(why)) => format!("paired, connected, its files can't be shown: {why}"),
+        },
         Status::Paired => "paired, not connected".into(),
     }
 }
@@ -279,6 +297,7 @@ struct Seen {
     computers: HashMap<DeviceId, Computer>,
     clipboard_at: Option<Instant>,
     watched_by: Vec<String>,
+    browsed_by: Vec<String>,
 }
 
 /// Prints a line for each computer whose status changed since last time, and
@@ -288,7 +307,7 @@ fn report_changes(node: &Node, seen: &Mutex<Seen>) {
     let now: HashMap<DeviceId, Computer> = snapshot.computers.into_iter().map(|c| (c.id, c)).collect();
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     for (id, c) in &now {
-        if seen.computers.get(id).map(|old| old.status) != Some(c.status) {
+        if seen.computers.get(id).map(|old| (old.status, &old.drive)) != Some((c.status, &c.drive)) {
             println!("{}: {}", c.name, describe(c));
         }
     }
@@ -304,6 +323,13 @@ fn report_changes(node: &Node, seen: &Mutex<Seen>) {
             false => println!("screen: watched by {}", snapshot.watched_by.join(", ")),
         }
         seen.watched_by = snapshot.watched_by;
+    }
+    if seen.browsed_by != snapshot.browsed_by {
+        match snapshot.browsed_by.is_empty() {
+            true => println!("drives: nobody has them open"),
+            false => println!("drives: open on {}", snapshot.browsed_by.join(", ")),
+        }
+        seen.browsed_by = snapshot.browsed_by;
     }
     if let Some(clip) = snapshot.clipboard
         && seen.clipboard_at != Some(clip.at)
