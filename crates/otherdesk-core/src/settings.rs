@@ -43,11 +43,15 @@ pub struct StreamSettings {
     /// The codec to ask for; `None` lets Otherdesk choose (H.264, whose
     /// decoder shows each picture as soon as it arrives).
     pub codec: Option<VideoCodec>,
+    /// Ask the other computer to switch its monitor to the display mode
+    /// that suits this screen best while it is shown here (and back
+    /// after), so its picture fills this screen pixel for pixel.
+    pub match_resolution: bool,
 }
 
 impl Default for StreamSettings {
     fn default() -> Self {
-        StreamSettings { quality: StreamQuality::Max, in_flight: 2, codec: None }
+        StreamSettings { quality: StreamQuality::Max, in_flight: 2, codec: None, match_resolution: true }
     }
 }
 
@@ -114,7 +118,12 @@ mod tests {
             share_screen: false,
             share_drives: true,
             desktops: [("{D1}".to_owned(), "ab".repeat(32))].into(),
-            stream: StreamSettings { quality: StreamQuality::Saver, in_flight: 1, codec: Some(VideoCodec::Av1) },
+            stream: StreamSettings {
+                quality: StreamQuality::Saver,
+                in_flight: 1,
+                codec: Some(VideoCodec::Av1),
+                match_resolution: false,
+            },
         };
         s.save(home.path()).unwrap();
         assert_eq!(Settings::load(home.path()).unwrap(), s);

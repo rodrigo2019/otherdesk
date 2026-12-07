@@ -76,6 +76,11 @@ pub enum Message {
         in_flight: u8,
         /// The video the watcher can decode.
         codecs: Vec<VideoCodec>,
+        /// Switch the monitor shown to the display mode that suits
+        /// `width` by `height` best while it is watched, so each pixel sent
+        /// is one pixel there. Older watchers leave it out: false.
+        #[serde(default)]
+        match_screen: bool,
     },
     /// The screen stream starts after this frame.
     ScreenStart,
@@ -752,6 +757,7 @@ mod tests {
                 quality: StreamQuality::Saver,
                 in_flight: 1,
                 codecs: vec![VideoCodec::H264, VideoCodec::Av1],
+                match_screen: true,
             },
             Message::ScreenStart,
             Message::ScreenError("off".into()),

@@ -61,6 +61,8 @@ pub(crate) struct Request {
     pub in_flight: u8,
     /// The codecs it can decode, the one it prefers first.
     pub codecs: Vec<VideoCodec>,
+    /// Switch the monitor to the display mode that suits `most` best.
+    pub match_screen: bool,
 }
 
 /// How a quality is made: the video settings to try, best first (the
@@ -255,6 +257,9 @@ fn stream(
     let mut dirty = false;
     let mut trail = Vec::with_capacity(POINTER_TRAIL);
     let mut monitors_told = None;
+    if request.match_screen {
+        capture.match_screen(request.most);
+    }
     while !from.done.load(Ordering::SeqCst) {
         let thumbnails = std::mem::take(&mut *from.thumbnails_ready.lock().unwrap_or_else(|e| e.into_inner()));
         for (monitor, png) in thumbnails {
@@ -264,8 +269,11 @@ fn stream(
         if let Some(i) = asked.filter(|&i| i != capture.showing()) {
             // Kept on the one showing if the other can't be captured.
             if let Ok(other) = screens.capture(Some(i)) {
-                capture = other;
-                *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
+                // The one left goes back to its own display mode.
+                drop(std::mem::replace(&mut capture, other));
+                if request.match_screen {
+                    capture.match_screen(request.most);
+                }
                 from.keyframe.store(true, Ordering::SeqCst);
                 dirty = true;
             }
@@ -291,6 +299,9 @@ fn stream(
             (false, false) => Duration::from_millis(100),
         };
         let changed = capture.next(timeout)?;
+        // The monitor moves or changes size with its display mode: input
+        // follows it.
+        *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
         let status = capture.unavailable().map(str::to_owned);
         if status != told {
             write_update(out, &ScreenUpdate::Status(status.clone().unwrap_or_default()))?;
@@ -540,6 +551,7 @@ fn watch(
         quality: wanted.quality,
         in_flight: wanted.in_flight,
         codecs,
+        match_screen: wanted.match_resolution,
     };
     write_message(&mut ch.writer, &watch).map_err(|e| text(&e))?;
     match read_message(&mut ch.reader).map_err(|e| text(&e))? {
@@ -932,7 +944,8 @@ mod tests {
         let b = node_with_screens(hb.path(), "desk-b", &screens_b, &desks_b);
         pair(&a, &b);
         screens_b.set_screen(Frame::filled(64, 32, [255, 0, 0, 255]));
-        let saver = StreamSettings { quality: StreamQuality::Saver, in_flight: 1, codec: None };
+        let saver =
+            StreamSettings { quality: StreamQuality::Saver, in_flight: 1, codec: None, match_resolution: false };
         a.set_settings(Settings { stream: saver, ..a.settings() }).unwrap();
 
         let laptop = desks_a.id(1);
@@ -940,11 +953,14 @@ mod tests {
         desks_a.switch_to(1);
         let (saver_options, _) = video_for(StreamQuality::Saver, &[VideoCodec::H264]);
         wait_for("B to encode as A asked", || screens_b.encoders().last() == Some(&saver_options[0]));
+        assert_eq!(screens_b.matched(), vec![], "B's display mode was changed though A didn't ask");
 
         // A change restarts the stream with the new choice.
         a.set_settings(Settings { stream: StreamSettings::default(), ..a.settings() }).unwrap();
         let (max_options, _) = video_for(StreamQuality::Max, &[VideoCodec::H264]);
         wait_for("B to encode as A now asks", || screens_b.encoders().last() == Some(&max_options[0]));
+        // A's screen size, unknown here: as big as the protocol says.
+        assert_eq!(screens_b.matched(), vec![(u32::from(u16::MAX), u32::from(u16::MAX))]);
     }
 
     #[test]
@@ -1036,6 +1052,7 @@ mod tests {
             quality: StreamQuality::Max,
             in_flight: 2,
             codecs: vec![VideoCodec::H264],
+            match_screen: true,
         };
         write_message(&mut ch.writer, &watch).unwrap();
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));

@@ -103,6 +103,12 @@ pub trait Capture: Send {
     fn pointer_follows(&self) -> bool {
         true
     }
+    /// Switches the monitor it captures, while this lasts, to the display
+    /// mode of its own that suits a watcher's `screen` (in pixels) best,
+    /// if it has one better than now: the same size or the same shape, so
+    /// the picture needn't be made smaller or shown with black bars. The
+    /// mode in use before comes back when the capture ends.
+    fn match_screen(&mut self, _screen: (u32, u32)) {}
     /// This computer's monitors, in the order [`Screens::capture`] numbers
     /// them; empty if it can't tell.
     fn monitors(&self) -> Vec<Monitor> {
@@ -714,6 +720,8 @@ struct MemoryScreensState {
     viewers: Vec<Arc<MemoryViewer>>,
     injected: Vec<InputEvent>,
     encoders: Vec<VideoOptions>,
+    /// The watchers' screens captures were asked to suit.
+    matched: Vec<(u32, u32)>,
 }
 
 impl MemoryScreens {
@@ -734,6 +742,11 @@ impl MemoryScreens {
     }
 
     /// Input replayed on this "screen" so far.
+    /// The watchers' screens captures were asked to suit, oldest first.
+    pub fn matched(&self) -> Vec<(u32, u32)> {
+        self.lock().matched.clone()
+    }
+
     pub fn injected(&self) -> Vec<InputEvent> {
         self.lock().injected.clone()
     }
@@ -825,6 +838,10 @@ impl Capture for MemoryCapture {
 
     fn frame(&self) -> Option<&Frame> {
         self.frame.as_ref()
+    }
+
+    fn match_screen(&mut self, screen: (u32, u32)) {
+        self.screens.lock().matched.push(screen);
     }
 }
 

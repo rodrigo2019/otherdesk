@@ -1,27 +1,49 @@
 //! Capturing the main screen with Desktop Duplication, the API Windows
 //! offers for screen sharing: the GPU hands over each new picture of the
 //! desktop. The mouse pointer isn't in it, so it is drawn on afterwards.
+//!
+//! A monitor in HDR is composed by Windows in 16-bit floating point
+//! (scRGB, where 1.0 is 80 nits and ordinary windows sit at the "SDR
+//! content brightness" chosen in Settings). Asked for 8 bits, Windows just
+//! clips those values, which washes everything out; so the picture is
+//! taken as it is and brought back to ordinary sRGB here, with ordinary
+//! windows exactly as they would look on a monitor without HDR.
+//!
+//! While someone watches, the monitor can also be switched to the display
+//! mode that suits the watcher's screen best (see [`ModeChange`]), so each
+//! pixel sent is one pixel there: no black bars, nothing made smaller.
 
 #![allow(unsafe_code)]
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, POINT, RECT};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+    QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_SUCCESS, HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1,
-    IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    GdiFlush, GetDC, HALFTONE, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx,
-    SetStretchBltMode, StretchBlt,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CDS_FULLSCREEN, CDS_TYPE, ChangeDisplaySettingsExW, CreateCompatibleDC,
+    CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
+    DM_PELSWIDTH, DMDO_DEFAULT, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
+    ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsExW, GdiFlush, GetDC, HALFTONE, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
+    SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -34,12 +56,25 @@ use windows::core::PCWSTR;
 
 use crate::Result;
 use crate::clipboard::os_error;
-use crate::screen::{Capture, Frame, Monitor, PointerShape, ScreenArea, fit};
+use crate::screen::{Capture, Frame, Monitor, PointerShape, ScreenArea, fit, threads};
+
+/// How often the SDR content brightness of a monitor in HDR is looked up
+/// again, in case it was changed in Settings.
+const WHITE_EVERY: Duration = Duration::from_secs(2);
 
 pub(crate) struct DesktopCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
+    /// The monitor's GDI name (`\\.\DISPLAY1`), for its display modes.
+    gdi_name: [u16; 32],
+    /// What the duplication hands over: 8-bit BGRA, or 16-bit floating
+    /// point while the monitor is in HDR.
+    format: DXGI_FORMAT,
+    /// How HDR pictures are brought back to sRGB, while in HDR.
+    tonemap: Option<Tonemap>,
+    /// The display mode chosen for the watcher, put back when this ends.
+    mode_change: Option<ModeChange>,
     /// Where the screen starts on the desktop, for placing the pointer.
     origin: POINT,
     dup: Option<IDXGIOutputDuplication>,
@@ -58,6 +93,9 @@ pub(crate) struct DesktopCapture {
     follows: bool,
     hotspot: Option<(HCURSOR, POINT)>,
     retry_at: Option<Instant>,
+    /// Until when the monitor is still switching to the mode chosen for
+    /// the watcher: not "locked" while its picture is away for that.
+    settling: Option<Instant>,
     /// Every monitor, and which of them this captures.
     monitors: Vec<Monitor>,
     showing: usize,
@@ -96,6 +134,7 @@ impl DesktopCapture {
                 return Err(fail("no screen found"));
             }
             let (adapter, output, r) = all.swap_remove(showing);
+            let gdi_name = output.GetDesc().map(|d| d.DeviceName).unwrap_or_default();
             let origin = POINT { x: r.left, y: r.top };
             let area = ScreenArea {
                 x: r.left,
@@ -121,6 +160,10 @@ impl DesktopCapture {
                 device: device.ok_or_else(|| fail("no Direct3D device"))?,
                 context: context.ok_or_else(|| fail("no Direct3D device"))?,
                 output,
+                gdi_name,
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                tonemap: None,
+                mode_change: None,
                 origin,
                 dup: None,
                 staging: None,
@@ -133,6 +176,7 @@ impl DesktopCapture {
                 follows: true,
                 hotspot: None,
                 retry_at: None,
+                settling: None,
                 monitors,
                 showing,
                 area,
@@ -151,16 +195,30 @@ impl DesktopCapture {
     fn duplicate(&mut self) -> windows::core::Result<()> {
         // SAFETY: as in `new`.
         unsafe {
-            let dup = self.output.DuplicateOutput(&self.device)?;
+            let dup = self.duplicate_output()?;
             let mode = dup.GetDesc().ModeDesc;
             let (width, height) = (mode.Width, mode.Height);
-            if self.frame.as_ref().is_none_or(|f| (f.width, f.height) != (width, height)) {
+            let format = if mode.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            };
+            if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                let white = sdr_white_nits(&self.gdi_name);
+                if self.tonemap.as_ref().is_none_or(|t| t.white != white) {
+                    self.tonemap = Some(Tonemap::new(white));
+                }
+            } else {
+                self.tonemap = None;
+            }
+            if self.frame.as_ref().is_none_or(|f| (f.width, f.height) != (width, height)) || self.format != format {
+                self.format = format;
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: width,
                     Height: height,
                     MipLevels: 1,
                     ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Format: format,
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     Usage: D3D11_USAGE_STAGING,
                     BindFlags: 0,
@@ -175,10 +233,42 @@ impl DesktopCapture {
                 self.frame = Some(Frame::new(width, height));
                 self.pointer = None;
             }
-            let desc = self.output.GetDesc()?;
-            self.origin = POINT { x: desc.DesktopCoordinates.left, y: desc.DesktopCoordinates.top };
+            // The monitor may have changed size (its display mode did) or
+            // place since the last duplication.
+            let r = self.output.GetDesc()?.DesktopCoordinates;
+            self.origin = POINT { x: r.left, y: r.top };
+            self.area = ScreenArea {
+                x: r.left,
+                y: r.top,
+                width: (r.right - r.left).max(1) as u32,
+                height: (r.bottom - r.top).max(1) as u32,
+            };
+            if let Some(m) = self.monitors.get_mut(self.showing) {
+                m.width = u16::try_from(self.area.width).unwrap_or(u16::MAX);
+                m.height = u16::try_from(self.area.height).unwrap_or(u16::MAX);
+            }
             self.dup = Some(dup);
             Ok(())
+        }
+    }
+
+    /// Duplicates the monitor, in floating point while it is in HDR: the
+    /// 8 bits Windows gives otherwise are clipped, and look washed out.
+    fn duplicate_output(&self) -> windows::core::Result<IDXGIOutputDuplication> {
+        // SAFETY: as in `new`.
+        unsafe {
+            if let Ok(output) = self.output.cast::<IDXGIOutput5>() {
+                // DXGI picks the first of these that suits the desktop:
+                // floating point only while it is in HDR.
+                let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+                match output.DuplicateOutput1(&self.device, 0, &formats) {
+                    Ok(dup) => return Ok(dup),
+                    Err(e) if e.code() == E_ACCESSDENIED => return Err(e),
+                    // Older Windows, or a thread that isn't DPI-aware.
+                    Err(_) => {}
+                }
+            }
+            self.output.DuplicateOutput(&self.device)
         }
     }
 
@@ -220,11 +310,16 @@ impl DesktopCapture {
         // SAFETY: the mapped texture is `height` rows of `RowPitch` bytes.
         unsafe {
             self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let src =
-                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), mapped.RowPitch as usize * frame.height as usize);
-            for (y, dst) in self.clean.chunks_exact_mut(row).enumerate() {
-                let start = y * mapped.RowPitch as usize;
-                dst.copy_from_slice(&src[start..start + row]);
+            let pitch = mapped.RowPitch as usize;
+            let src = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * frame.height as usize);
+            match &self.tonemap {
+                Some(tonemap) => tonemap.convert(src, pitch, frame.width as usize, &mut self.clean),
+                None => {
+                    for (y, dst) in self.clean.chunks_exact_mut(row).enumerate() {
+                        let start = y * pitch;
+                        dst.copy_from_slice(&src[start..start + row]);
+                    }
+                }
             }
             self.context.Unmap(staging, 0);
         }
@@ -300,6 +395,16 @@ impl Capture for DesktopCapture {
                 return Ok(false);
             }
         }
+        if let Some(t) = &mut self.tonemap
+            && t.checked.elapsed() > WHITE_EVERY
+        {
+            let white = sdr_white_nits(&self.gdi_name);
+            if white == t.white {
+                t.checked = Instant::now();
+            } else {
+                *t = Tonemap::new(white);
+            }
+        }
         let desktop_changed = match self.acquire(timeout) {
             Ok(changed) => changed,
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
@@ -329,6 +434,20 @@ impl Capture for DesktopCapture {
         recent.clone_into(&mut self.put_at);
     }
 
+    fn match_screen(&mut self, screen: (u32, u32)) {
+        if self.mode_change.is_some() {
+            return;
+        }
+        self.mode_change = ModeChange::to_suit(&self.gdi_name, screen);
+        if self.mode_change.is_some() {
+            // The duplication ends with the old mode: start a new one,
+            // at the new size, right away.
+            self.dup = None;
+            self.retry_at = None;
+            self.settling = Some(Instant::now() + Duration::from_secs(3));
+        }
+    }
+
     fn stand_in_pointer(&self) -> Option<PointerShape> {
         self.stand_in
     }
@@ -355,7 +474,8 @@ impl Capture for DesktopCapture {
 
     fn unavailable(&self) -> Option<&str> {
         // Windows keeps the lock screen and UAC prompts from being captured.
-        self.dup.is_none().then_some("the screen is locked")
+        let settling = self.settling.is_some_and(|t| Instant::now() < t);
+        (self.dup.is_none() && !settling).then_some("the screen is locked")
     }
 }
 
@@ -445,6 +565,247 @@ fn outputs(factory: &IDXGIFactory1) -> Vec<(IDXGIAdapter1, IDXGIOutput1, RECT)> 
     }
     all.sort_by_key(|(_, _, r)| (r.left, r.top));
     all
+}
+
+/// Brings a monitor's HDR picture (scRGB in 16-bit floating point) back to
+/// 8-bit sRGB: the brightness Windows gives ordinary windows becomes
+/// white, so they look exactly as they would without HDR; anything
+/// brighter (HDR video, games) is clipped to white.
+struct Tonemap {
+    /// The SDR content brightness it was made for, in nits.
+    white: f32,
+    /// The 8-bit sRGB value of each 16-bit float, by its bits.
+    lut: Vec<u8>,
+    /// When `white` was last looked up.
+    checked: Instant,
+}
+
+impl Tonemap {
+    fn new(white: f32) -> Self {
+        // scRGB's 1.0 is 80 nits.
+        let scale = 80.0 / white.max(1.0);
+        let lut = (0..=u16::MAX).map(|h| srgb_byte(half_to_f32(h) * scale)).collect();
+        Tonemap { white, lut, checked: Instant::now() }
+    }
+
+    /// Converts `src`, rows of `pitch` bytes holding `width` pixels of
+    /// R, G, B, A in 16-bit floats, into BGRA rows in `dst`, split
+    /// between threads.
+    fn convert(&self, src: &[u8], pitch: usize, width: usize, dst: &mut [u8]) {
+        let row = width * 4;
+        if row == 0 {
+            return;
+        }
+        let height = dst.len() / row;
+        let per = height.div_ceil(threads()).max(16);
+        let lut = &self.lut[..];
+        std::thread::scope(|s| {
+            for (i, band) in dst.chunks_mut(per * row).enumerate() {
+                s.spawn(move || {
+                    for (j, out) in band.chunks_exact_mut(row).enumerate() {
+                        let line = &src[(i * per + j) * pitch..][..width * 8];
+                        for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(line.as_chunks::<8>().0) {
+                            let c = |k: usize| lut[usize::from(u16::from_le_bytes([p[k], p[k + 1]]))];
+                            *o = [c(4), c(2), c(0), 255];
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Linear light (1.0 is white) as an 8-bit sRGB value.
+fn srgb_byte(x: f32) -> u8 {
+    // Below black, NaN, and beyond what sRGB holds (other colors of a
+    // wider gamut) are clipped.
+    if x.is_nan() || x <= 0.0 {
+        return 0;
+    }
+    if x >= 1.0 {
+        return 255;
+    }
+    let v = if x <= 0.003_130_8 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+    (v * 255.0 + 0.5) as u8
+}
+
+/// A 16-bit (half precision) float, from its bits.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let mantissa = f32::from(h & 0x3ff);
+    sign * match exp {
+        0 => mantissa * 2f32.powi(-24),
+        31 if mantissa == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+/// The brightness, in nits, Windows gives ordinary (SDR) windows on the
+/// monitor named `gdi_name` while it is in HDR: the "SDR content
+/// brightness" slider in Settings. 200 nits, about the middle, when it
+/// can't be found.
+fn sdr_white_nits(gdi_name: &[u16; 32]) -> f32 {
+    const UNKNOWN: f32 = 200.0;
+    let name = |n: &[u16]| n.iter().take_while(|&&c| c != 0).copied().collect::<Vec<u16>>();
+    let wanted = name(gdi_name);
+    // SAFETY: the arrays are as long as Windows says, and each request
+    // packet carries its own size.
+    unsafe {
+        let (mut paths_len, mut modes_len) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len) != ERROR_SUCCESS {
+            return UNKNOWN;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); paths_len as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_len as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut paths_len,
+            paths.as_mut_ptr(),
+            &mut modes_len,
+            modes.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return UNKNOWN;
+        }
+        paths.truncate(paths_len as usize);
+        for path in &paths {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0 || name(&source.viewGdiDeviceName) != wanted {
+                continue;
+            }
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                    size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                SDRWhiteLevel: 0,
+            };
+            if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel > 0 {
+                // In thousandths of 80 nits.
+                return white.SDRWhiteLevel as f32 / 1000.0 * 80.0;
+            }
+        }
+    }
+    UNKNOWN
+}
+
+/// A display mode: its size in pixels and how many times a second it
+/// refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mode {
+    width: u32,
+    height: u32,
+    hz: u32,
+}
+
+/// The mode, of `modes`, that shows this monitor best on a watcher's
+/// `screen`: the most pixels there, each one a pixel here, so nothing is
+/// made smaller on the way or shown with black bars. `None` when `now`
+/// already does as well. A mode bigger than `screen` is made smaller to fit
+/// it, which blurs it: one that fits with as many pixels is better.
+fn best_mode(now: Mode, modes: &[Mode], screen: (u32, u32)) -> Option<Mode> {
+    let (sw, sh) = screen;
+    let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
+    let fits = |m: &Mode| m.width > 0 && m.height > 0 && m.width <= sw && m.height <= sh;
+    let shown = {
+        let (w, h) = fit(now.width, now.height, sw, sh);
+        area(w, h)
+    };
+    // The same refresh rate as now where it can be had, else the fastest.
+    let best = modes.iter().filter(|m| fits(m)).max_by_key(|m| (area(m.width, m.height), m.hz == now.hz, m.hz))?;
+    let gain = area(best.width, best.height);
+    let better = if fits(&now) { gain > shown } else { gain >= shown };
+    better.then_some(*best)
+}
+
+/// Monitors whose display mode a [`ModeChange`] holds, by GDI name: one
+/// watcher's choice at a time.
+static CHANGED: Mutex<Vec<[u16; 32]>> = Mutex::new(Vec::new());
+
+/// A monitor switched to the display mode that suits a watcher's screen,
+/// for as long as this lives. The change is never saved: dropping this
+/// puts the mode in Settings back, and so does Windows if Otherdesk ends
+/// without dropping it, or the computer restarts.
+struct ModeChange {
+    gdi_name: [u16; 32],
+}
+
+impl ModeChange {
+    /// Switches monitor `gdi_name` to the mode of its own that shows it
+    /// best on `screen`, if it has a better one than now and no other
+    /// watcher chose one.
+    fn to_suit(gdi_name: &[u16; 32], screen: (u32, u32)) -> Option<Self> {
+        let name = PCWSTR(gdi_name.as_ptr());
+        let blank = || DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        let mut changed = CHANGED.lock().unwrap_or_else(|e| e.into_inner());
+        if changed.contains(gdi_name) {
+            return None;
+        }
+        // SAFETY: each DEVMODEW carries its size; `name` ends in a NUL.
+        unsafe {
+            let mut current = blank();
+            if !EnumDisplaySettingsExW(name, ENUM_CURRENT_SETTINGS, &mut current, ENUM_DISPLAY_SETTINGS_FLAGS(0))
+                .as_bool()
+            {
+                return None;
+            }
+            // A monitor turned on its side lists its modes the other way
+            // round: left as it is.
+            if current.Anonymous1.Anonymous2.dmDisplayOrientation != DMDO_DEFAULT {
+                return None;
+            }
+            let now = Mode { width: current.dmPelsWidth, height: current.dmPelsHeight, hz: current.dmDisplayFrequency };
+            let mut modes = Vec::new();
+            for i in 0.. {
+                let mut m = blank();
+                if !EnumDisplaySettingsExW(name, ENUM_DISPLAY_SETTINGS_MODE(i), &mut m, ENUM_DISPLAY_SETTINGS_FLAGS(0))
+                    .as_bool()
+                {
+                    break;
+                }
+                if m.dmBitsPerPel == current.dmBitsPerPel
+                    && m.Anonymous1.Anonymous2.dmDisplayOrientation == DMDO_DEFAULT
+                {
+                    modes.push(Mode { width: m.dmPelsWidth, height: m.dmPelsHeight, hz: m.dmDisplayFrequency });
+                }
+            }
+            let best = best_mode(now, &modes, screen)?;
+            let mut set = current;
+            set.dmPelsWidth = best.width;
+            set.dmPelsHeight = best.height;
+            set.dmDisplayFrequency = best.hz;
+            set.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+            // Full screen: for now only, not saved in Settings.
+            if ChangeDisplaySettingsExW(name, Some(&set), None, CDS_FULLSCREEN, None) != DISP_CHANGE_SUCCESSFUL {
+                return None;
+            }
+        }
+        changed.push(*gdi_name);
+        Some(ModeChange { gdi_name: *gdi_name })
+    }
+}
+
+impl Drop for ModeChange {
+    fn drop(&mut self) {
+        // SAFETY: no mode with no flags puts back the one in Settings.
+        unsafe {
+            let _ = ChangeDisplaySettingsExW(PCWSTR(self.gdi_name.as_ptr()), None, None, CDS_TYPE(0), None);
+        }
+        CHANGED.lock().unwrap_or_else(|e| e.into_inner()).retain(|n| *n != self.gdi_name);
+    }
 }
 
 fn hotspot_of(cursor: HCURSOR) -> POINT {
@@ -553,6 +914,134 @@ mod tests {
             let want = w * u64::from(t.height);
             assert!(want.abs_diff(h * u64::from(t.width)) <= w.max(h), "{t:?}");
         }
+    }
+
+    fn mode(width: u32, height: u32, hz: u32) -> Mode {
+        Mode { width, height, hz }
+    }
+
+    #[test]
+    fn the_mode_chosen_shows_the_most_pixels_one_for_one() {
+        // A 16:10 laptop panel and what its GPU offers.
+        let laptop = [
+            mode(2880, 1800, 120),
+            mode(2880, 1800, 60),
+            mode(2560, 1600, 60),
+            mode(1920, 1200, 60),
+            mode(1920, 1080, 60),
+            mode(1920, 1080, 120),
+            mode(1680, 1050, 60),
+            mode(1280, 720, 60),
+        ];
+        let now = mode(2880, 1800, 120);
+        // A 1080p watcher: the same size exactly, at the same refresh rate.
+        assert_eq!(best_mode(now, &laptop, (1920, 1080)), Some(mode(1920, 1080, 120)));
+        // A 16:10 watcher: its size.
+        assert_eq!(best_mode(now, &laptop, (1920, 1200)), Some(mode(1920, 1200, 60)));
+        // A 1440p watcher the panel has no mode for: 2880×1800 already
+        // shows as 2304×1440 there, more than any mode that fits.
+        assert_eq!(best_mode(now, &laptop, (2560, 1440)), None);
+        // A watcher as big as the panel, or bigger: nothing to change.
+        assert_eq!(best_mode(now, &laptop, (2880, 1800)), None);
+        assert_eq!(best_mode(now, &laptop, (3840, 2160)), None);
+        // Fewer pixels one for one than the picture made smaller: kept.
+        let few = [mode(2880, 1800, 60), mode(1680, 1050, 60)];
+        assert_eq!(best_mode(mode(2880, 1800, 60), &few, (1920, 1080)), None);
+        // As many pixels one for one as made smaller: one for one is sharper.
+        let same = [mode(3840, 2160, 60), mode(1920, 1080, 60)];
+        assert_eq!(best_mode(mode(3840, 2160, 60), &same, (1920, 1080)), Some(mode(1920, 1080, 60)));
+        // Already the best: no change.
+        assert_eq!(best_mode(mode(1920, 1080, 120), &laptop, (1920, 1080)), None);
+        // Nothing fits at all.
+        assert_eq!(best_mode(now, &laptop, (1024, 600)), None);
+    }
+
+    #[test]
+    fn half_floats_are_read() {
+        assert_eq!(half_to_f32(0x0000), 0.0);
+        assert_eq!(half_to_f32(0x3c00), 1.0);
+        assert_eq!(half_to_f32(0xc000), -2.0);
+        assert_eq!(half_to_f32(0x3800), 0.5);
+        assert_eq!(half_to_f32(0x7bff), 65504.0);
+        assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(half_to_f32(0x7c00), f32::INFINITY);
+        assert!(half_to_f32(0x7e00).is_nan());
+    }
+
+    /// The bits of the 16-bit float nearest `x` (normal numbers only).
+    fn half_of(x: f32) -> u16 {
+        (0..=u16::MAX)
+            .filter(|&h| half_to_f32(h).is_finite())
+            .min_by(|&a, &b| (half_to_f32(a) - x).abs().total_cmp(&(half_to_f32(b) - x).abs()))
+            .unwrap()
+    }
+
+    #[test]
+    fn hdr_pictures_come_back_as_they_would_look_without_hdr() {
+        // Windows puts an ordinary window's sRGB colors on an HDR desktop
+        // as linear light, its white at the SDR content brightness.
+        let white = 240.0;
+        let tonemap = Tonemap::new(white);
+        let to_scrgb = |c: u8| {
+            let v = f32::from(c) / 255.0;
+            let linear = if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            half_of(linear * white / 80.0)
+        };
+        for c in [0u8, 1, 10, 64, 128, 200, 254, 255] {
+            let back = tonemap.lut[usize::from(to_scrgb(c))];
+            assert!(back.abs_diff(c) <= 1, "{c} came back as {back}");
+        }
+        // Brighter than white (HDR video), below black, or outside sRGB.
+        assert_eq!(tonemap.lut[usize::from(half_of(10.0))], 255);
+        assert_eq!(tonemap.lut[usize::from(half_of(-0.25))], 0);
+        assert_eq!(tonemap.lut[0x7e00], 0);
+
+        // Two pixels: R, G, B, A each a little-endian half, then padding
+        // to the row pitch; they come out B, G, R, A.
+        let mut src = Vec::new();
+        for c in [[255u8, 128, 0], [10, 200, 64]] {
+            for v in c {
+                src.extend(to_scrgb(v).to_le_bytes());
+            }
+            src.extend(half_of(1.0).to_le_bytes());
+        }
+        src.resize(32, 0);
+        let mut dst = vec![0; 8];
+        tonemap.convert(&src, 32, 2, &mut dst);
+        let near = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 1);
+        assert!(near(&dst, &[0, 128, 255, 255, 64, 200, 10, 255]), "{dst:?}");
+    }
+
+    /// Captures the main screen and says whether it is in HDR, and at
+    /// what SDR content brightness. Ignored by default: `cargo test -p
+    /// otherdesk-platform -- --ignored --nocapture hdr_capture`.
+    #[test]
+    #[ignore]
+    fn hdr_capture_looks_right() {
+        let mut capture = DesktopCapture::new(None).unwrap();
+        let start = Instant::now();
+        while !capture.next(Duration::from_millis(200)).unwrap() {
+            if let Some(why) = capture.unavailable() {
+                eprintln!("{why}: nothing to capture");
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no picture of the screen");
+        }
+        let hdr = capture.format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let white = capture.tonemap.as_ref().map(|t| t.white);
+        let frame = capture.frame().unwrap();
+        eprintln!("{}x{}, HDR: {hdr}, SDR white: {white:?} nits", frame.width, frame.height);
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, frame.width, frame.height);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            let rgba: Vec<u8> = frame.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            writer.write_image_data(&rgba).unwrap();
+        }
+        let path = std::env::temp_dir().join("otherdesk-capture.png");
+        std::fs::write(&path, png).unwrap();
+        eprintln!("saved to {}", path.display());
     }
 
     /// Puts the pointer somewhere as a watcher would, then puts it back.
