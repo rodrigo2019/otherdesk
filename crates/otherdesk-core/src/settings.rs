@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use otherdesk_proto::{StreamQuality, VideoCodec};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -26,6 +27,28 @@ pub struct Settings {
     /// Virtual desktops that show another computer: desktop ID (as the OS
     /// names it) → the computer's device ID, in hex.
     pub desktops: BTreeMap<String, String>,
+    /// How other computers' screens are streamed to this one.
+    pub stream: StreamSettings,
+}
+
+/// How a screen this computer shows is streamed to it: asked of the other
+/// computer each time a stream starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamSettings {
+    pub quality: StreamQuality,
+    /// Pictures on their way at once (1 to 3): 1 shows each picture
+    /// soonest, more keep motion smoother on a slow network or decoder.
+    pub in_flight: u8,
+    /// The codec to ask for; `None` lets Otherdesk choose (H.264, whose
+    /// decoder shows each picture as soon as it arrives).
+    pub codec: Option<VideoCodec>,
+}
+
+impl Default for StreamSettings {
+    fn default() -> Self {
+        StreamSettings { quality: StreamQuality::Max, in_flight: 2, codec: None }
+    }
 }
 
 impl Default for Settings {
@@ -36,6 +59,7 @@ impl Default for Settings {
             share_screen: true,
             share_drives: false,
             desktops: BTreeMap::new(),
+            stream: StreamSettings::default(),
         }
     }
 }
@@ -90,6 +114,7 @@ mod tests {
             share_screen: false,
             share_drives: true,
             desktops: [("{D1}".to_owned(), "ab".repeat(32))].into(),
+            stream: StreamSettings { quality: StreamQuality::Saver, in_flight: 1, codec: Some(VideoCodec::Av1) },
         };
         s.save(home.path()).unwrap();
         assert_eq!(Settings::load(home.path()).unwrap(), s);

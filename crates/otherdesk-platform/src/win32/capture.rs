@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    HBITMAP, HDC, HGDIOBJ, SelectObject,
+    GdiFlush, GetDC, HALFTONE, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx,
+    SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -33,7 +34,7 @@ use windows::core::PCWSTR;
 
 use crate::Result;
 use crate::clipboard::os_error;
-use crate::screen::{Capture, Frame, Monitor, PointerShape, ScreenArea};
+use crate::screen::{Capture, Frame, Monitor, PointerShape, ScreenArea, fit};
 
 pub(crate) struct DesktopCapture {
     device: ID3D11Device,
@@ -53,6 +54,8 @@ pub(crate) struct DesktopCapture {
     put_at: Vec<(u16, u16)>,
     /// The pointer the watcher shows, while it is left out of the picture.
     stand_in: Option<PointerShape>,
+    /// The real pointer shows where the watcher put it.
+    follows: bool,
     hotspot: Option<(HCURSOR, POINT)>,
     retry_at: Option<Instant>,
     /// Every monitor, and which of them this captures.
@@ -127,6 +130,7 @@ impl DesktopCapture {
                 pointer: None,
                 put_at: Vec::new(),
                 stand_in: None,
+                follows: true,
                 hotspot: None,
                 retry_at: None,
                 monitors,
@@ -310,6 +314,7 @@ impl Capture for DesktopCapture {
         let pointer = self.current_pointer();
         // Where the watcher put it, with a shape it has too: it shows its
         // own there, so leave it out.
+        self.follows = pointer.is_some_and(|(_, at)| self.put_there(at));
         self.stand_in = pointer.and_then(|(cursor, at)| self.put_there(at).then(|| shape_of(cursor)).flatten());
         let pointer = if self.stand_in.is_some() { None } else { pointer };
         if !desktop_changed && pointer == self.pointer {
@@ -326,6 +331,10 @@ impl Capture for DesktopCapture {
 
     fn stand_in_pointer(&self) -> Option<PointerShape> {
         self.stand_in
+    }
+
+    fn pointer_follows(&self) -> bool {
+        self.follows
     }
 
     fn monitors(&self) -> Vec<Monitor> {
@@ -378,6 +387,42 @@ fn shape_of(cursor: HCURSOR) -> Option<PointerShape> {
             .collect()
     });
     shapes.iter().find(|(h, _)| *h == cursor.0 as isize).map(|(_, s)| *s)
+}
+
+/// A small picture of every monitor, in the order [`DesktopCapture`]
+/// numbers them, each fitting in `most`. Through GDI, which shrinks them
+/// on the way and leaves Desktop Duplication (one per monitor and
+/// program) to the stream. Locked or on a UAC prompt they come out black.
+pub(crate) fn thumbnails(most: (u32, u32)) -> Result<Vec<Frame>> {
+    // SAFETY: GDI calls on a screen DC we release and DIBs we own.
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| os_error("looking at the monitors", e))?;
+        let rects: Vec<RECT> = outputs(&factory).into_iter().map(|(_, _, r)| r).collect();
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return Err(os_error("looking at the monitors", "no screen to copy from"));
+        }
+        let mut out = Vec::with_capacity(rects.len());
+        for r in rects {
+            let (sw, sh) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+            let (w, h) = fit(sw as u32, sh as u32, most.0, most.1);
+            let mut frame = Frame::new(w, h);
+            if let Ok(mut canvas) = Canvas::new(w, h) {
+                SetStretchBltMode(canvas.dc, HALFTONE);
+                let _ = SetBrushOrgEx(canvas.dc, 0, 0, None);
+                let _ = StretchBlt(canvas.dc, 0, 0, w as i32, h as i32, Some(screen), r.left, r.top, sw, sh, SRCCOPY);
+                let _ = GdiFlush();
+                frame.bgra.copy_from_slice(canvas.pixels());
+                for p in frame.bgra.as_chunks_mut::<4>().0 {
+                    p[3] = 255;
+                }
+            }
+            out.push(frame);
+        }
+        ReleaseDC(None, screen);
+        Ok(out)
+    }
 }
 
 /// Every monitor showing part of the desktop: its adapter, its output and
@@ -490,6 +535,24 @@ mod tests {
         let frame = capture.frame().unwrap();
         assert!(frame.width >= 640 && frame.height >= 480, "{frame:?}");
         assert!(frame.bgra.iter().any(|&b| b != 0), "the screen came out all black");
+    }
+
+    #[test]
+    fn every_monitor_has_a_thumbnail() {
+        // Not through a `DesktopCapture`: one duplication per monitor and
+        // program, and other tests run alongside.
+        // SAFETY: a plain factory.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        let monitors: Vec<RECT> = outputs(&factory).into_iter().map(|(_, _, r)| r).collect();
+        let thumbs = thumbnails((320, 200)).unwrap();
+        assert_eq!(thumbs.len(), monitors.len());
+        for (t, r) in thumbs.iter().zip(&monitors) {
+            assert!(t.width <= 320 && t.height <= 200 && t.width > 0, "{t:?}");
+            // The monitor's shape, within a pixel.
+            let (w, h) = ((r.right - r.left) as u64, (r.bottom - r.top) as u64);
+            let want = w * u64::from(t.height);
+            assert!(want.abs_diff(h * u64::from(t.width)) <= w.max(h), "{t:?}");
+        }
     }
 
     /// Puts the pointer somewhere as a watcher would, then puts it back.

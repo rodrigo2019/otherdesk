@@ -10,7 +10,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
-    Computer, DesktopId, DeviceId, DriveState, Event, Node, NodeConfig, Settings, Status, human_bytes,
+    Computer, DesktopId, DeviceId, DriveState, Event, Node, NodeConfig, Settings, Status, StreamQuality,
+    StreamSettings, VideoCodec, human_bytes,
 };
 
 #[derive(Parser)]
@@ -59,6 +60,9 @@ commands:
   screen on|off      let paired computers see this one's screen
   drives on|off      let paired computers open this one's files (all of them)
   open N             open computer N's files in Explorer
+  quality Q          how other screens stream here: best (wired LAN), balanced, saver or lossless
+  delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
+  codec C            the codec to ask for: auto, h264, hevc or av1
   settings           show the settings
   quit";
 
@@ -152,6 +156,13 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 _ => Err(anyhow::anyhow!("expected `drives on` or `drives off`")),
             },
             (Some("open"), Some(n)) => pick(&node, n).and_then(|id| Ok(node.show_drive(id)?)),
+            (Some(what @ ("quality" | "delay" | "codec")), Some(value)) => {
+                stream_setting(node.settings().stream, what, value).and_then(|stream| {
+                    node.set_settings(Settings { stream, ..node.settings() })?;
+                    settings(&node);
+                    Ok(())
+                })
+            }
             (None, _) => Ok(()),
             (Some("help"), _) => {
                 println!("{HELP}");
@@ -199,6 +210,39 @@ fn settings(node: &Node) {
     println!("limit: {}", s.max_files_bytes.map_or("none".into(), human_bytes));
     println!("screen: {}", if s.share_screen { "shared with paired computers" } else { "not shared" });
     println!("drives: {}", if s.share_drives { "paired computers may open them" } else { "not shared" });
+    let quality = match s.stream.quality {
+        StreamQuality::Max => "best",
+        StreamQuality::Balanced => "balanced",
+        StreamQuality::Saver => "saver",
+        StreamQuality::Lossless => "lossless",
+    };
+    let codec = match s.stream.codec {
+        None => "auto",
+        Some(VideoCodec::H264) => "h264",
+        Some(VideoCodec::Hevc) => "hevc",
+        Some(VideoCodec::Av1) => "av1",
+        Some(VideoCodec::Lossless) => "lossless",
+    };
+    println!("streaming here: quality {quality}, delay {}, codec {codec}", s.stream.in_flight);
+}
+
+/// `stream` with one of `quality`, `delay` or `codec` changed.
+fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result<StreamSettings> {
+    match (what, value) {
+        ("quality", "best" | "max" | "lan") => stream.quality = StreamQuality::Max,
+        ("quality", "balanced") => stream.quality = StreamQuality::Balanced,
+        ("quality", "saver") => stream.quality = StreamQuality::Saver,
+        ("quality", "lossless") => stream.quality = StreamQuality::Lossless,
+        ("delay", "1" | "2" | "3") => stream.in_flight = value.parse()?,
+        ("codec", "auto") => stream.codec = None,
+        ("codec", "h264") => stream.codec = Some(VideoCodec::H264),
+        ("codec", "hevc") => stream.codec = Some(VideoCodec::Hevc),
+        ("codec", "av1") => stream.codec = Some(VideoCodec::Av1),
+        ("quality", _) => bail!("expected `quality best`, `balanced`, `saver` or `lossless`"),
+        ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
+        _ => bail!("expected `codec auto`, `codec h264`, `codec hevc` or `codec av1`"),
+    }
+    Ok(stream)
 }
 
 fn desktops(node: &Node) {

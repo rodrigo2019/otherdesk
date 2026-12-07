@@ -94,13 +94,13 @@ Windows 11 23H2 and 24H2 and later. On other versions, make a desktop with
 shows in the same section. From then on that desktop holds a
 full-screen window with the other computer's screen, live; it streams while
 the desktop shows and for 30 seconds after you switch away, so switching back
-is instant. The video is H.264, made by the graphics card when it can, and
+is instant. The video is made by the graphics card when it can, and
 travels over the same encrypted connections as everything else. A screen
 bigger than the one showing it is sent at that screen's size (a 2880×1800
 notebook as 1728×1080 on a Full HD screen), since more pixels only add
-delay. At most two pictures are on their way at once: when the network
-or the other computer falls behind, pictures are skipped rather than
-showing ever later.
+delay. At most two pictures are on their way at once (one to three, see
+below): when the network or the other computer falls behind, pictures are
+skipped rather than showing ever later.
 
 On that desktop your mouse and keyboard work the other computer: the
 pointer goes where it points in the picture, and what you type comes out
@@ -134,6 +134,74 @@ watching. Nothing can be seen while the other computer is locked or showing a
 UAC prompt: the window says so. CLI: `desktops` lists the desktops,
 `desktop new 1` makes one for computer 1, `desktop 2 1` makes desktop 2 show
 computer 1, `desktop 2 none` undoes it and `desktop 2 remove` removes it.
+
+### How sharp, how fast
+
+The **Streaming other screens here** section sets how the screens this
+computer shows are sent to it; the computer showing its screen does as
+asked, and a change takes effect at once.
+
+| Quality | For | Pictures a second | While text scrolls | When the screen stops |
+|---|---|---|---|---|
+| **Best (LAN)** (default) | a wired local network | 60 | about 50 Mbit/s | the same as the screen to the eye |
+| **Balanced** | Wi-Fi | 60 | about 20 Mbit/s | the same as the screen to the eye |
+| **Data saver** | a VPN or the internet | 30 | a few Mbit/s | sharp text, after a moment |
+| **Lossless** | a wired gigabit network | 60 | about 280 Mbit/s | exactly the screen, always |
+
+**Lossless** sends no video at all: the screen is cut into 64×64 squares,
+only the squares that changed are sent, every pixel exactly, compressed
+with [zstd](https://facebook.github.io/zstd/) in as many parts as the
+processor has threads. A word typed costs a few KB; a whole 1920×1200 screen
+of text scrolling about 560 KB a picture (16 times smaller than the pixels
+themselves), 3 ms to pack and 3 ms to unpack. If the network can't keep up,
+pictures are skipped, never blurred.
+
+What makes it sharp:
+
+- **Every pixel's own color (4:4:4).** Video normally keeps color at half
+  resolution (4:2:0), which smears the colored edges ClearType draws around
+  text. Otherdesk sends two ordinary 4:2:0 videos at once: the first holds
+  the brightness of every pixel and the color of every other one, the second
+  the color of the rest. Any H.264, HEVC or AV1 encoder and decoder can make
+  and show them; where the graphics card can't run two encoders at once,
+  the stream falls back to 4:2:0.
+- **A fixed quantizer instead of a fixed bitrate.** Each preset keeps detail
+  at one level however much it costs, rather than blurring whatever doesn't
+  fit a budget.
+- **Still pictures refined.** When the screen stops changing, three more
+  pictures go at a much finer quantizer, so text left on screen ends up as
+  sharp as the original.
+- **Shrinking by area.** A screen sent smaller is resampled with each
+  pixel's exact coverage (BT.709 color throughout) instead of averaging
+  whole blocks of pixels.
+- **Enlarging sharply.** A screen smaller than the one showing it (a Full
+  HD desktop on a 2880×1800 notebook) is made bigger by Otherdesk with a
+  Catmull-Rom filter, to exactly the size it shows at, instead of being
+  left to Windows' bilinear stretch, which blurs text. It can't add detail
+  the smaller screen doesn't have: text there is drawn with fewer pixels.
+
+Measured on a 2880×1800 screen of text sent at 1728×1080 (Snapdragon X
+encoder, Microsoft's software decoder), against the screen shrunk exactly;
+PSNR in dB over every pixel / over the edges of text, higher is better
+(above 45 dB the difference can't be seen). The two videos of 4:4:4 are
+encoded and decoded side by side:
+
+| | Moving (text scrolling) | Still | Data while moving | Encode + decode a picture |
+|---|---|---|---|---|
+| Before (4:2:0, 13 Mbit/s, block averaging) | 25.1 / 15.3 | 25.0 / 15.2 | 13 Mbit/s | 8.6 + 6.1 ms |
+| Data saver | 35.4 / 26.9 | 43.7 / 36.7 | 4 Mbit/s (30 a second) | 8.9 + 7.5 ms |
+| Balanced | 39.7 / 31.7 | 48.3 / 42.9 | 21 Mbit/s | 9.3 + 7.8 ms |
+| Best (LAN) | 44.4 / 37.5 | 51.1 / 47.0 | 47 Mbit/s | 9.8 + 9.1 ms |
+
+**Delay** (CLI: `delay 1|2|3`) is how many pictures may be on their way at
+once: **Lowest** shows each one as soon as possible but stutters if the
+network or decoder lags, **Smoothest** lets two wait. **Codec** (CLI:
+`codec auto|h264|hevc|av1`) is H.264 unless you pick another: HEVC needs
+less data but Microsoft's decoder holds each picture back by one, AV1 needs
+the least but encodes slower; a codec either computer lacks falls back to
+H.264. CLI: `quality best|balanced|saver|lossless`.
+
+The two computers must run the same version of Otherdesk (protocol 12).
 
 ## Another computer's files in This PC
 

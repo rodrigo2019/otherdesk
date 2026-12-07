@@ -2,9 +2,12 @@
 
 pub(crate) mod capture;
 pub(crate) mod codec;
+#[cfg(test)]
+mod codec_bench;
 pub(crate) mod desktops;
 pub(crate) mod input;
 pub(crate) mod keymap;
+pub(crate) mod notch;
 pub(crate) mod shell;
 pub(crate) mod viewer;
 mod virtual_files;
@@ -18,7 +21,7 @@ use arboard::{Error as ClipError, ImageData};
 use crate::Result;
 use crate::clipboard::{ClipData, Clipboard, FileSource, Image, VirtualFile, os_error};
 use crate::desktops::DesktopId;
-use crate::screen::{Capture, Decoder, Encoder, Screens, Viewer};
+use crate::screen::{Capture, Decoder, Encoder, Screens, VideoCodec, VideoFormat, VideoOptions, Viewer};
 
 pub(crate) struct WindowsClipboard {
     inner: arboard::Clipboard,
@@ -103,12 +106,24 @@ impl Screens for WindowsScreens {
         Ok(Box::new(capture::DesktopCapture::new(monitor)?))
     }
 
-    fn encoder(&self, width: u32, height: u32) -> Result<Box<dyn Encoder>> {
-        Ok(Box::new(codec::MfEncoder::new(width, height)?))
+    fn encoder(&self, width: u32, height: u32, options: &VideoOptions) -> Result<Box<dyn Encoder>> {
+        if options.format.codec == VideoCodec::Lossless {
+            return Ok(Box::new(crate::LosslessEncoder::new(width, height)));
+        }
+        Ok(Box::new(codec::MfVideoEncoder::new(width, height, options)?))
     }
 
-    fn decoder(&self) -> Result<Box<dyn Decoder>> {
-        Ok(Box::new(codec::MfDecoder::new()?))
+    fn decoder(&self, format: VideoFormat) -> Result<Box<dyn Decoder>> {
+        if format.codec == VideoCodec::Lossless {
+            return Ok(Box::new(crate::LosslessDecoder::new()));
+        }
+        Ok(Box::new(codec::MfVideoDecoder::new(format)?))
+    }
+
+    fn decoders(&self) -> Vec<VideoCodec> {
+        let mut codecs = codec::decoders();
+        codecs.push(VideoCodec::Lossless);
+        codecs
     }
 
     fn viewer(&self, title: &str, desktop: Option<&DesktopId>) -> Result<Arc<dyn Viewer>> {
@@ -117,5 +132,9 @@ impl Screens for WindowsScreens {
 
     fn injector(&self) -> Result<Box<dyn crate::input::InputInjector>> {
         Ok(Box::new(input::SendInputInjector::default()))
+    }
+
+    fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<crate::screen::Frame>> {
+        capture::thumbnails(most)
     }
 }
