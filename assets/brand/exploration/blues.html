@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Otherdesk Blue Options</title>
+<style>
+  :root { --bg: #f4f3f8; --card: #ffffff; --ink: #16151c; --muted: #6b6878; --line: #e3e1ea; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg: #0f0e13; --card: #1a1922; --ink: #f1f0f6; --muted: #9a97a8; --line: #2b2935; }
+  }
+  :root[data-theme="dark"] { --bg: #0f0e13; --card: #1a1922; --ink: #f1f0f6; --muted: #9a97a8; --line: #2b2935; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 32px 16px 64px; }
+  header, section { max-width: 1180px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 36px 0 4px; }
+  header p, section > p { margin: 0 0 16px; color: var(--muted); }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .row { display: grid; grid-template-columns: 1fr 1fr 92px; }
+  .tile { height: 130px; display: grid; place-items: center; padding: 18px; }
+  .tile svg { width: 100%; max-width: 120px; }
+  .tile.light { background: #ffffff; }
+  .tile.dark { background: #16151c; }
+  .tile.icon { background: #f4f3f8; padding: 14px; }
+  .tile.icon svg { max-width: 64px; }
+  .small { display: flex; gap: 10px; align-items: center; padding: 8px 14px; background: #16151c; border-top: 1px solid #2b2935; }
+  .small.l { background: #fff; border-top: 1px solid #e3e1ea; }
+  .meta { padding: 12px 14px 14px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+  .meta b { font-variant-numeric: tabular-nums; margin-right: 6px; }
+  .meta span { color: var(--muted); font-size: 13.5px; display: block; margin-top: 2px; }
+  .chips { display: flex; gap: 6px; flex-shrink: 0; }
+  .chip { display: flex; align-items: center; gap: 5px; font: 12px ui-monospace, Consolas, monospace; color: var(--muted); }
+  .chip i { width: 14px; height: 14px; border-radius: 4px; display: inline-block; border: 1px solid rgba(127,127,127,.3); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Otherdesk: azuis e roxo-azulados</h1>
+  <p>Cada cartão mostra o símbolo em fundo claro, em fundo escuro, como ícone de app, e em 32/16 px nos dois fundos.</p>
+</header>
+
+<section>
+  <h2>Do roxo ao azul</h2>
+  <p>O roxo atual girando aos poucos para o azul, mantendo a mesma força.</p>
+  <div class="grid" id="ramp"></div>
+</section>
+
+<section>
+  <h2>Azuis</h2>
+  <p>Do marinho ao céu.</p>
+  <div class="grid" id="blues"></div>
+</section>
+
+<section>
+  <h2>Azul em dois tons</h2>
+  <p>Uma peça forte, a outra clara.</p>
+  <div class="grid" id="tones"></div>
+</section>
+
+<section>
+  <h2>Roxo + azul</h2>
+  <p>Uma peça em cada cor: o roxo de que você gostou e um azul.</p>
+  <div class="grid" id="pairs"></div>
+</section>
+
+<script>
+// Same geometry as exploration.html, variation 1.
+function half({ X = 100, Y = 64, g = 6, arm = 28, H = 50, tl = 16, tr = 10, bl = 10 } = {}) {
+  const a = (Y - g) / 2, W = (X - g + arm) / 2, n = W - arm;
+  return `M${tl} 0H${W - tr}A${tr} ${tr} 0 0 1 ${W} ${tr}V${a}H${n}V${H}H${bl}A${bl} ${bl} 0 0 1 0 ${H - bl}V${tl}A${tl} ${tl} 0 0 1 ${tl} 0Z`;
+}
+const D = half();
+let uid = 0;
+
+// a, b: fill of each piece (a colour, or [from, to] for a gradient across the mark).
+function mark(a, b, size) {
+  let defs = '';
+  if (Array.isArray(a)) {
+    const id = 'g' + (uid++);
+    defs = `<defs><linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="100" y2="64">
+      <stop offset="0" stop-color="${a[0]}"/><stop offset="1" stop-color="${a[1]}"/></linearGradient></defs>`;
+    a = b = `url(#${id})`;
+  }
+  const dims = size ? `width="${size}" height="${size}"` : '';
+  return `<svg viewBox="0 0 100 64" ${dims} xmlns="http://www.w3.org/2000/svg">${defs}
+    <path d="${D}" fill="${a}"/><path d="${D}" fill="${b}" transform="rotate(180 50 32)"/></svg>`;
+}
+
+function appIcon(bg, a, b) {
+  let defs = '', fill = bg;
+  if (Array.isArray(bg)) {
+    const id = 'g' + (uid++);
+    defs = `<defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="${bg[0]}"/><stop offset="1" stop-color="${bg[1]}"/></linearGradient></defs>`;
+    fill = `url(#${id})`;
+  }
+  return `<svg viewBox="0 0 156 156" xmlns="http://www.w3.org/2000/svg">${defs}
+    <rect width="156" height="156" rx="36" fill="${fill}"/>
+    <g transform="translate(28 46)"><path d="${D}" fill="${a}"/><path d="${D}" fill="${b}" transform="rotate(180 50 32)"/></g></svg>`;
+}
+
+let n = 0;
+function card(target, o) {
+  const onDarkA = o.darkA ?? o.a, onDarkB = o.darkB ?? o.b;
+  const hexes = [o.a, o.b].flat().filter((v, i, s) => s.indexOf(v) === i);
+  const el = document.createElement('article');
+  el.className = 'card';
+  el.innerHTML = `
+    <div class="row">
+      <div class="tile light">${mark(o.a, o.b)}</div>
+      <div class="tile dark">${mark(onDarkA, onDarkB)}</div>
+      <div class="tile icon">${appIcon(o.icon[0], o.icon[1], o.icon[2])}</div>
+    </div>
+    <div class="small l">${mark(o.a, o.b, 32)}${mark(o.a, o.b, 16)}</div>
+    <div class="small">${mark(onDarkA, onDarkB, 32)}${mark(onDarkA, onDarkB, 16)}</div>
+    <div class="meta">
+      <div><b>${++n}</b>${o.name}<span>${o.note}</span></div>
+      <div class="chips">${hexes.map(h => `<span class="chip"><i style="background:${h}"></i>${h}</span>`).join('')}</div>
+    </div>`;
+  document.getElementById(target).appendChild(el);
+}
+
+
+const W = '#ffffff';
+// Lighter version of a colour for the dark background.
+function lift(hex, t = 0.2) {
+  const c = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  return '#' + c.map(v => Math.round(v + (255 - v) * t).toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+function solid(name, hex, note, t) {
+  const d = lift(hex, t);
+  return { name, note, a: hex, b: hex, darkA: d, darkB: d, icon: [hex, W, W] };
+}
+function two(name, a, b, note, iconBg) {
+  return { name, note, a, b, darkA: lift(a), darkB: lift(b, 0.1), icon: iconBg ? [iconBg, lift(a), lift(b)] : [a, W, b] };
+}
+
+[
+  solid('Roxo (atual)', '#6449DB', 'O ponto de partida.'),
+  solid('Violeta-azulado', '#5A4BE2', 'Ainda roxo, um passo para o azul.'),
+  solid('Índigo vivo', '#4F4FE6', 'Exatamente entre o roxo e o azul.'),
+  solid('Azul-índigo', '#4458E8', 'Já lê como azul, mas com fundo roxo.'),
+  solid('Azul real', '#3A63EA', 'Azul, com um toque de violeta.'),
+].forEach(o => card('ramp', o));
+
+[
+  solid('Azul elétrico', '#2563EB', 'O azul clássico de ferramenta de sistema.'),
+  solid('Cobalto', '#1D4ED8', 'Mais fundo e mais sério.'),
+  solid('Ultramar', '#3532F0', 'Muito saturado, quase neon.'),
+  solid('Marinho', '#1E3A8A', 'Sóbrio e corporativo; precisa de um tom claro no escuro.', 0.45),
+  solid('Pervinca', '#6B7CF5', 'Azul-lavanda, suave e amigável.', 0.15),
+  solid('Azul céu', '#0EA5E9', 'Leve e aberto.', 0.15),
+  solid('Azul petróleo', '#0E7490', 'Azul esverdeado, discreto.', 0.3),
+].forEach(o => card('blues', o));
+
+[
+  two('Cobalto + céu', '#1D4ED8', '#7DD3FC', 'Forte e claro, bem legível.'),
+  two('Índigo + pervinca', '#4F4FE6', '#A5B0FA', 'O mais perto do roxo em dois tons.'),
+  two('Marinho + azul elétrico', '#1E3A8A', '#3B82F6', 'Escuro e sério, com um azul vivo de destaque.'),
+  two('Azul + ciano', '#2563EB', '#22D3EE', 'Fresco, cara de rede e conexão.'),
+].forEach(o => card('tones', o));
+
+[
+  two('Roxo + azul elétrico', '#6449DB', '#2563EB', 'As duas cores com a mesma força.', '#16151C'),
+  two('Roxo + azul céu', '#6449DB', '#0EA5E9', 'O roxo manda, o azul ilumina.', '#16151C'),
+  two('Roxo + pervinca', '#6449DB', '#8B9CF8', 'Quase dois tons, mas um puxa para o azul.'),
+  two('Índigo + roxo', '#3A63EA', '#6449DB', 'O azul na frente, o roxo como o outro.', '#16151C'),
+  { name: 'Degradê roxo → azul', note: 'Bonito grande; vira mancha em 16 px.', a: ['#6449DB', '#2563EB'], icon: [['#6449DB', '#2563EB'], W, W] },
+].forEach(o => card('pairs', o));
+</script>
+</body>
+</html>

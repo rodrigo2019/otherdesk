@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Otherdesk Color Options</title>
+<style>
+  :root { --bg: #f4f3f8; --card: #ffffff; --ink: #16151c; --muted: #6b6878; --line: #e3e1ea; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg: #0f0e13; --card: #1a1922; --ink: #f1f0f6; --muted: #9a97a8; --line: #2b2935; }
+  }
+  :root[data-theme="dark"] { --bg: #0f0e13; --card: #1a1922; --ink: #f1f0f6; --muted: #9a97a8; --line: #2b2935; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 32px 16px 64px; }
+  header, section { max-width: 1180px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 36px 0 4px; }
+  header p, section > p { margin: 0 0 16px; color: var(--muted); }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .row { display: grid; grid-template-columns: 1fr 1fr 92px; }
+  .tile { height: 130px; display: grid; place-items: center; padding: 18px; }
+  .tile svg { width: 100%; max-width: 120px; }
+  .tile.light { background: #ffffff; }
+  .tile.dark { background: #16151c; }
+  .tile.icon { background: #f4f3f8; padding: 14px; }
+  .tile.icon svg { max-width: 64px; }
+  .small { display: flex; gap: 10px; align-items: center; padding: 8px 14px; background: #16151c; border-top: 1px solid #2b2935; }
+  .small.l { background: #fff; border-top: 1px solid #e3e1ea; }
+  .meta { padding: 12px 14px 14px; border-top: 1px solid var(--line); display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+  .meta b { font-variant-numeric: tabular-nums; margin-right: 6px; }
+  .meta span { color: var(--muted); font-size: 13.5px; display: block; margin-top: 2px; }
+  .chips { display: flex; gap: 6px; flex-shrink: 0; }
+  .chip { display: flex; align-items: center; gap: 5px; font: 12px ui-monospace, Consolas, monospace; color: var(--muted); }
+  .chip i { width: 14px; height: 14px; border-radius: 4px; display: inline-block; border: 1px solid rgba(127,127,127,.3); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Otherdesk: opções de cor</h1>
+  <p>Cada cartão mostra o símbolo em fundo claro, em fundo escuro, como ícone de app, e em 32/16 px nos dois fundos.</p>
+</header>
+
+<section>
+  <h2>Uma cor</h2>
+  <p>As duas peças na mesma cor. O mais simples e o que funciona em qualquer lugar.</p>
+  <div class="grid" id="solid"></div>
+</section>
+
+<section>
+  <h2>Dois tons da mesma cor</h2>
+  <p>Uma peça forte, a outra clara: "este computador" e "o outro", sem fugir de uma cor só.</p>
+  <div class="grid" id="tones"></div>
+</section>
+
+<section>
+  <h2>Duas cores diferentes</h2>
+  <p>Cada peça de uma cor. Mais marcante, e fica bem claro que são duas máquinas.</p>
+  <div class="grid" id="pairs"></div>
+</section>
+
+<section>
+  <h2>Degradê</h2>
+  <p>Uma cor passando para outra, de uma peça para a outra. Moderno, mas perde força em 16 px.</p>
+  <div class="grid" id="gradients"></div>
+</section>
+
+<script>
+// Same geometry as exploration.html, variation 1.
+function half({ X = 100, Y = 64, g = 6, arm = 28, H = 50, tl = 16, tr = 10, bl = 10 } = {}) {
+  const a = (Y - g) / 2, W = (X - g + arm) / 2, n = W - arm;
+  return `M${tl} 0H${W - tr}A${tr} ${tr} 0 0 1 ${W} ${tr}V${a}H${n}V${H}H${bl}A${bl} ${bl} 0 0 1 0 ${H - bl}V${tl}A${tl} ${tl} 0 0 1 ${tl} 0Z`;
+}
+const D = half();
+let uid = 0;
+
+// a, b: fill of each piece (a colour, or [from, to] for a gradient across the mark).
+function mark(a, b, size) {
+  let defs = '';
+  if (Array.isArray(a)) {
+    const id = 'g' + (uid++);
+    defs = `<defs><linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="100" y2="64">
+      <stop offset="0" stop-color="${a[0]}"/><stop offset="1" stop-color="${a[1]}"/></linearGradient></defs>`;
+    a = b = `url(#${id})`;
+  }
+  const dims = size ? `width="${size}" height="${size}"` : '';
+  return `<svg viewBox="0 0 100 64" ${dims} xmlns="http://www.w3.org/2000/svg">${defs}
+    <path d="${D}" fill="${a}"/><path d="${D}" fill="${b}" transform="rotate(180 50 32)"/></svg>`;
+}
+
+function appIcon(bg, a, b) {
+  let defs = '', fill = bg;
+  if (Array.isArray(bg)) {
+    const id = 'g' + (uid++);
+    defs = `<defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="${bg[0]}"/><stop offset="1" stop-color="${bg[1]}"/></linearGradient></defs>`;
+    fill = `url(#${id})`;
+  }
+  return `<svg viewBox="0 0 156 156" xmlns="http://www.w3.org/2000/svg">${defs}
+    <rect width="156" height="156" rx="36" fill="${fill}"/>
+    <g transform="translate(28 46)"><path d="${D}" fill="${a}"/><path d="${D}" fill="${b}" transform="rotate(180 50 32)"/></g></svg>`;
+}
+
+let n = 0;
+function card(target, o) {
+  const onDarkA = o.darkA ?? o.a, onDarkB = o.darkB ?? o.b;
+  const hexes = [o.a, o.b].flat().filter((v, i, s) => s.indexOf(v) === i);
+  const el = document.createElement('article');
+  el.className = 'card';
+  el.innerHTML = `
+    <div class="row">
+      <div class="tile light">${mark(o.a, o.b)}</div>
+      <div class="tile dark">${mark(onDarkA, onDarkB)}</div>
+      <div class="tile icon">${appIcon(o.icon[0], o.icon[1], o.icon[2])}</div>
+    </div>
+    <div class="small l">${mark(o.a, o.b, 32)}${mark(o.a, o.b, 16)}</div>
+    <div class="small">${mark(onDarkA, onDarkB, 32)}${mark(onDarkA, onDarkB, 16)}</div>
+    <div class="meta">
+      <div><b>${++n}</b>${o.name}<span>${o.note}</span></div>
+      <div class="chips">${hexes.map(h => `<span class="chip"><i style="background:${h}"></i>${h}</span>`).join('')}</div>
+    </div>`;
+  document.getElementById(target).appendChild(el);
+}
+
+const W = '#ffffff';
+[
+  { name: 'Roxo (atual)', note: 'O da imagem que você escolheu.', a: '#6449DB', b: '#6449DB', darkA: '#7C66F0', darkB: '#7C66F0', icon: ['#6449DB', W, W] },
+  { name: 'Índigo', note: 'Mais frio e mais sério que o roxo.', a: '#4338CA', b: '#4338CA', darkA: '#6366F1', darkB: '#6366F1', icon: ['#4338CA', W, W] },
+  { name: 'Azul elétrico', note: 'Confiável, cara de ferramenta de sistema.', a: '#2563EB', b: '#2563EB', darkA: '#3B82F6', darkB: '#3B82F6', icon: ['#2563EB', W, W] },
+  { name: 'Verde-água', note: 'Rede, conexão, "está funcionando".', a: '#0D9488', b: '#0D9488', darkA: '#2DD4BF', darkB: '#2DD4BF', icon: ['#0D9488', W, W] },
+  { name: 'Verde', note: 'Fresco, lembra "conectado" e "pareado".', a: '#16A34A', b: '#16A34A', darkA: '#4ADE80', darkB: '#4ADE80', icon: ['#16A34A', W, W] },
+  { name: 'Laranja', note: 'Energia, chama atenção na bandeja.', a: '#EA580C', b: '#EA580C', darkA: '#FB923C', darkB: '#FB923C', icon: ['#EA580C', W, W] },
+  { name: 'Coral', note: 'Quente e amigável, pouco usado por apps do tipo.', a: '#E5484D', b: '#E5484D', darkA: '#FF6B70', darkB: '#FF6B70', icon: ['#E5484D', W, W] },
+  { name: 'Magenta', note: 'Ousado, se destaca de tudo na bandeja.', a: '#C026D3', b: '#C026D3', darkA: '#E879F9', darkB: '#E879F9', icon: ['#C026D3', W, W] },
+  { name: 'Amarelo', note: 'Muito visível no escuro; fraco no fundo branco.', a: '#EAB308', b: '#EAB308', darkA: '#FACC15', darkB: '#FACC15', icon: ['#FACC15', '#16151c', '#16151c'] },
+  { name: 'Grafite', note: 'Sem cor: sóbrio, deixa o formato falar.', a: '#16151C', b: '#16151C', darkA: '#F1F0F6', darkB: '#F1F0F6', icon: ['#16151C', W, W] },
+].forEach(o => card('solid', o));
+
+[
+  { name: 'Roxo, dois tons', note: 'Escuro + lavanda.', a: '#6449DB', b: '#B4A6F7', darkA: '#7C66F0', darkB: '#C9BEFA', icon: ['#6449DB', W, '#B4A6F7'] },
+  { name: 'Azul, dois tons', note: 'Azul forte + azul céu.', a: '#2563EB', b: '#93C5FD', darkA: '#3B82F6', darkB: '#BFDBFE', icon: ['#2563EB', W, '#93C5FD'] },
+  { name: 'Verde-água, dois tons', note: 'Petróleo + menta.', a: '#0F766E', b: '#5EEAD4', darkA: '#14B8A6', darkB: '#99F6E4', icon: ['#0F766E', W, '#5EEAD4'] },
+  { name: 'Grafite + cinza', note: 'Neutro, bem discreto.', a: '#16151C', b: '#A1A1AA', darkA: '#F1F0F6', darkB: '#71717A', icon: ['#16151C', W, '#A1A1AA'] },
+].forEach(o => card('tones', o));
+
+[
+  { name: 'Roxo + laranja', note: 'Cores opostas: o máximo de contraste entre as duas máquinas.', a: '#6449DB', b: '#F97316', darkA: '#7C66F0', darkB: '#FB923C', icon: ['#16151C', '#7C66F0', '#FB923C'] },
+  { name: 'Azul + verde-água', note: 'Harmônico, calmo, "rede".', a: '#2563EB', b: '#14B8A6', darkA: '#3B82F6', darkB: '#2DD4BF', icon: ['#16151C', '#3B82F6', '#2DD4BF'] },
+  { name: 'Roxo + rosa', note: 'Vibrante, cara de app moderno.', a: '#6449DB', b: '#EC4899', darkA: '#7C66F0', darkB: '#F472B6', icon: ['#16151C', '#7C66F0', '#F472B6'] },
+  { name: 'Grafite + roxo', note: 'Este computador neutro, o outro em destaque.', a: '#16151C', b: '#6449DB', darkA: '#F1F0F6', darkB: '#7C66F0', icon: ['#6449DB', W, '#16151C'] },
+  { name: 'Azul + amarelo', note: 'Alto contraste e muito legível pequeno.', a: '#2563EB', b: '#FACC15', darkA: '#3B82F6', darkB: '#FACC15', icon: ['#16151C', '#3B82F6', '#FACC15'] },
+  { name: 'Verde + coral', note: 'Quente e frio, bem diferente do comum.', a: '#0D9488', b: '#F2555A', darkA: '#2DD4BF', darkB: '#FF6B70', icon: ['#16151C', '#2DD4BF', '#FF6B70'] },
+].forEach(o => card('pairs', o));
+
+[
+  { name: 'Roxo → azul', note: 'Noite, tecnologia.', a: ['#7C3AED', '#2563EB'], icon: [['#7C3AED', '#2563EB'], W, W] },
+  { name: 'Roxo → rosa', note: 'Vivo e chamativo.', a: ['#6449DB', '#EC4899'], icon: [['#6449DB', '#EC4899'], W, W] },
+  { name: 'Azul → verde-água', note: 'Fresco, lembra conexão.', a: ['#2563EB', '#14B8A6'], icon: [['#2563EB', '#14B8A6'], W, W] },
+  { name: 'Laranja → rosa', note: 'Pôr do sol, quente.', a: ['#F97316', '#DB2777'], icon: [['#F97316', '#DB2777'], W, W] },
+].forEach(o => card('gradients', o));
+</script>
+</body>
+</html>
