@@ -828,7 +828,9 @@ fn key(slot: &Mutex<Slot>, scan: u32, extended: bool, pressed: bool, via: &str) 
     }
     // Every key goes only to the other computer, Ctrl, Alt, Shift and Win
     // too: no shortcut works here while the window is in front. (Windows
-    // keeps Ctrl+Alt+Del and Win+L to itself, whatever a program does.)
+    // keeps Ctrl+Alt+Del, Ctrl+Shift+Esc and Win+L to itself, whatever a
+    // program does: pressed on a keyboard, their last key never reaches
+    // the hook.)
     send_input(slot, InputEvent::Key { usage, pressed });
     true
 }
@@ -1428,24 +1430,27 @@ mod tests {
         assert_eq!(got, [InputEvent::Text("a".into())]);
     }
 
-    /// Opens a viewer, brings it to the front and presses the Windows key
-    /// alone and with other keys as a keyboard would: all of it must go to
-    /// the other computer and none of it act here (no Start menu, no Run
-    /// box), so the viewer stays in front. Ignored by default, since it
-    /// takes the front: `cargo test -p otherdesk-platform -- --ignored windows_key`.
+    /// Opens a viewer, brings it to the front and presses, as a keyboard
+    /// would, shortcuts Windows acts on itself: all of them must go to the
+    /// other computer and none act here (no Start menu, Run box, Task
+    /// Manager, window switcher), so the viewer stays in front. (Made up
+    /// like this, Ctrl+Shift+Esc reaches the hook; from a keyboard, its Esc
+    /// doesn't.) Ignored by
+    /// default, since it takes the front:
+    /// `cargo test -p otherdesk-platform -- --ignored --test-threads=1 shortcuts`.
     #[test]
     #[ignore]
-    fn the_windows_key_in_front_of_a_viewer_goes_only_to_the_other_computer() {
-        let viewer = WindowViewer::open("Otherdesk Windows key test", None).unwrap();
+    fn shortcuts_in_front_of_a_viewer_go_only_to_the_other_computer() {
+        let viewer = WindowViewer::open("Otherdesk shortcut test", None).unwrap();
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         viewer.set_input(Some(Arc::new(move |e| {
             let _ = tx.lock().unwrap().send(e);
         })));
         let hwnd = HWND(viewer.hwnd as *mut _);
-        let key = |scan: u16, extended: bool, up: bool| {
+        let key = |scancode: u16, up: bool| {
             let mut flags = KEYEVENTF_SCANCODE;
-            if extended {
+            if scancode > 0xFF {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
             if up {
@@ -1453,47 +1458,38 @@ mod tests {
             }
             INPUT {
                 r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 { ki: KEYBDINPUT { wScan: scan, dwFlags: flags, ..Default::default() } },
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wScan: scancode & 0xFF, dwFlags: flags, ..Default::default() } },
             }
         };
-        let win = |down: bool| key(0x5B, true, !down);
+        let (ctrl, shift, alt, win, esc, tab, r, e) = (0x1D, 0x2A, 0x38, 0xE05B, 0x01, 0x0F, 0x13, 0x12);
+        let shortcuts: [&[u16]; 9] = [
+            &[win],
+            &[win, r],
+            &[win, tab],
+            &[win, e],
+            &[ctrl, shift, esc],
+            &[ctrl, esc],
+            &[alt, tab],
+            &[alt, esc],
+            &[ctrl, alt, tab],
+        ];
         to_front(hwnd);
-        // SAFETY: plain Win32 calls.
-        unsafe {
-            // Win alone (Start), then Win+R (Run) and Win+Tab (Task View).
-            for (scan, _) in [(0, ()), (0x13, ()), (0x0F, ())] {
-                let mut keys = vec![win(true)];
-                if scan != 0 {
-                    keys.extend([key(scan, false, false), key(scan, false, true)]);
-                }
-                keys.push(win(false));
-                super::super::input::send(&keys).unwrap();
-                std::thread::sleep(Duration::from_millis(400));
-            }
-            std::thread::sleep(Duration::from_millis(400));
-            assert_eq!(GetForegroundWindow(), hwnd, "the Windows key acted on this computer too");
+        for keys in shortcuts {
+            let presses = keys.iter().map(|&k| key(k, false));
+            let releases = keys.iter().rev().map(|&k| key(k, true));
+            super::super::input::send(&presses.chain(releases).collect::<Vec<_>>()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            // SAFETY: plain query.
+            assert_eq!(unsafe { GetForegroundWindow() }, hwnd, "{keys:x?} acted on this computer too");
+            let got: Vec<InputEvent> = rx.try_iter().collect();
+            let want: Vec<InputEvent> = keys
+                .iter()
+                .map(|&k| (k, true))
+                .chain(keys.iter().rev().map(|&k| (k, false)))
+                .map(|(k, pressed)| InputEvent::Key { usage: usage_of(k).unwrap(), pressed })
+                .collect();
+            assert_eq!(got, want, "{keys:x?}");
         }
-        let got: Vec<InputEvent> = rx.try_iter().collect();
-        let k = |usage, pressed| InputEvent::Key { usage, pressed };
-        let w = usage::LEFT_WIN;
-        // The USB names of R and Tab.
-        const R: u32 = 0x15;
-        const TAB: u32 = 0x2B;
-        assert_eq!(
-            got,
-            [
-                k(w, true),
-                k(w, false),
-                k(w, true),
-                k(R, true),
-                k(R, false),
-                k(w, false),
-                k(w, true),
-                k(TAB, true),
-                k(TAB, false),
-                k(w, false),
-            ]
-        );
     }
 
     /// Types on the Brazilian ABNT2 layout, loaded for the test and taken
