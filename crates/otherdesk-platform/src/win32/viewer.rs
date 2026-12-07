@@ -30,27 +30,24 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL,
-    FW_SEMIBOLD, FillRect, GetMonitorInfoW, SetWindowRgn,
+    BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FillRect, GetMonitorInfoW,
     GetStockObject, HBRUSH, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-    ToUnicodeEx, TrackMouseEvent, VIRTUAL_KEY,
+    KEYEVENTF_KEYUP, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, ReleaseCapture, SetCapture, ToUnicodeEx, VIRTUAL_KEY,
     VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RMENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWL_EXSTYLE, GetClientRect, GetCursorPos, GetWindowRect, MA_NOACTIVATE, SWP_SHOWWINDOW, WM_MOUSEACTIVATE,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
     GetWindowThreadProcessId, HC_ACTION, HWND_TOP, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP,
     IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, KBDLLHOOKSTRUCT,
     LLKHF_EXTENDED, LWA_ALPHA, LoadCursorW, MSG, MoveWindow, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
@@ -65,21 +62,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, w};
 
 use super::keymap::{usage, usage_of};
+use super::notch::{self, Notch};
 use crate::Result;
 use crate::clipboard::os_error;
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputSink, MouseButton};
-use crate::screen::{Frame, Monitor, PickSink, PointerShape, Viewer};
+use crate::screen::{Frame, Monitor, PickSink, PointerShape, ThumbnailSink, Viewer};
 
 const WM_UPDATE: u32 = WM_APP + 1;
 const WM_QUIT_VIEWER: u32 = WM_APP + 2;
 const WM_POINTER_SHAPE: u32 = WM_APP + 3;
 const WM_MONITORS: u32 = WM_APP + 4;
-/// The pointer left a window that asked to be told (`TrackMouseEvent`).
-const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_THUMBNAILS: u32 = WM_APP + 5;
 const FRAME_CLASS: PCWSTR = w!("OtherdeskViewer");
 const PICTURE_CLASS: PCWSTR = w!("OtherdeskViewerPicture");
-const NOTCH_CLASS: PCWSTR = w!("OtherdeskViewerNotch");
 
 /// What other threads hand the window.
 #[derive(Default)]
@@ -100,6 +96,10 @@ struct Slot {
     monitors: Option<(Vec<Monitor>, usize)>,
     /// Where to send the monitor picked.
     pick: Option<PickSink>,
+    /// Where to ask for thumbnails of the monitors.
+    thumbnails: Option<ThumbnailSink>,
+    /// Thumbnails come, until the window takes them.
+    thumbnails_came: Vec<(usize, Frame)>,
 }
 
 pub(crate) struct WindowViewer {
@@ -182,6 +182,21 @@ impl Viewer for WindowViewer {
     fn set_pick(&self, pick: Option<PickSink>) {
         self.slot().pick = pick;
     }
+
+    fn set_thumbnails(&self, ask: Option<ThumbnailSink>) {
+        self.slot().thumbnails = ask;
+    }
+
+    fn thumbnail(&self, monitor: usize, frame: Frame) {
+        let mut slot = self.slot();
+        slot.thumbnails_came.retain(|(m, _)| *m != monitor);
+        slot.thumbnails_came.push((monitor, frame));
+        let first = slot.thumbnails_came.len() == 1;
+        drop(slot);
+        if first {
+            self.post(WM_THUMBNAILS);
+        }
+    }
 }
 
 impl Drop for WindowViewer {
@@ -203,18 +218,8 @@ struct Window {
     pointer: Option<(u16, u16)>,
     /// Takes the keyboard while the window is in front.
     keys: Option<KeyThread>,
+    /// The tab at the top that picks which monitor shows.
     notch: Notch,
-}
-
-/// The small tab at the top middle of the window that opens, under the
-/// pointer, into a button for each of the other computer's monitors.
-struct Notch {
-    hwnd: HWND,
-    monitors: Vec<Monitor>,
-    showing: usize,
-    open: bool,
-    /// The button under the pointer.
-    hover: Option<usize>,
 }
 
 struct Gpu {
@@ -235,7 +240,6 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
         let instance = GetModuleHandleW(None).map_err(fail)?;
         register(instance, FRAME_CLASS, HBRUSH(GetStockObject(BLACK_BRUSH).0))?;
         register(instance, PICTURE_CLASS, HBRUSH::default())?;
-        register(instance, NOTCH_CLASS, HBRUSH::default())?;
         let r = main_screen();
         let hidden_first = desktop.is_some();
         let hwnd = CreateWindowExW(
@@ -268,24 +272,23 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
             None,
         )
         .map_err(fail)?;
-        // Owned by the window, so it stays above it and on its desktop,
-        // and never takes the keyboard from it.
-        let notch = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-            NOTCH_CLASS,
-            None,
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            Some(hwnd),
-            None,
-            Some(instance.into()),
-            None,
-        )
-        .map_err(fail)?;
-        let _ = SetLayeredWindowAttributes(notch, COLORREF(0), 235, LWA_ALPHA);
+        let (pick_slot, ask_slot) = (slot.clone(), slot.clone());
+        let notch = Notch::create(
+            hwnd,
+            instance,
+            notch::Hooks {
+                pick: Box::new(move |i| {
+                    if let Some(pick) = lock(&pick_slot).pick.clone() {
+                        pick(i);
+                    }
+                }),
+                thumbnails: Box::new(move |size| {
+                    if let Some(ask) = lock(&ask_slot).thumbnails.clone() {
+                        ask(size);
+                    }
+                }),
+            },
+        )?;
         WINDOW.with(|w| {
             *w.borrow_mut() = Some(Window {
                 hwnd,
@@ -296,7 +299,7 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                 gpu: None,
                 pointer: None,
                 keys: None,
-                notch: Notch { hwnd: notch, monitors: Vec::new(), showing: 0, open: false, hover: None },
+                notch,
             })
         });
         if let Some(desktop) = desktop {
@@ -436,18 +439,25 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 LRESULT(1)
             });
         }
-        if hwnd == w.notch.hwnd {
-            return w.notch_message(msg, lparam);
-        }
         if hwnd != w.hwnd {
             return None;
         }
         match msg {
             WM_MONITORS => {
-                let given = lock(&w.slot).monitors.take();
+                let (given, wanted) = {
+                    let s = lock(&w.slot);
+                    (s.monitors.clone(), s.pick.is_some())
+                };
+                lock(&w.slot).monitors = None;
                 if let Some((list, showing)) = given {
-                    (w.notch.monitors, w.notch.showing) = (list, showing);
-                    w.place_notch();
+                    w.notch.set_monitors(list, showing, wanted);
+                }
+                Some(LRESULT(0))
+            }
+            WM_THUMBNAILS => {
+                let came = std::mem::take(&mut lock(&w.slot).thumbnails_came);
+                for (monitor, frame) in came {
+                    w.notch.thumbnail(monitor, frame);
                 }
                 Some(LRESULT(0))
             }
@@ -472,7 +482,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             WM_SIZE => {
                 w.layout();
-                w.place_notch();
+                w.notch.place();
                 None
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -973,170 +983,6 @@ impl Window {
             let _ = ShowWindow(self.picture, SW_SHOWNA);
         }
         Ok(())
-    }
-
-    /// Pixels for `v` at the window's scaling.
-    fn scaled(&self, v: i32) -> i32 {
-        // SAFETY: a plain query on our own window.
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
-        v * dpi / 96
-    }
-
-    /// The notch's buttons: their width and height, and the gap around.
-    fn notch_metrics(&self) -> (i32, i32, i32) {
-        (self.scaled(128), self.scaled(30), self.scaled(4))
-    }
-
-    /// Shows the notch, closed or open, at the top middle of the window;
-    /// hides it while there is only one monitor to see.
-    fn place_notch(&self) {
-        let n = &self.notch;
-        let wanted = n.monitors.len() >= 2 && lock(&self.slot).pick.is_some();
-        // SAFETY: our own windows.
-        unsafe {
-            if !wanted {
-                let _ = ShowWindow(n.hwnd, SW_HIDE);
-                return;
-            }
-            let mut r = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut r);
-            let (bw, bh, gap) = self.notch_metrics();
-            let (w, h) = if n.open {
-                (n.monitors.len() as i32 * (bw + gap) + gap, bh + 2 * gap)
-            } else {
-                (self.scaled(72), self.scaled(6))
-            };
-            let x = r.left + (r.right - r.left - w) / 2;
-            let _ = SetWindowPos(
-                n.hwnd,
-                None,
-                x,
-                r.top,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            // Rounded at the bottom only: the top sits on the screen's edge.
-            let round = self.scaled(if n.open { 10 } else { 6 });
-            let region = CreateRoundRectRgn(0, -round, w + 1, h + 1, round * 2, round * 2);
-            // Windows owns the region from here.
-            let _ = SetWindowRgn(n.hwnd, Some(region), true);
-            let _ = InvalidateRect(Some(n.hwnd), None, true);
-        }
-    }
-
-    fn notch_message(&mut self, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
-        match msg {
-            WM_MOUSEMOVE => {
-                if !self.notch.open {
-                    self.notch.open = true;
-                    self.place_notch();
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: self.notch.hwnd,
-                        dwHoverTime: 0,
-                    };
-                    // SAFETY: a filled-in request about our own window.
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut track);
-                    }
-                }
-                let x = i32::from(lparam.0 as u16 as i16);
-                let (bw, _, gap) = self.notch_metrics();
-                let i = ((x - gap).max(0) / (bw + gap)) as usize;
-                let hover = (i < self.notch.monitors.len()).then_some(i);
-                if hover != self.notch.hover {
-                    self.notch.hover = hover;
-                    // SAFETY: our own window.
-                    unsafe {
-                        let _ = InvalidateRect(Some(self.notch.hwnd), None, false);
-                    }
-                }
-                Some(LRESULT(0))
-            }
-            WM_MOUSELEAVE => {
-                self.notch.open = false;
-                self.notch.hover = None;
-                self.place_notch();
-                Some(LRESULT(0))
-            }
-            WM_LBUTTONUP => {
-                let pick = lock(&self.slot).pick.clone();
-                if let (Some(i), Some(pick)) = (self.notch.hover, pick)
-                    && i != self.notch.showing
-                {
-                    pick(i);
-                }
-                Some(LRESULT(0))
-            }
-            WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
-            WM_ERASEBKGND => Some(LRESULT(1)),
-            WM_PAINT => {
-                self.paint_notch();
-                Some(LRESULT(0))
-            }
-            _ => None,
-        }
-    }
-
-    fn paint_notch(&self) {
-        let n = &self.notch;
-        // SAFETY: painting our own window between BeginPaint and EndPaint;
-        // every brush and font made is deleted.
-        unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(n.hwnd, &mut ps);
-            let mut r = RECT::default();
-            let _ = GetClientRect(n.hwnd, &mut r);
-            let fill = |r: &RECT, color: u32| {
-                let brush = CreateSolidBrush(COLORREF(color));
-                FillRect(dc, r, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-            };
-            fill(&r, if n.open { 0x0020_2020 } else { 0x0060_6060 });
-            if n.open {
-                let (bw, bh, gap) = self.notch_metrics();
-                let font = CreateFontW(
-                    -self.scaled(13),
-                    0,
-                    0,
-                    0,
-                    FW_SEMIBOLD.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
-                    DEFAULT_PITCH.0 as u32,
-                    w!("Segoe UI"),
-                );
-                let old = SelectObject(dc, HGDIOBJ(font.0));
-                SetBkMode(dc, TRANSPARENT);
-                for (i, m) in n.monitors.iter().enumerate() {
-                    let x = gap + i as i32 * (bw + gap);
-                    let mut b = RECT { left: x, top: gap, right: x + bw, bottom: gap + bh };
-                    let (back, text) = if i == n.showing {
-                        (0x00D7_7800, 0x00FF_FFFF)
-                    } else if n.hover == Some(i) {
-                        (0x0048_4848, 0x00FF_FFFF)
-                    } else {
-                        (0x0030_3030, 0x00C8_C8C8)
-                    };
-                    fill(&b, back);
-                    SetTextColor(dc, COLORREF(text));
-                    let star = if m.primary { "  \u{2605}" } else { "" };
-                    let label = format!("{}   {}\u{00D7}{}{star}", i + 1, m.width, m.height);
-                    let mut label: Vec<u16> = label.encode_utf16().collect();
-                    DrawTextW(dc, &mut label, &mut b, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-                SelectObject(dc, old);
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
-            let _ = EndPaint(n.hwnd, &ps);
-        }
     }
 
     /// Fits the picture in the window, keeping its shape.
