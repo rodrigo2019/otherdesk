@@ -2781,6 +2781,7 @@ dependencies = [
  "arboard",
  "clipboard-win",
  "otherdesk-proto",
+ "png",
  "serde",
  "thiserror 2.0.21",
  "windows",

@@ -18,8 +18,9 @@ pub use clipboard::{ClipData, Clipboard, FileSource, Image, MemoryClipboard, Vir
 pub use desktops::{Desktop, DesktopEditor, DesktopId, Desktops, MemoryDesktops, system_desktops};
 pub use input::{Held, InputEvent, InputInjector, InputSink, MouseButton};
 pub use screen::{
-    Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, ScreenArea,
-    Screens, ThumbnailSink, Viewer, bgra_to_nv12, fit, nv12_to_bgra, system_screens, video_size,
+    Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, Rate, ScreenArea,
+    Screens, ThumbnailSink, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12, bgra_to_nv12_pair, fit,
+    nv12_pair_to_bgra, nv12_to_bgra, system_screens, video_size,
 };
 
 pub type Result<T> = std::result::Result<T, PlatformError>;

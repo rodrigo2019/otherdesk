@@ -22,8 +22,9 @@ pub use clipboard::{Copied, human_bytes};
 pub use identity::{DeviceId, computer_name, default_home};
 pub use node::{ClipboardActivity, Computer, DesktopView, Event, Me, Node, NodeConfig, Snapshot, Status};
 pub use otherdesk_platform::DesktopId;
+pub use otherdesk_proto::{StreamQuality, VideoCodec};
 pub use secure::PairingCode;
-pub use settings::Settings;
+pub use settings::{Settings, StreamSettings};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

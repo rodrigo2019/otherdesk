@@ -677,8 +677,10 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool) -> Result<()
             return Ok(());
         }
         // A paired computer showing our screen.
-        Message::Watch { width, height } if !dialed => {
-            crate::screen::serve(inner, remote, ch, (u32::from(width), u32::from(height)));
+        Message::Watch { width, height, quality, in_flight, codecs } if !dialed => {
+            let request =
+                crate::screen::Request { most: (u32::from(width), u32::from(height)), quality, in_flight, codecs };
+            crate::screen::serve(inner, remote, ch, request);
             return Ok(());
         }
         _ => return Err(Error::Protocol),

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-pub use otherdesk_proto::{Monitor, PointerShape};
+pub use otherdesk_proto::{Monitor, PointerShape, VideoCodec, VideoFormat};
 
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputInjector, InputSink};
@@ -131,6 +131,32 @@ pub type PickSink = Arc<dyn Fn(usize) + Send + Sync>;
 /// in the size given, or stops asking with `None`.
 pub type ThumbnailSink = Arc<dyn Fn(Option<(u32, u32)>) + Send + Sync>;
 
+/// How to compress a screen as video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoOptions {
+    pub format: VideoFormat,
+    pub rate: Rate,
+    /// The quantizer for a picture that stopped changing, encoded again to
+    /// sharpen it: lower is sharper (and bigger).
+    pub still_qp: u8,
+}
+
+/// How much data pictures may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rate {
+    /// Every picture quantized the same (0 is finest, 51 coarsest): as
+    /// much data as it takes to keep that quality.
+    Quality { qp: u8 },
+    /// About this many bits a second, whatever the picture.
+    Bitrate(u32),
+}
+
+impl Default for VideoOptions {
+    fn default() -> Self {
+        VideoOptions { format: VideoFormat::default(), rate: Rate::Bitrate(15_000_000), still_qp: 20 }
+    }
+}
+
 /// Compresses frames of one size into a video stream.
 pub trait Encoder: Send {
     /// Compressed data for `frame`, possibly empty when the encoder holds it
@@ -140,6 +166,13 @@ pub trait Encoder: Send {
     /// Data the encoder finished since the last call.
     fn pending(&mut self) -> Result<Vec<u8>> {
         Ok(Vec::new())
+    }
+    /// The pictures from now on are the same one, encoded again to make
+    /// it sharper (`true`), or the screen changes again (`false`).
+    fn sharpen(&mut self, _still: bool) {}
+    /// How the data it makes is compressed.
+    fn format(&self) -> VideoFormat {
+        VideoFormat::default()
     }
 }
 
@@ -184,8 +217,14 @@ pub trait Screens: Send + Sync {
     /// Captures monitor `monitor` (as [`Capture::monitors`] numbers them),
     /// or the main one with `None` or one that is gone.
     fn capture(&self, monitor: Option<usize>) -> Result<Box<dyn Capture>>;
-    fn encoder(&self, width: u32, height: u32) -> Result<Box<dyn Encoder>>;
-    fn decoder(&self) -> Result<Box<dyn Decoder>>;
+    /// An encoder for `width` by `height` pictures; an error if this
+    /// computer can't make `options.format`.
+    fn encoder(&self, width: u32, height: u32, options: &VideoOptions) -> Result<Box<dyn Encoder>>;
+    fn decoder(&self, format: VideoFormat) -> Result<Box<dyn Decoder>>;
+    /// The codecs this computer can decode, best first.
+    fn decoders(&self) -> Vec<VideoCodec> {
+        vec![VideoCodec::H264]
+    }
     /// Opens a full-screen window titled `title`, on virtual desktop
     /// `desktop` (without switching to it), or on the one showing now.
     fn viewer(&self, title: &str, desktop: Option<&DesktopId>) -> Result<Arc<dyn Viewer>>;
@@ -231,14 +270,8 @@ pub fn video_size(width: u32, height: u32, most: Option<(u32, u32)>) -> (u32, u3
     (w as u32 & !1, h as u32 & !1)
 }
 
-/// How many threads the color conversions split a picture between.
-fn threads() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16))
-}
-
 /// For each of `out` pixels across, the source pixels `from..to` it
-/// averages, out of `len`.
+/// averages, out of `len` (for thumbnails, where speed beats exactness).
 fn spans(len: usize, out: usize) -> Vec<(usize, usize)> {
     (0..out)
         .map(|i| {
@@ -248,65 +281,261 @@ fn spans(len: usize, out: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// How many threads the color conversions split a picture between.
+fn threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16))
+}
+
+/// How each of `out` pixels across is made from `len` source pixels: the
+/// ones it covers, each weighed by how much of it it covers (out of 4096).
+/// That is the exact average of the area, so a picture made smaller keeps
+/// its lines where they were, without the jagged steps of picking whole
+/// pixels.
+struct Taps {
+    first: Vec<usize>,
+    count: Vec<usize>,
+    weights: Vec<u32>,
+    per: usize,
+}
+
+const ONE: u32 = 4096;
+
+impl Taps {
+    fn new(len: usize, out: usize) -> Taps {
+        let per = len.div_ceil(out) + 1;
+        let (mut first, mut count, mut weights) =
+            (Vec::with_capacity(out), Vec::with_capacity(out), vec![0; out * per]);
+        for i in 0..out {
+            // Positions in 1/out of a source pixel, so all are whole.
+            let (a, b) = (i * len, (i + 1) * len);
+            let f = a / out;
+            let ws = &mut weights[i * per..(i + 1) * per];
+            let mut n = 0;
+            for (k, w) in ws.iter_mut().enumerate() {
+                let s = (f + k) * out;
+                let cover = (s + out).min(b).saturating_sub(s.max(a));
+                if cover == 0 || f + k >= len {
+                    break;
+                }
+                *w = ((cover as u64 * u64::from(ONE) + len as u64 / 2) / len as u64) as u32;
+                n = k + 1;
+            }
+            // Rounding may leave the sum a little off: the biggest takes it.
+            let sum: u32 = ws.iter().sum();
+            let big = (0..n).max_by_key(|&k| ws[k]).unwrap_or(0);
+            ws[big] = (ws[big] + ONE).saturating_sub(sum);
+            first.push(f);
+            count.push(n.max(1));
+        }
+        Taps { first, count, weights, per }
+    }
+
+    fn at(&self, i: usize) -> (usize, &[u32]) {
+        (self.first[i], &self.weights[i * self.per..i * self.per + self.count[i]])
+    }
+}
+
+/// Makes `frame` smaller (or keeps its size), a row at a time, in R, G, B.
+struct Scaler<'a> {
+    frame: &'a Frame,
+    xs: Taps,
+    ys: Taps,
+    same: bool,
+}
+
+impl<'a> Scaler<'a> {
+    fn new(frame: &'a Frame, w: usize, h: usize) -> Self {
+        let (sw, sh) = (frame.width as usize, frame.height as usize);
+        Scaler { frame, xs: Taps::new(sw, w), ys: Taps::new(sh, h), same: (sw, sh) == (w, h) }
+    }
+
+    /// Output row `y` into `out`; `sums` is room for a source row.
+    fn row(&self, y: usize, sums: &mut Vec<u32>, out: &mut [[i32; 3]]) {
+        let stride = self.frame.width as usize * 4;
+        if self.same {
+            let row = &self.frame.bgra[y * stride..(y + 1) * stride];
+            for (o, p) in out.iter_mut().zip(row.as_chunks::<4>().0) {
+                *o = [i32::from(p[2]), i32::from(p[1]), i32::from(p[0])];
+            }
+            return;
+        }
+        // Down the columns first, then across.
+        let (first, wy) = self.ys.at(y);
+        sums.clear();
+        sums.resize(self.frame.width as usize * 3, 0);
+        for (k, &w) in wy.iter().enumerate() {
+            let row = &self.frame.bgra[(first + k) * stride..(first + k + 1) * stride];
+            for (s, p) in sums.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                s[0] += u32::from(p[2]) * w;
+                s[1] += u32::from(p[1]) * w;
+                s[2] += u32::from(p[0]) * w;
+            }
+        }
+        let sums = sums.as_chunks::<3>().0;
+        for (x, o) in out.iter_mut().enumerate() {
+            let (first, wx) = self.xs.at(x);
+            let mut acc = [0u32; 3];
+            for (k, &w) in wx.iter().enumerate() {
+                let s = &sums[first + k];
+                for c in 0..3 {
+                    // A 12-bit weight on a 16-bit sum fits in 32 bits.
+                    acc[c] += (s[c] >> 4) * w;
+                }
+            }
+            *o = acc.map(|v| ((v + (1 << 19)) >> 20) as i32);
+        }
+    }
+}
+
 // BT.709 in limited range, the usual for HD video, in 8.8 fixed point.
 // Both ends convert with these, so colors come back as they were.
+fn y_of([r, g, b]: [i32; 3]) -> u8 {
+    (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16) as u8
+}
+
+fn uv_of([r, g, b]: [i32; 3]) -> (u8, u8) {
+    ((((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128) as u8, (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128) as u8)
+}
+
+fn to_bgra(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let c = 298 * (i32::from(y) - 16);
+    let d = i32::from(u) - 128;
+    let e = i32::from(v) - 128;
+    [
+        ((c + 541 * d + 128) >> 8).clamp(0, 255) as u8,
+        ((c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8,
+        ((c + 459 * e + 128) >> 8).clamp(0, 255) as u8,
+        255,
+    ]
+}
+
+/// Runs `each(first_pair, luma, chroma)` on bands of a `w` by `h` NV12
+/// picture in `out`, one per thread; rows go in pairs, which share a row
+/// of chroma.
+fn in_bands(out: &mut [u8], w: usize, h: usize, each: impl Fn(usize, &mut [u8], &mut [u8]) + Sync) {
+    let (luma, chroma) = out.split_at_mut(w * h);
+    let pairs = (h / 2).div_ceil(threads()).max(1);
+    std::thread::scope(|scope| {
+        let parts = luma.chunks_mut(2 * w * pairs).zip(chroma.chunks_mut(w * pairs)).enumerate();
+        for (part, (luma, chroma)) in parts {
+            let each = &each;
+            scope.spawn(move || each(part * pairs, luma, chroma));
+        }
+    });
+}
 
 /// Converts `frame` to NV12 at `width` by `height` (both even, no bigger
-/// than the frame), averaging the pixels each one covers: a plane of Y,
-/// then one of interleaved U and V at half resolution. Split between
-/// threads, as it is a big part of the time a picture takes.
+/// than the frame), each pixel the exact average of the area it covers: a
+/// plane of Y, then one of interleaved U and V at half resolution. Split
+/// between threads, as it is a big part of the time a picture takes.
 pub fn bgra_to_nv12(frame: &Frame, width: u32, height: u32, out: &mut Vec<u8>) {
     let (w, h) = (width as usize, height as usize);
     out.resize(w * h * 3 / 2, 0);
     if w == 0 || h == 0 || frame.width == 0 || frame.height == 0 {
         return;
     }
-    let (luma, chroma) = out.split_at_mut(w * h);
-    let (xs, ys) = (spans(frame.width as usize, w), spans(frame.height as usize, h));
-    let stride = frame.width as usize * 4;
-    // Rows go in pairs, which share a row of chroma.
-    let pairs = (h / 2).div_ceil(threads()).max(1);
-    std::thread::scope(|scope| {
-        let parts = luma.chunks_mut(2 * w * pairs).zip(chroma.chunks_mut(w * pairs)).enumerate();
-        for (part, (luma, chroma)) in parts {
-            let (xs, ys) = (&xs, &ys);
-            scope.spawn(move || {
-                let mut rgb = vec![[0i32; 3]; 2 * w];
-                for (pair, (luma, uv)) in luma.chunks_mut(2 * w).zip(chroma.chunks_mut(w)).enumerate() {
-                    let y0 = (part * pairs + pair) * 2;
-                    for r in 0..2 {
-                        let (ya, yb) = ys[y0 + r];
-                        for (x, &(xa, xb)) in xs.iter().enumerate() {
-                            let mut sum = [0i32; 3];
-                            for y in ya..yb {
-                                let row = &frame.bgra[y * stride + xa * 4..y * stride + xb * 4];
-                                for p in row.as_chunks::<4>().0 {
-                                    sum[0] += i32::from(p[2]);
-                                    sum[1] += i32::from(p[1]);
-                                    sum[2] += i32::from(p[0]);
-                                }
-                            }
-                            let n = ((yb - ya) * (xb - xa)) as i32;
-                            let [r_, g, b] = if n == 1 { sum } else { sum.map(|v| (v + n / 2) / n) };
-                            rgb[r * w + x] = [r_, g, b];
-                            luma[r * w + x] = (((47 * r_ + 157 * g + 16 * b + 128) >> 8) + 16) as u8;
-                        }
+    let scaler = Scaler::new(frame, w, h);
+    in_bands(out, w, h, |first, luma, chroma| {
+        let (mut sums, mut rgb) = (Vec::new(), vec![[0i32; 3]; 2 * w]);
+        for (pair, (luma, uv)) in luma.chunks_mut(2 * w).zip(chroma.chunks_mut(w)).enumerate() {
+            let y0 = (first + pair) * 2;
+            let (top, bottom) = rgb.split_at_mut(w);
+            scaler.row(y0, &mut sums, top);
+            scaler.row(y0 + 1, &mut sums, bottom);
+            for (l, p) in luma.iter_mut().zip(&rgb) {
+                *l = y_of(*p);
+            }
+            for x in 0..w / 2 {
+                let mut sum = [0i32; 3];
+                for i in [2 * x, 2 * x + 1, w + 2 * x, w + 2 * x + 1] {
+                    for c in 0..3 {
+                        sum[c] += rgb[i][c];
                     }
-                    for x in 0..w / 2 {
-                        let mut sum = [0i32; 3];
-                        for i in [2 * x, 2 * x + 1, w + 2 * x, w + 2 * x + 1] {
-                            for c in 0..3 {
-                                sum[c] += rgb[i][c];
-                            }
-                        }
-                        let [r, g, b] = sum.map(|v| (v + 2) / 4);
-                        uv[x * 2] = (((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128) as u8;
-                        uv[x * 2 + 1] = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128) as u8;
+                }
+                (uv[x * 2], uv[x * 2 + 1]) = uv_of(sum.map(|v| (v + 2) / 4));
+            }
+        }
+    });
+}
+
+/// Converts `frame` at `width` by `height` (both even) to two NV12
+/// pictures that together keep every pixel's color, not one in four
+/// (4:4:4, as the text on a screen needs): `main` is an ordinary picture,
+/// with the color of the top-left pixel of each 2×2 square; `aux` holds
+/// the rest. Its Y plane has, on each row, U then V of the odd columns;
+/// its chroma plane U and V of the even columns on odd rows. Both encode
+/// as video, at the same size.
+pub fn bgra_to_nv12_pair(frame: &Frame, width: u32, height: u32, main: &mut Vec<u8>, aux: &mut Vec<u8>) {
+    let (w, h) = (width as usize, height as usize);
+    main.resize(w * h * 3 / 2, 0);
+    aux.resize(w * h * 3 / 2, 0);
+    if w == 0 || h == 0 || frame.width == 0 || frame.height == 0 {
+        return;
+    }
+    let scaler = Scaler::new(frame, w, h);
+    let (aux_luma, aux_chroma) = aux.split_at_mut(w * h);
+    let pairs = (h / 2).div_ceil(threads()).max(1);
+    let half = w / 2;
+    let aux_parts = aux_luma.chunks_mut(2 * w * pairs).zip(aux_chroma.chunks_mut(w * pairs));
+    let (main_luma, main_chroma) = main.split_at_mut(w * h);
+    let main_parts = main_luma.chunks_mut(2 * w * pairs).zip(main_chroma.chunks_mut(w * pairs));
+    std::thread::scope(|scope| {
+        for (part, ((luma, uv), (aux_luma, aux_uv))) in main_parts.zip(aux_parts).enumerate() {
+            let scaler = &scaler;
+            scope.spawn(move || {
+                let (mut sums, mut rgb) = (Vec::new(), vec![[0i32; 3]; w]);
+                let rows = luma.chunks_mut(w).zip(aux_luma.chunks_mut(w)).enumerate();
+                for (r, (luma, aux_luma)) in rows {
+                    let y = part * pairs * 2 + r;
+                    scaler.row(y, &mut sums, &mut rgb);
+                    let (aux_u, aux_v) = aux_luma.split_at_mut(half);
+                    let main_uv = &mut uv[(r / 2) * w..(r / 2 + 1) * w];
+                    let odd_uv = &mut aux_uv[(r / 2) * w..(r / 2 + 1) * w];
+                    for x in 0..half {
+                        let (even, odd) = (rgb[2 * x], rgb[2 * x + 1]);
+                        luma[2 * x] = y_of(even);
+                        luma[2 * x + 1] = y_of(odd);
+                        (aux_u[x], aux_v[x]) = uv_of(odd);
+                        let (u, v) = uv_of(even);
+                        let to = if y % 2 == 0 { &mut *main_uv } else { &mut *odd_uv };
+                        (to[2 * x], to[2 * x + 1]) = (u, v);
                     }
                 }
             });
         }
     });
+}
+
+/// Puts the two pictures [`bgra_to_nv12_pair`] made back together, from
+/// decoded NV12: `pitch` bytes per row, chroma from row `chroma_row`.
+pub fn nv12_pair_to_bgra(main: (&[u8], usize, usize), aux: (&[u8], usize, usize), width: u32, height: u32) -> Frame {
+    let (w, h) = (width as usize, height as usize);
+    let mut frame = Frame::new(width, height);
+    if w == 0 || h == 0 {
+        return frame;
+    }
+    let (main, mp, mrow) = main;
+    let (aux, ap, arow) = aux;
+    let rows = h.div_ceil(threads()).max(1);
+    std::thread::scope(|scope| {
+        for (part, out) in frame.bgra.chunks_mut(w * 4 * rows).enumerate() {
+            scope.spawn(move || {
+                for (i, out) in out.chunks_exact_mut(w * 4).enumerate() {
+                    let y = part * rows + i;
+                    let luma = &main[y * mp..y * mp + w];
+                    let odd = &aux[y * ap..y * ap + w];
+                    let even = if y % 2 == 0 { &main[(mrow + y / 2) * mp..] } else { &aux[(arow + y / 2) * ap..] };
+                    for (x, o) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                        let (left, right) = o.split_at_mut(4);
+                        left.copy_from_slice(&to_bgra(luma[2 * x], even[2 * x], even[2 * x + 1]));
+                        right.copy_from_slice(&to_bgra(luma[2 * x + 1], odd[x], odd[w / 2 + x]));
+                    }
+                }
+            });
+        }
+    });
+    frame
 }
 
 /// Converts NV12 (`pitch` bytes per row, chroma starting at row
@@ -327,13 +556,7 @@ pub fn nv12_to_bgra(nv12: &[u8], pitch: usize, chroma_row: usize, width: u32, he
                     let luma = &nv12[y * pitch..y * pitch + w];
                     let uv = &chroma[(y / 2) * pitch..];
                     for (x, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let c = 298 * (i32::from(luma[x]) - 16);
-                        let d = i32::from(uv[x & !1]) - 128;
-                        let e = i32::from(uv[x | 1]) - 128;
-                        o[0] = ((c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
-                        o[1] = ((c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
-                        o[2] = ((c + 459 * e + 128) >> 8).clamp(0, 255) as u8;
-                        o[3] = 255;
+                        *o = to_bgra(luma[x], uv[x & !1], uv[x | 1]);
                     }
                 }
             });
@@ -353,6 +576,7 @@ struct MemoryScreensState {
     changes: u64,
     viewers: Vec<Arc<MemoryViewer>>,
     injected: Vec<InputEvent>,
+    encoders: Vec<VideoOptions>,
 }
 
 impl MemoryScreens {
@@ -365,6 +589,11 @@ impl MemoryScreens {
         let mut st = self.lock();
         st.screen = Some(frame);
         st.changes += 1;
+    }
+
+    /// The options of every encoder made so far, oldest first.
+    pub fn encoders(&self) -> Vec<VideoOptions> {
+        self.lock().encoders.clone()
     }
 
     /// Input replayed on this "screen" so far.
@@ -387,11 +616,12 @@ impl Screens for MemoryScreens {
         Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None }))
     }
 
-    fn encoder(&self, _width: u32, _height: u32) -> Result<Box<dyn Encoder>> {
+    fn encoder(&self, _width: u32, _height: u32, options: &VideoOptions) -> Result<Box<dyn Encoder>> {
+        self.lock().encoders.push(*options);
         Ok(Box::new(RawCodec))
     }
 
-    fn decoder(&self) -> Result<Box<dyn Decoder>> {
+    fn decoder(&self, _format: VideoFormat) -> Result<Box<dyn Decoder>> {
         Ok(Box::new(RawCodec))
     }
 
@@ -592,7 +822,8 @@ mod tests {
     #[test]
     fn shrinking_averages_the_pixels() {
         // Six columns, two black then four white, shrunk to four: the
-        // second covers a black and a white one and comes out grey.
+        // second covers half a black column and a white one, and comes
+        // out two thirds white.
         let mut frame = Frame::filled(6, 4, [0, 0, 0, 255]);
         for y in 0..4 {
             for x in 2..6 {
@@ -604,7 +835,62 @@ mod tests {
         let back = nv12_to_bgra(&nv12, 4, 2, 4, 2);
         let grey = |x: usize| back.bgra[x * 4 + 1];
         assert!(grey(0) < 5 && grey(2) > 250 && grey(3) > 250, "{:?}", &back.bgra[..16]);
-        assert!((100..160).contains(&grey(1)), "{:?}", &back.bgra[..16]);
+        assert!((155..185).contains(&grey(1)), "{:?}", &back.bgra[..16]);
+    }
+
+    #[test]
+    fn halving_averages_each_square_of_four() {
+        // Columns alternating black and white, halved: every pixel is the
+        // mean of a black and a white one, with no column left over.
+        let mut frame = Frame::filled(8, 4, [0, 0, 0, 255]);
+        for y in 0..4 {
+            for x in (1..8).step_by(2) {
+                frame.bgra[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].fill(255);
+            }
+        }
+        let mut nv12 = Vec::new();
+        bgra_to_nv12(&frame, 4, 2, &mut nv12);
+        let back = nv12_to_bgra(&nv12, 4, 2, 4, 2);
+        for px in back.bgra.chunks(4) {
+            assert!((120..136).contains(&px[1]), "{:?}", back.bgra);
+        }
+    }
+
+    /// Pixels side by side of very different colors, which color at half
+    /// resolution can't keep apart.
+    fn confetti(width: u32, height: u32) -> Frame {
+        let mut frame = Frame::new(width, height);
+        const COLORS: [[u8; 4]; 4] = [[255, 0, 0, 255], [0, 0, 255, 255], [0, 200, 0, 255], [40, 220, 250, 255]];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let c = COLORS[(x * 7 + y * 3 + x / 3) % 4];
+                frame.bgra[(y * width as usize + x) * 4..][..4].copy_from_slice(&c);
+            }
+        }
+        frame
+    }
+
+    fn mean_difference(a: &Frame, b: &Frame) -> f64 {
+        let sum: u64 = a.bgra.iter().zip(&b.bgra).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+        sum as f64 / a.bgra.len() as f64
+    }
+
+    #[test]
+    fn two_pictures_carry_every_pixels_own_color() {
+        let (w, h) = (32, 18);
+        let frame = confetti(w, h);
+        let (mut main, mut aux) = (Vec::new(), Vec::new());
+        bgra_to_nv12_pair(&frame, w, h, &mut main, &mut aux);
+        let pitch = w as usize;
+        let rows = h as usize;
+        let back = nv12_pair_to_bgra((&main, pitch, rows), (&aux, pitch, rows), w, h);
+        let full = mean_difference(&frame, &back);
+        assert!(full < 2.0, "4:4:4 differs by {full:.1}");
+
+        let mut nv12 = Vec::new();
+        bgra_to_nv12(&frame, w, h, &mut nv12);
+        let half = mean_difference(&frame, &nv12_to_bgra(&nv12, pitch, rows, w, h));
+        assert!(half > full * 5.0, "4:2:0 differs by {half:.1}, 4:4:4 by {full:.1}");
     }
 
     #[test]

@@ -11,15 +11,17 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use otherdesk_platform::{
-    Capture, DesktopId, Desktops, Encoder, Frame, InputEvent, ScreenArea, Screens, Viewer, video_size,
+    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, Rate, ScreenArea, Screens, VideoCodec,
+    VideoFormat, VideoOptions, Viewer, video_size,
 };
 use otherdesk_proto::{
-    Message, PROTOCOL_VERSION, ScreenUpdate, read_message, read_update, write_message, write_update,
+    Message, PROTOCOL_VERSION, ScreenUpdate, StreamQuality, read_message, read_update, write_message, write_update,
 };
 
 use crate::identity::DeviceId;
 use crate::node::{CONNECT_TIMEOUT, DesktopView, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, Inner, Phase, spawn};
 use crate::secure::{self, Channel};
+use crate::settings::StreamSettings;
 
 /// How long a desktop's stream keeps going after switching away from it.
 const LINGER: Duration = Duration::from_secs(30);
@@ -31,20 +33,66 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// A quiet screen still sends something this often.
 const IDLE_EVERY: Duration = Duration::from_secs(2);
 /// A still picture is encoded again this many times after it stops
-/// changing, so it sharpens.
-const REFINE: u32 = 8;
+/// changing, finer each time, so it sharpens.
+const REFINE: u32 = 3;
 /// A network too slow to take a picture for this long ends the stream.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Pictures sent and not yet answered with `Shown`: more would wait in
-/// the network, and show late. A screen that changes faster than they are
-/// shown skips the pictures in between instead.
-const IN_FLIGHT: u64 = 2;
+/// Pictures sent and not yet answered with `Shown`, at most: more would
+/// wait in the network, and show late. A screen that changes faster than
+/// they are shown skips the pictures in between instead. The watcher
+/// picks how many, from 1 to this.
+const MOST_IN_FLIGHT: u8 = 3;
 /// How many of the watcher's latest pointer positions count as its own.
 const POINTER_TRAIL: usize = 8;
 /// How often thumbnails of the monitors are taken while the watcher asks.
 const THUMBNAIL_EVERY: Duration = Duration::from_millis(350);
 /// The biggest thumbnail a watcher may ask for, and accept.
 const THUMBNAIL_MOST: (u32, u32) = (640, 400);
+
+/// What a watcher asked for.
+pub(crate) struct Request {
+    /// Its screen's size: bigger pictures are made this small.
+    pub most: (u32, u32),
+    pub quality: StreamQuality,
+    pub in_flight: u8,
+    /// The codecs it can decode, the one it prefers first.
+    pub codecs: Vec<VideoCodec>,
+}
+
+/// How a quality is made: the video settings to try, best first (the
+/// next if this computer can't make one), and the most pictures a second.
+fn video_for(quality: StreamQuality, codecs: &[VideoCodec]) -> (Vec<VideoOptions>, u32) {
+    // Every pixel's own color: text drawn with ClearType has colored
+    // edges a pixel wide, which half-resolution color (4:2:0) smears.
+    // Measured on a 2880×1800 screen of text sent at 1728×1080, 4:2:0
+    // can't get closer than 33.5 dB to the exact picture before any
+    // compression, 4:4:4 at a quantizer of 30 already gets 35 dB while
+    // moving, at less data than 4:2:0 needs for 33 dB.
+    let (qp, still_qp, fps) = match quality {
+        // About 50 Mbit/s while text scrolls; a still screen within
+        // 51 dB of the original, which looks the same.
+        StreamQuality::Max => (18, 4, 60),
+        StreamQuality::Balanced => (24, 10, 60),
+        StreamQuality::Saver => (30, 16, 30),
+    };
+    let mut options = Vec::new();
+    let mut codecs: Vec<VideoCodec> = codecs.to_vec();
+    if !codecs.contains(&VideoCodec::H264) {
+        codecs.push(VideoCodec::H264);
+    }
+    for full_chroma in [true, false] {
+        for &codec in &codecs {
+            options.push(VideoOptions {
+                format: VideoFormat { codec, full_chroma },
+                rate: Rate::Quality { qp },
+                still_qp,
+            });
+        }
+    }
+    // Last, what every encoder does.
+    options.push(VideoOptions::default());
+    (options, fps)
+}
 
 /// What the thread reading the watcher's messages tells the one sending
 /// pictures.
@@ -67,7 +115,7 @@ struct FromWatcher {
 
 /// Sends our screen to a paired computer, on the connection it opened for
 /// it, until it closes it.
-pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, most: (u32, u32)) {
+pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, request: Request) {
     let refuse = |mut ch: Channel, why: &str| {
         let _ = write_message(&mut ch.writer, &Message::ScreenError(why.to_owned()));
         ch.writer.shutdown();
@@ -155,7 +203,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, most:
         });
     }
     let mut writer = ch.writer;
-    let _ = stream(&*screens, capture, &mut writer, &from, most);
+    let _ = stream(&*screens, capture, &mut writer, &from, &request);
     writer.shutdown();
 
     inner.state().watchers.retain(|(s, _)| *s != serial);
@@ -167,10 +215,17 @@ fn stream(
     mut capture: Box<dyn Capture>,
     out: &mut crate::secure::SecureWriter,
     from: &FromWatcher,
-    most: (u32, u32),
+    request: &Request,
 ) -> crate::Result<()> {
+    let (videos, fps) = video_for(request.quality, &request.codecs);
+    let in_flight = u64::from(request.in_flight.clamp(1, MOST_IN_FLIGHT));
+    // Pictures come no closer together than this.
+    let gap = Duration::from_secs(1) / fps;
+    let mut last_encoded = Instant::now() - gap;
     let mut encoder: Option<(Box<dyn Encoder>, u32, u32)> = None;
     let mut refine = 0;
+    // The encoder is sharpening a still picture.
+    let mut sharpening = false;
     let mut told: Option<String> = None;
     let mut last_sent = Instant::now();
     let mut pointer_told = None;
@@ -202,12 +257,15 @@ fn stream(
             write_update(out, &ScreenUpdate::Monitors { showing, monitors: list })?;
             monitors_told = Some(monitors);
         }
-        let waiting = sent.saturating_sub(from.shown.load(Ordering::SeqCst)) >= IN_FLIGHT;
+        let waiting = sent.saturating_sub(from.shown.load(Ordering::SeqCst)) >= in_flight;
+        let early = gap.saturating_sub(last_encoded.elapsed());
         trail.clear();
         trail.extend(from.pointer.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
         capture.pointer_put_at(&trail);
         let timeout = match (waiting, refine > 0) {
             (true, _) => Duration::from_millis(2),
+            // A change waits for its turn.
+            _ if dirty => early.max(Duration::from_millis(1)),
             (false, true) => Duration::from_millis(33),
             (false, false) => Duration::from_millis(100),
         };
@@ -230,8 +288,9 @@ fn stream(
             dirty = true;
             refine = REFINE;
         }
+        let early = gap.saturating_sub(last_encoded.elapsed());
         let frame = match capture.frame() {
-            Some(f) if told.is_none() && !waiting => f,
+            Some(f) if told.is_none() && !waiting && early.is_zero() => f,
             _ => {
                 if last_sent.elapsed() > IDLE_EVERY {
                     write_update(out, &ScreenUpdate::Idle)?;
@@ -241,10 +300,12 @@ fn stream(
             }
         };
         let mut key = from.keyframe.swap(false, Ordering::SeqCst);
-        if dirty {
+        let still = if dirty {
             dirty = false;
+            false
         } else if !key && refine > 0 {
             refine -= 1;
+            true
         } else if !key {
             // Nothing to encode: pass on what the encoder finished late, or
             // show the connection is alive.
@@ -252,10 +313,10 @@ fn stream(
                 Some((e, _, _)) => e.pending()?,
                 None => Vec::new(),
             };
-            if let Some((_, w, h)) = &encoder
+            if let Some((e, w, h)) = &encoder
                 && !late.is_empty()
             {
-                send_video(out, *w, *h, false, late)?;
+                send_video(out, *w, *h, false, e.format(), late)?;
                 sent += 1;
                 last_sent = Instant::now();
             } else if last_sent.elapsed() > IDLE_EVERY {
@@ -263,16 +324,25 @@ fn stream(
                 last_sent = Instant::now();
             }
             continue;
-        }
-        let (w, h) = video_size(frame.width, frame.height, Some(most));
+        } else {
+            // Asked for a keyframe of a picture that hasn't changed.
+            sharpening
+        };
+        let (w, h) = video_size(frame.width, frame.height, Some(request.most));
         if encoder.as_ref().is_none_or(|(_, ew, eh)| (*ew, *eh) != (w, h)) {
-            encoder = Some((screens.encoder(w, h)?, w, h));
+            encoder = Some((make_encoder(screens, w, h, &videos)?, w, h));
+            sharpening = false;
             key = true;
         }
         let (enc, _, _) = encoder.as_mut().expect("just made");
+        if still != sharpening {
+            enc.sharpen(still);
+            sharpening = still;
+        }
+        last_encoded = Instant::now();
         let data = enc.encode(frame, key)?;
         if !data.is_empty() {
-            send_video(out, w, h, key, data)?;
+            send_video(out, w, h, key, enc.format(), data)?;
             sent += 1;
             last_sent = Instant::now();
         }
@@ -366,17 +436,30 @@ fn decode_thumbnail(bytes: &[u8]) -> Option<Frame> {
     Some(Frame { width: w, height: h, bgra })
 }
 
+/// The first encoder of `videos` this computer can make.
+fn make_encoder(screens: &dyn Screens, w: u32, h: u32, videos: &[VideoOptions]) -> crate::Result<Box<dyn Encoder>> {
+    let mut error = None;
+    for options in videos {
+        match screens.encoder(w, h, options) {
+            Ok(e) => return Ok(e),
+            Err(e) => error = Some(e),
+        }
+    }
+    Err(error.map_or(crate::Error::Protocol, Into::into))
+}
+
 fn send_video(
     out: &mut crate::secure::SecureWriter,
     width: u32,
     height: u32,
     keyframe: bool,
+    format: VideoFormat,
     data: Vec<u8>,
 ) -> crate::Result<()> {
     let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
         return Err(crate::Error::Protocol);
     };
-    write_update(out, &ScreenUpdate::Video { width, height, keyframe, data })?;
+    write_update(out, &ScreenUpdate::Video { width, height, keyframe, format, data })?;
     Ok(())
 }
 
@@ -413,8 +496,20 @@ fn watch(
     }
     let (width, height) = viewer.screen_size().unwrap_or((u32::MAX, u32::MAX));
     let size = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
-    write_message(&mut ch.writer, &Message::Watch { width: size(width), height: size(height) })
-        .map_err(|e| text(&e))?;
+    let wanted = inner.settings().stream;
+    let mut codecs = screens.decoders();
+    // The one chosen first; otherwise H.264, whose decoder shows each
+    // picture as it arrives (Windows' HEVC one holds one back).
+    let first = wanted.codec.unwrap_or(VideoCodec::H264);
+    codecs.sort_by_key(|&c| c != first);
+    let watch = Message::Watch {
+        width: size(width),
+        height: size(height),
+        quality: wanted.quality,
+        in_flight: wanted.in_flight,
+        codecs,
+    };
+    write_message(&mut ch.writer, &watch).map_err(|e| text(&e))?;
     match read_message(&mut ch.reader).map_err(|e| text(&e))? {
         Message::Hello { version, .. } if version == PROTOCOL_VERSION => {}
         Message::Hello { .. } => return Err(format!("{name} runs an incompatible Otherdesk")),
@@ -426,7 +521,8 @@ fn watch(
         _ => return Err(format!("{name} answered something unexpected")),
     }
     ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT)).map_err(|e| text(&e))?;
-    let mut decoder = screens.decoder().map_err(|e| text(&e))?;
+    // Made for the format the pictures come in.
+    let mut decoder: Option<(Box<dyn Decoder>, VideoFormat)> = None;
 
     // What we send goes through a thread of its own, so the window's
     // input never waits for the network.
@@ -469,8 +565,12 @@ fn watch(
     let mut showing = false;
     while !stopping.load(Ordering::SeqCst) {
         match read_update(&mut ch.reader).map_err(|e| text(&e))? {
-            ScreenUpdate::Video { width, height, data, .. } => {
-                let decoded = decoder.decode(&data, u32::from(width), u32::from(height));
+            ScreenUpdate::Video { width, height, format, data, .. } => {
+                if decoder.as_ref().is_none_or(|(_, f)| *f != format) {
+                    decoder = Some((screens.decoder(format).map_err(|e| text(&e))?, format));
+                }
+                let (dec, _) = decoder.as_mut().expect("just made");
+                let decoded = dec.decode(&data, u32::from(width), u32::from(height));
                 let _ = out.send(Message::Shown);
                 match decoded {
                     Ok(Some(frame)) => {
@@ -483,7 +583,7 @@ fn watch(
                     Ok(None) => {}
                     Err(_) => {
                         // Start over at the next keyframe.
-                        decoder = screens.decoder().map_err(|e| text(&e))?;
+                        decoder = None;
                         let _ = out.send(Message::Keyframe);
                     }
                 }
@@ -518,6 +618,8 @@ struct View {
 }
 
 struct Stream {
+    /// What it asked the other computer for.
+    settings: StreamSettings,
     closer: Arc<Mutex<Option<TcpStream>>>,
     stopping: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -611,6 +713,7 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
         }
 
         let now = Instant::now();
+        let stream_settings = node.settings().stream;
         for (desktop, view) in &mut views {
             let name = computer_name(&node, view.computer);
             let connected = node.state().sessions.get(&view.computer).is_some_and(|s| s.phase == Phase::Connected);
@@ -623,6 +726,12 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
             if view.stream.as_ref().is_some_and(|s| s.finished.load(Ordering::SeqCst)) {
                 view.stream = None;
                 view.told.clear();
+            }
+            // Asked for another quality: start again, right away.
+            if let Some(s) = view.stream.as_ref().filter(|s| s.settings != stream_settings) {
+                s.stop();
+                view.stream = None;
+                view.retry_at = None;
             }
             let lingering = view.left_at.is_some_and(|t| now - t < LINGER);
             match (&view.stream, connected && (visible || lingering)) {
@@ -658,7 +767,12 @@ fn computer_name(inner: &Inner, id: DeviceId) -> String {
 }
 
 fn start_stream(inner: &Arc<Inner>, view: &mut View, name: &str) -> Stream {
-    let stream = Stream { closer: Arc::default(), stopping: Arc::default(), finished: Arc::default() };
+    let stream = Stream {
+        settings: inner.settings().stream,
+        closer: Arc::default(),
+        stopping: Arc::default(),
+        finished: Arc::default(),
+    };
     let (closer, stopping, finished) = (stream.closer.clone(), stream.stopping.clone(), stream.finished.clone());
     let (inner, viewer, peer, name) = (inner.clone(), view.viewer.clone(), view.computer, name.to_owned());
     // A failure waits a little before the next try.
@@ -771,6 +885,57 @@ mod tests {
     }
 
     #[test]
+    fn the_watchers_stream_settings_reach_the_other_computer() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (screens_a, screens_b) = (MemoryScreens::new(), MemoryScreens::new());
+        let (desks_a, desks_b) = (MemoryDesktops::new(&["Main", "Laptop"]), MemoryDesktops::new(&["Main"]));
+        let a = node_with_screens(ha.path(), "desk-a", &screens_a, &desks_a);
+        let b = node_with_screens(hb.path(), "desk-b", &screens_b, &desks_b);
+        pair(&a, &b);
+        screens_b.set_screen(Frame::filled(64, 32, [255, 0, 0, 255]));
+        let saver = StreamSettings { quality: StreamQuality::Saver, in_flight: 1, codec: None };
+        a.set_settings(Settings { stream: saver, ..a.settings() }).unwrap();
+
+        let laptop = desks_a.id(1);
+        a.set_desktop(&laptop, Some(b.id())).unwrap();
+        desks_a.switch_to(1);
+        let (saver_options, _) = video_for(StreamQuality::Saver, &[VideoCodec::H264]);
+        wait_for("B to encode as A asked", || screens_b.encoders().last() == Some(&saver_options[0]));
+
+        // A change restarts the stream with the new choice.
+        a.set_settings(Settings { stream: StreamSettings::default(), ..a.settings() }).unwrap();
+        let (max_options, _) = video_for(StreamQuality::Max, &[VideoCodec::H264]);
+        wait_for("B to encode as A now asks", || screens_b.encoders().last() == Some(&max_options[0]));
+    }
+
+    #[test]
+    fn each_quality_asks_for_full_color_first_and_ends_with_what_always_works() {
+        for quality in [StreamQuality::Max, StreamQuality::Balanced, StreamQuality::Saver] {
+            let (options, fps) = video_for(quality, &[VideoCodec::Hevc]);
+            let formats: Vec<_> = options.iter().map(|o| (o.format.codec, o.format.full_chroma)).collect();
+            assert_eq!(
+                formats,
+                [
+                    (VideoCodec::Hevc, true),
+                    (VideoCodec::H264, true),
+                    (VideoCodec::Hevc, false),
+                    (VideoCodec::H264, false),
+                    (VideoCodec::H264, false),
+                ]
+            );
+            assert_eq!(options.last(), Some(&VideoOptions::default()));
+            assert!(options.iter().all(|o| o.still_qp <= 20));
+            assert!(fps >= 30);
+        }
+        let qp = |q| match video_for(q, &[]).0[0].rate {
+            Rate::Quality { qp } => qp,
+            Rate::Bitrate(_) => panic!("a fixed bitrate"),
+        };
+        assert!(qp(StreamQuality::Max) < qp(StreamQuality::Balanced));
+        assert!(qp(StreamQuality::Balanced) < qp(StreamQuality::Saver));
+    }
+
+    #[test]
     fn otherdesk_can_make_a_desktop_for_a_computer_and_remove_it() {
         let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (screens_a, screens_b) = (MemoryScreens::new(), MemoryScreens::new());
@@ -821,7 +986,14 @@ mod tests {
         let b = crate::node::tests::node(hb.path(), "desk-b");
         let tcp = TcpStream::connect(crate::node::tests::addr(&a)).unwrap();
         let mut ch = secure::connect(tcp, &b.0.me).unwrap();
-        write_message(&mut ch.writer, &Message::Watch { width: 1920, height: 1080 }).unwrap();
+        let watch = Message::Watch {
+            width: 1920,
+            height: 1080,
+            quality: StreamQuality::Max,
+            in_flight: 2,
+            codecs: vec![VideoCodec::H264],
+        };
+        write_message(&mut ch.writer, &watch).unwrap();
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::ScreenError(_)));
     }

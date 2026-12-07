@@ -68,6 +68,14 @@ pub enum Message {
     Watch {
         width: u16,
         height: u16,
+        /// How good the picture should be, against how much it sends.
+        quality: StreamQuality,
+        /// Pictures the screen's side may send before the watcher has
+        /// shown the first: 1 shows each one soonest, more keep motion
+        /// smoother when the network or the decoder is slow.
+        in_flight: u8,
+        /// The video the watcher can decode.
+        codecs: Vec<VideoCodec>,
     },
     /// The screen stream starts after this frame.
     ScreenStart,
@@ -90,13 +98,73 @@ pub enum Message {
     Thumbnails(Option<(u16, u16)>),
 }
 
+/// How a screen is streamed: a choice of the computer watching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum StreamQuality {
+    /// As sharp as the screen itself, for a wired local network: every
+    /// pixel's own color (4:4:4), fine quantization, 60 pictures a second,
+    /// no bitrate limit (about 50 Mbit/s while text scrolls).
+    #[default]
+    Max,
+    /// Still 4:4:4 and 60 pictures a second, coarser while things move
+    /// (about 20 Mbit/s while text scrolls).
+    Balanced,
+    /// For slow or far networks (a VPN, the internet): 30 pictures a
+    /// second and coarser still (a few Mbit/s while text scrolls).
+    Saver,
+}
+
+/// A video codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl VideoCodec {
+    fn code(self) -> u8 {
+        match self {
+            VideoCodec::H264 => 1,
+            VideoCodec::Hevc => 2,
+            VideoCodec::Av1 => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => VideoCodec::H264,
+            2 => VideoCodec::Hevc,
+            3 => VideoCodec::Av1,
+            _ => return None,
+        })
+    }
+}
+
+/// How a picture of a screen stream is compressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VideoFormat {
+    pub codec: VideoCodec,
+    /// Every pixel keeps its own color (4:4:4): the data is two pictures
+    /// of the same size, a 4-byte big-endian length then the first, then
+    /// the second, which holds the color the first leaves out.
+    pub full_chroma: bool,
+}
+
+impl Default for VideoFormat {
+    fn default() -> Self {
+        VideoFormat { codec: VideoCodec::H264, full_chroma: false }
+    }
+}
+
 /// One item of a screen stream: binary, not JSON, since it is most of what
 /// goes over the network while someone watches.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScreenUpdate {
-    /// Compressed video (H.264, Annex B) for a `width` by `height` picture;
-    /// `keyframe` when it decodes without the pictures before it.
-    Video { width: u16, height: u16, keyframe: bool, data: Vec<u8> },
+    /// Compressed video (H.264 and HEVC in Annex B, AV1 as OBUs) for a
+    /// `width` by `height` picture; `keyframe` when it decodes without the
+    /// pictures before it.
+    Video { width: u16, height: u16, keyframe: bool, format: VideoFormat, data: Vec<u8> },
     /// Why there is no picture for now ("the screen is locked"); empty when
     /// pictures resume.
     Status(String),
@@ -180,7 +248,8 @@ const UPDATE_MONITORS: u8 = 6;
 const UPDATE_THUMBNAIL: u8 = 7;
 
 /// Writes a [`ScreenUpdate`]: a 4-byte length, a kind byte, then for video
-/// a 2-byte width and height and the data, for status UTF-8 text.
+/// a 2-byte width and height, a format byte (the codec, plus 0x80 for full
+/// color) and the data, for status UTF-8 text.
 pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Result<(), ProtoError> {
     let mut head = Vec::with_capacity(9);
     let list;
@@ -200,10 +269,11 @@ pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Resu
                 .collect::<Vec<u8>>();
             &list
         }
-        ScreenUpdate::Video { width, height, keyframe, data } => {
+        ScreenUpdate::Video { width, height, keyframe, format, data } => {
             head.push(if *keyframe { UPDATE_KEYFRAME } else { UPDATE_VIDEO });
             head.extend_from_slice(&width.to_be_bytes());
             head.extend_from_slice(&height.to_be_bytes());
+            head.push(format.codec.code() | if format.full_chroma { 0x80 } else { 0 });
             data
         }
         ScreenUpdate::Status(text) => {
@@ -245,11 +315,15 @@ pub fn read_update<R: Read + ?Sized>(r: &mut R) -> Result<ScreenUpdate, ProtoErr
     r.read_exact(&mut body)?;
     let bad = || ProtoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed screen update"));
     match body.first().copied() {
-        Some(kind @ (UPDATE_VIDEO | UPDATE_KEYFRAME)) if body.len() >= 5 => Ok(ScreenUpdate::Video {
+        Some(kind @ (UPDATE_VIDEO | UPDATE_KEYFRAME)) if body.len() >= 6 => Ok(ScreenUpdate::Video {
             width: u16::from_be_bytes([body[1], body[2]]),
             height: u16::from_be_bytes([body[3], body[4]]),
             keyframe: kind == UPDATE_KEYFRAME,
-            data: body.split_off(5),
+            format: VideoFormat {
+                codec: VideoCodec::from_code(body[5] & 0x7F).ok_or_else(bad)?,
+                full_chroma: body[5] & 0x80 != 0,
+            },
+            data: body.split_off(6),
         }),
         Some(UPDATE_STATUS) => String::from_utf8(body.split_off(1)).map(ScreenUpdate::Status).map_err(|_| bad()),
         Some(UPDATE_IDLE) => Ok(ScreenUpdate::Idle),
@@ -462,7 +536,13 @@ mod tests {
             Message::Input(InputEvent::Key { usage: 0x04, pressed: true }),
             Message::Input(InputEvent::Text("Ã§~Ã£".into())),
             Message::Focus(true),
-            Message::Watch { width: 1920, height: 1080 },
+            Message::Watch {
+                width: 1920,
+                height: 1080,
+                quality: StreamQuality::Saver,
+                in_flight: 1,
+                codecs: vec![VideoCodec::H264, VideoCodec::Av1],
+            },
             Message::ScreenStart,
             Message::ScreenError("off".into()),
             Message::Keyframe,
@@ -485,8 +565,20 @@ mod tests {
     #[test]
     fn screen_updates_survive_a_round_trip() {
         let updates = [
-            ScreenUpdate::Video { width: 1920, height: 1080, keyframe: true, data: vec![0, 0, 1, 0x65, 9] },
-            ScreenUpdate::Video { width: 2, height: 2, keyframe: false, data: vec![] },
+            ScreenUpdate::Video {
+                width: 1920,
+                height: 1080,
+                keyframe: true,
+                format: VideoFormat::default(),
+                data: vec![0, 0, 1, 0x65, 9],
+            },
+            ScreenUpdate::Video {
+                width: 2,
+                height: 2,
+                keyframe: false,
+                format: VideoFormat { codec: VideoCodec::Av1, full_chroma: true },
+                data: vec![],
+            },
             ScreenUpdate::Status("a tela estÃ¡ bloqueada".into()),
             ScreenUpdate::Idle,
             ScreenUpdate::Pointer(None),
