@@ -149,13 +149,15 @@ pub struct Computer {
 pub enum Status {
     /// On the network, not paired.
     Found,
-    /// Dialing it.
+    /// Dialing it to pair. (A paired computer being dialed again stays
+    /// [`Status::Paired`].)
     Connecting,
     /// Connected and waiting for both people to confirm the code.
     Pairing { code: PairingCode, confirmed_here: bool, confirmed_there: bool },
     /// Paired and connected.
     Connected,
-    /// Paired, not connected right now.
+    /// Paired, not connected right now; it is dialed again every few
+    /// seconds until it answers.
     Paired,
 }
 
@@ -188,7 +190,12 @@ pub(crate) struct State {
     pub(crate) paired: PairedStore,
     found: HashMap<DeviceId, FoundComputer>,
     pub(crate) sessions: HashMap<DeviceId, Session>,
-    dialing: HashSet<DeviceId>,
+    /// Computers being dialed, with the number of the dial that marked
+    /// them: only that dial takes the mark away.
+    dialing: HashMap<DeviceId, u64>,
+    /// Where each paired computer listened when last connected, to dial it
+    /// again even when discovery doesn't see it (yet).
+    last_addr: HashMap<DeviceId, SocketAddr>,
     last_clip: Option<ClipboardActivity>,
     /// Computers watching this one's screen: (connection serial, name).
     pub(crate) watchers: Vec<(u64, String)>,
@@ -242,7 +249,8 @@ impl Node {
                 paired,
                 found: HashMap::new(),
                 sessions: HashMap::new(),
-                dialing: HashSet::new(),
+                dialing: HashMap::new(),
+                last_addr: HashMap::new(),
                 last_clip: None,
                 watchers: Vec::new(),
                 desktops: Vec::new(),
@@ -295,7 +303,7 @@ impl Node {
         let mut ids: HashSet<DeviceId> = st.found.keys().copied().collect();
         ids.extend(st.paired.iter().map(|(id, _)| id));
         ids.extend(st.sessions.keys().copied());
-        ids.extend(st.dialing.iter().copied());
+        ids.extend(st.dialing.keys().copied());
         let mut computers: Vec<Computer> = ids
             .into_iter()
             .map(|id| {
@@ -312,8 +320,9 @@ impl Node {
                         Status::Pairing { code, confirmed_here: here, confirmed_there: there }
                     }
                     Some((Phase::Connected, _)) => Status::Connected,
-                    None if st.dialing.contains(&id) => Status::Connecting,
+                    // Dialed again in the background: it stays where it is.
                     None if paired.is_some() => Status::Paired,
+                    None if st.dialing.contains_key(&id) => Status::Connecting,
                     None => Status::Found,
                 };
                 Computer { id, name, addresses: found.map(|f| f.addrs.clone()).unwrap_or_default(), status }
@@ -388,7 +397,7 @@ impl Node {
     pub fn pair(&self, id: DeviceId) -> Result<()> {
         let addrs = {
             let st = self.0.state();
-            if st.sessions.contains_key(&id) || st.dialing.contains(&id) {
+            if st.sessions.contains_key(&id) || st.dialing.contains_key(&id) {
                 return Ok(());
             }
             st.found.get(&id).map(|f| f.addrs.clone()).ok_or(Error::NotFound)?
@@ -439,6 +448,7 @@ impl Node {
         let writer = {
             let mut st = self.0.state();
             st.paired.remove(&id)?;
+            st.last_addr.remove(&id);
             st.sessions.get(&id).map(|s| s.writer.clone())
         };
         if let Some(w) = writer {
@@ -475,6 +485,32 @@ impl Inner {
     }
 }
 
+impl State {
+    /// Where to dial a paired computer: where discovery sees it, then where
+    /// it last listened (discovery may have lost it with the network, and
+    /// may not find it again soon).
+    fn addrs_of(&self, id: &DeviceId) -> Vec<SocketAddr> {
+        let mut addrs = self.found.get(id).map(|f| f.addrs.clone()).unwrap_or_default();
+        if let Some(last) = self.last_addr.get(id)
+            && !addrs.contains(last)
+        {
+            addrs.push(*last);
+        }
+        addrs
+    }
+
+    /// Paired computers not connected nor being dialed, and where to dial.
+    fn to_redial(&self) -> Vec<(DeviceId, Vec<SocketAddr>)> {
+        self.paired
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| !self.sessions.contains_key(id) && !self.dialing.contains_key(id))
+            .map(|id| (id, self.addrs_of(&id)))
+            .filter(|(_, addrs)| !addrs.is_empty())
+            .collect()
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -506,6 +542,8 @@ fn complete_pairing(st: &mut State, id: DeviceId) {
     };
     session.phase = Phase::Connected;
     let name = session.name.clone();
+    let listens_on = session.listens_on;
+    st.last_addr.insert(id, listens_on);
     if let Err(e) = st.paired.insert(id, name) {
         eprintln!("otherdesk: could not save the paired computer: {e}");
     }
@@ -519,7 +557,7 @@ fn accept_loop(listener: TcpListener, inner: Weak<Inner>) {
         }
         let Ok(tcp) = tcp else { continue };
         spawn("otherdesk-peer", move || {
-            let _ = run_connection(&node, tcp, false);
+            let _ = run_connection(&node, tcp, false, None);
         });
     }
 }
@@ -534,13 +572,7 @@ fn upkeep_loop(inner: Weak<Inner>) {
         let (writers, to_dial) = {
             let st = node.state();
             let writers: Vec<_> = st.sessions.values().map(|s| s.writer.clone()).collect();
-            let to_dial: Vec<_> = st
-                .found
-                .iter()
-                .filter(|(id, _)| st.paired.contains(id) && !st.sessions.contains_key(id) && !st.dialing.contains(id))
-                .map(|(id, f)| (*id, f.addrs.clone()))
-                .collect();
-            (writers, to_dial)
+            (writers, st.to_redial())
         };
         for w in writers {
             send_on(&w, &Message::Ping);
@@ -611,10 +643,8 @@ fn on_found(inner: &Arc<Inner>, found: Found) {
         let mut st = inner.state();
         match found {
             Found::Up { id, name, addrs, fullname } => {
-                let ready = st.paired.contains(&id) && !st.sessions.contains_key(&id) && !st.dialing.contains(&id);
-                let dial_addrs = addrs.clone();
                 st.found.insert(id, FoundComputer { name, addrs, fullname });
-                ready.then_some((id, dial_addrs))
+                st.to_redial().into_iter().find(|(redial, _)| *redial == id)
             }
             Found::Down { fullname } => {
                 st.found.retain(|_, f| f.fullname != fullname);
@@ -628,12 +658,20 @@ fn on_found(inner: &Arc<Inner>, found: Found) {
     inner.changed();
 }
 
-/// Tries each address in turn on a background thread; the first that answers
-/// becomes the connection.
+/// Tries each address in turn on a background thread; the first where `id`
+/// (or anyone, with `None`) answers becomes the connection.
 fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
+    let number = inner.next_serial.fetch_add(1, Ordering::SeqCst);
     if let Some(id) = id {
-        inner.state().dialing.insert(id);
-        inner.changed();
+        let shows = {
+            let mut st = inner.state();
+            st.dialing.insert(id, number);
+            !st.paired.contains(&id)
+        };
+        // A paired computer dialed again looks the same meanwhile.
+        if shows {
+            inner.changed();
+        }
     }
     let inner = inner.clone();
     spawn("otherdesk-dial", move || {
@@ -642,29 +680,42 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
                 continue;
             };
             // An address that answers may still be the wrong machine (another
-            // network's 192.168.0.x, or ourselves); then try the next.
-            if run_connection(&inner, tcp, true).is_ok() {
+            // network's 192.168.0.x, a computer that took its address since,
+            // or ourselves); then try the next.
+            if run_connection(&inner, tcp, true, id).is_ok() {
                 break;
             }
         }
-        if let Some(id) = id
-            && inner.state().dialing.remove(&id)
-        {
-            inner.changed();
+        // Unless a newer dial marked it since (this one's connection was
+        // made, and ended): that one takes it away when it's done.
+        if let Some(id) = id {
+            let mut st = inner.state();
+            if st.dialing.get(&id) == Some(&number) {
+                st.dialing.remove(&id);
+                let shows = !st.paired.contains(&id);
+                drop(st);
+                if shows {
+                    inner.changed();
+                }
+            }
         }
     });
 }
 
 /// Handshake, hello, then reads until the connection ends. Runs on the
-/// connection's own thread. Errors only when the connection never got set up;
-/// once it has, it returns `Ok` however it ends.
-fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool) -> Result<()> {
+/// connection's own thread. Errors only when the connection never got set up
+/// (or a computer other than `expected` answered); once it has, it returns
+/// `Ok` however it ends.
+fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Option<DeviceId>) -> Result<()> {
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let remote_ip = tcp.peer_addr()?.ip();
     let mut ch = if dialed { secure::connect(tcp, &inner.me)? } else { secure::accept(tcp, &inner.me)? };
     let remote = ch.remote;
+    if expected.is_some_and(|e| e != remote) {
+        return Err(Error::Handshake("a different computer answered"));
+    }
 
     let trusted_here = inner.state().paired.contains(&remote);
     write_message(&mut ch.writer, &hello(inner, trusted_here))?;
@@ -704,6 +755,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool) -> Result<()
             lock(&existing.writer).shutdown();
         }
         let phase = if trusted_here && trusted_there {
+            st.last_addr.insert(remote, listens_on);
             if let Err(e) = st.paired.insert(remote, name.clone()) {
                 eprintln!("otherdesk: could not save the paired computer: {e}");
             }
@@ -712,6 +764,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool) -> Result<()
             // One side forgot the other: start over on both.
             if trusted_here {
                 let _ = st.paired.remove(&remote);
+                st.last_addr.remove(&remote);
             }
             Phase::Pairing { here: false, there: false }
         };
@@ -774,7 +827,9 @@ fn read_loop(
             }
             Message::PairReject => return Ok(()),
             Message::Unpair => {
-                inner.state().paired.remove(&remote)?;
+                let mut st = inner.state();
+                st.paired.remove(&remote)?;
+                st.last_addr.remove(&remote);
                 return Ok(());
             }
             Message::Clipboard(content) => {
@@ -1033,6 +1088,72 @@ pub(crate) mod tests {
         wait_for("reconnect", || {
             status_of(&a2, b.id()) == Some(Status::Connected) && status_of(&b, a2.id()) == Some(Status::Connected)
         });
+    }
+
+    fn serial_of(n: &Node, other: DeviceId) -> Option<u64> {
+        n.0.state().sessions.get(&other).map(|s| s.serial)
+    }
+
+    #[test]
+    fn reconnects_by_itself_after_the_connection_drops() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        pair(&a, &b);
+        let before = serial_of(&a, b.id());
+
+        // The network drops the connection. Nothing here discovers B again
+        // (as when discovery lost it with the network): A must still find
+        // its way back.
+        let writer = a.0.state().sessions.get(&b.id()).unwrap().writer.clone();
+        lock(&writer).shutdown();
+        wait_for("a new connection", || {
+            serial_of(&a, b.id()).is_some_and(|s| Some(s) != before)
+                && status_of(&a, b.id()) == Some(Status::Connected)
+                && status_of(&b, a.id()) == Some(Status::Connected)
+        });
+    }
+
+    #[test]
+    fn a_paired_computer_dialed_again_stays_paired() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        pair(&a, &b);
+        b.shutdown();
+        wait_for("A to notice", || status_of(&a, b.id()) == Some(Status::Paired));
+
+        // B's address now answers and then says nothing, like a network
+        // that's half back: each dial waits a long while.
+        let hole = TcpListener::bind("127.0.0.1:0").unwrap();
+        a.0.state().last_addr.insert(b.id(), hole.local_addr().unwrap());
+        let start = Instant::now();
+        let mut dialed = false;
+        while start.elapsed() < PING_EVERY * 2 {
+            dialed |= a.0.state().dialing.contains_key(&b.id());
+            // Not moved out of the paired computers to "connecting" and back.
+            assert_eq!(status_of(&a, b.id()), Some(Status::Paired));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(dialed, "A keeps dialing B");
+    }
+
+    #[test]
+    fn another_computer_at_the_old_address_is_left_alone() {
+        let (ha, hb, hc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        let c = node(hc.path(), "desk-c");
+        pair(&a, &b);
+        b.shutdown();
+        wait_for("A to notice", || status_of(&a, b.id()) == Some(Status::Paired));
+
+        // C has B's address now (the network gave it to C).
+        a.0.state().last_addr.insert(b.id(), addr(&c));
+        std::thread::sleep(PING_EVERY * 2);
+        assert_eq!(status_of(&a, c.id()), None, "A doesn't ask C to pair");
+        assert_eq!(status_of(&c, a.id()), None);
+        assert_eq!(status_of(&a, b.id()), Some(Status::Paired));
     }
 
     #[test]
