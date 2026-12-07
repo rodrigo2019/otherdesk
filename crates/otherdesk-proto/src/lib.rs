@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -83,6 +83,11 @@ pub enum Message {
     /// From the computer watching: show this monitor (an index into the
     /// last [`ScreenUpdate::Monitors`]).
     ShowMonitor(u8),
+    /// From the computer watching: send small pictures of every monitor,
+    /// each fitting in `width` by `height` pixels, now and whenever they
+    /// change ([`ScreenUpdate::Thumbnail`]); `None` stops them. Asked for
+    /// only while the person looks at the monitors to pick one.
+    Thumbnails(Option<(u16, u16)>),
 }
 
 /// One item of a screen stream: binary, not JSON, since it is most of what
@@ -105,6 +110,9 @@ pub enum ScreenUpdate {
     Pointer(Option<PointerShape>),
     /// The monitors there are, left to right, and which one is showing.
     Monitors { showing: u8, monitors: Vec<Monitor> },
+    /// A small picture of monitor `monitor` (an index into the last
+    /// [`ScreenUpdate::Monitors`]), as a PNG file.
+    Thumbnail { monitor: u8, png: Vec<u8> },
 }
 
 /// One of a computer's monitors.
@@ -169,6 +177,7 @@ const UPDATE_STATUS: u8 = 3;
 const UPDATE_IDLE: u8 = 4;
 const UPDATE_POINTER: u8 = 5;
 const UPDATE_MONITORS: u8 = 6;
+const UPDATE_THUMBNAIL: u8 = 7;
 
 /// Writes a [`ScreenUpdate`]: a 4-byte length, a kind byte, then for video
 /// a 2-byte width and height and the data, for status UTF-8 text.
@@ -208,6 +217,10 @@ pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Resu
         ScreenUpdate::Pointer(shape) => {
             head.extend([UPDATE_POINTER, shape.map_or(0, PointerShape::code)]);
             &[]
+        }
+        ScreenUpdate::Thumbnail { monitor, png } => {
+            head.extend([UPDATE_THUMBNAIL, *monitor]);
+            png
         }
     };
     let len = head.len() + body.len();
@@ -252,6 +265,9 @@ pub fn read_update<R: Read + ?Sized>(r: &mut R) -> Result<ScreenUpdate, ProtoErr
                 })
                 .collect();
             Ok(ScreenUpdate::Monitors { showing: body[1], monitors })
+        }
+        Some(UPDATE_THUMBNAIL) if body.len() >= 2 => {
+            Ok(ScreenUpdate::Thumbnail { monitor: body[1], png: body.split_off(2) })
         }
         Some(UPDATE_POINTER) if body.len() == 2 => match body[1] {
             0 => Ok(ScreenUpdate::Pointer(None)),
@@ -452,6 +468,8 @@ mod tests {
             Message::Keyframe,
             Message::Shown,
             Message::ShowMonitor(1),
+            Message::Thumbnails(Some((320, 200))),
+            Message::Thumbnails(None),
         ];
         let mut wire = Vec::new();
         for m in &messages {
@@ -482,6 +500,8 @@ mod tests {
                 ],
             },
             ScreenUpdate::Monitors { showing: 0, monitors: vec![] },
+            ScreenUpdate::Thumbnail { monitor: 1, png: vec![0x89, b'P', b'N', b'G'] },
+            ScreenUpdate::Thumbnail { monitor: 0, png: vec![] },
         ];
         let mut wire = Vec::new();
         for u in &updates {

@@ -5,6 +5,7 @@ pub(crate) mod codec;
 pub(crate) mod desktops;
 pub(crate) mod input;
 pub(crate) mod keymap;
+pub(crate) mod notch;
 pub(crate) mod shell;
 pub(crate) mod viewer;
 mod virtual_files;
@@ -116,5 +117,9 @@ impl Screens for WindowsScreens {
 
     fn injector(&self) -> Result<Box<dyn crate::input::InputInjector>> {
         Ok(Box::new(input::SendInputInjector::default()))
+    }
+
+    fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<crate::screen::Frame>> {
+        capture::thumbnails(most)
     }
 }

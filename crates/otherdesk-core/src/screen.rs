@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use otherdesk_platform::{
-    Capture, DesktopId, Desktops, Encoder, InputEvent, ScreenArea, Screens, Viewer, video_size,
+    Capture, DesktopId, Desktops, Encoder, Frame, InputEvent, ScreenArea, Screens, Viewer, video_size,
 };
 use otherdesk_proto::{
     Message, PROTOCOL_VERSION, ScreenUpdate, read_message, read_update, write_message, write_update,
@@ -41,6 +41,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const IN_FLIGHT: u64 = 2;
 /// How many of the watcher's latest pointer positions count as its own.
 const POINTER_TRAIL: usize = 8;
+/// How often thumbnails of the monitors are taken while the watcher asks.
+const THUMBNAIL_EVERY: Duration = Duration::from_millis(350);
+/// The biggest thumbnail a watcher may ask for, and accept.
+const THUMBNAIL_MOST: (u32, u32) = (640, 400);
 
 /// What the thread reading the watcher's messages tells the one sending
 /// pictures.
@@ -55,6 +59,10 @@ struct FromWatcher {
     monitor: Mutex<Option<usize>>,
     /// Where the monitor showing is, for the pointer to land on it.
     area: Mutex<Option<ScreenArea>>,
+    /// The size of thumbnails the watcher asks for, while it does.
+    thumbnails: Mutex<Option<(u32, u32)>>,
+    /// Thumbnails taken (monitor, PNG), waiting to be sent.
+    thumbnails_ready: Mutex<Vec<(u8, Vec<u8>)>>,
 }
 
 /// Sends our screen to a paired computer, on the connection it opened for
@@ -90,6 +98,9 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, most:
     let from = Arc::new(FromWatcher { keyframe: AtomicBool::new(true), ..Default::default() });
     *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
     let mut injector = screens.injector().ok();
+    // Started the first time the watcher asks; ends with the stream.
+    let mut thumbnailer = false;
+    let thumbnail_screens = screens.clone();
     let mut reader = ch.reader;
     let _ = reader.tcp().set_read_timeout(None);
     let _ = reader.tcp().set_write_timeout(Some(WRITE_TIMEOUT));
@@ -102,6 +113,17 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, most:
                     Message::Keyframe => from.keyframe.store(true, Ordering::SeqCst),
                     Message::ShowMonitor(i) => {
                         *from.monitor.lock().unwrap_or_else(|e| e.into_inner()) = Some(usize::from(i));
+                    }
+                    Message::Thumbnails(size) => {
+                        let size = size.map(|(w, h)| {
+                            (u32::from(w).clamp(16, THUMBNAIL_MOST.0), u32::from(h).clamp(16, THUMBNAIL_MOST.1))
+                        });
+                        *from.thumbnails.lock().unwrap_or_else(|e| e.into_inner()) = size;
+                        if size.is_some() && !thumbnailer {
+                            let (from, screens) = (from.clone(), thumbnail_screens.clone());
+                            spawn("otherdesk-thumbnails", move || take_thumbnails(&*screens, &from));
+                            thumbnailer = true;
+                        }
                     }
                     Message::Shown => {
                         from.shown.fetch_add(1, Ordering::SeqCst);
@@ -158,6 +180,10 @@ fn stream(
     let mut trail = Vec::with_capacity(POINTER_TRAIL);
     let mut monitors_told = None;
     while !from.done.load(Ordering::SeqCst) {
+        let thumbnails = std::mem::take(&mut *from.thumbnails_ready.lock().unwrap_or_else(|e| e.into_inner()));
+        for (monitor, png) in thumbnails {
+            write_update(out, &ScreenUpdate::Thumbnail { monitor, png })?;
+        }
         let asked = from.monitor.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(i) = asked.filter(|&i| i != capture.showing()) {
             // Kept on the one showing if the other can't be captured.
@@ -254,6 +280,92 @@ fn stream(
     Ok(())
 }
 
+/// Takes thumbnails of every monitor while the watcher asks for them,
+/// readying the ones that changed for [`stream`] to send, until the
+/// stream ends.
+fn take_thumbnails(screens: &dyn Screens, from: &FromWatcher) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut sent: Vec<u64> = Vec::new();
+    let mut size_sent = None;
+    while !from.done.load(Ordering::SeqCst) {
+        let Some(size) = *from.thumbnails.lock().unwrap_or_else(|e| e.into_inner()) else {
+            // Asked again later: send them all then.
+            sent.clear();
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        if size_sent != Some(size) {
+            sent.clear();
+            size_sent = Some(size);
+        }
+        let started = Instant::now();
+        let frames = screens.thumbnails(size).unwrap_or_default();
+        sent.resize(frames.len(), 0);
+        let mut ready = Vec::new();
+        for (i, frame) in frames.iter().enumerate().take(usize::from(u8::MAX)) {
+            let mut hasher = DefaultHasher::new();
+            frame.bgra.hash(&mut hasher);
+            (frame.width, frame.height).hash(&mut hasher);
+            let hash = hasher.finish() | 1;
+            if sent[i] == hash {
+                continue;
+            }
+            if let Some(png) = encode_thumbnail(frame) {
+                sent[i] = hash;
+                ready.push((i as u8, png));
+            }
+        }
+        if !ready.is_empty() {
+            let mut queue = from.thumbnails_ready.lock().unwrap_or_else(|e| e.into_inner());
+            // Newer ones replace any not sent yet.
+            queue.retain(|(m, _)| !ready.iter().any(|(r, _)| r == m));
+            queue.extend(ready);
+        }
+        while started.elapsed() < THUMBNAIL_EVERY && !from.done.load(Ordering::SeqCst) {
+            let now = *from.thumbnails.lock().unwrap_or_else(|e| e.into_inner());
+            if now != Some(size) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+/// A thumbnail as a PNG file (RGB, quick to make: thumbnails go often).
+fn encode_thumbnail(frame: &Frame) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, frame.width, frame.height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let rgb: Vec<u8> = frame.bgra.as_chunks::<4>().0.iter().flat_map(|&[b, g, r, _]| [r, g, b]).collect();
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(&rgb).ok()?;
+    writer.finish().ok()?;
+    Some(out)
+}
+
+/// A thumbnail sent by [`encode_thumbnail`], no bigger than any asked for.
+fn decode_thumbnail(bytes: &[u8]) -> Option<Frame> {
+    let most = THUMBNAIL_MOST.0 as usize * THUMBNAIL_MOST.1 as usize * 4;
+    let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), png::Limits { bytes: most });
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width, info.height);
+    if w > THUMBNAIL_MOST.0 || h > THUMBNAIL_MOST.1 {
+        return None;
+    }
+    let pixels = &buf[..info.buffer_size()];
+    let bgra: Vec<u8> = match info.color_type {
+        png::ColorType::Rgb => pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [b, g, r, 255]).collect(),
+        png::ColorType::Rgba => pixels.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [b, g, r, 255]).collect(),
+        _ => return None,
+    };
+    Some(Frame { width: w, height: h, bgra })
+}
+
 fn send_video(
     out: &mut crate::secure::SecureWriter,
     width: u32,
@@ -336,6 +448,11 @@ fn watch(
     viewer.set_pick(Some(Arc::new(move |i| {
         let _ = pick.send(Message::ShowMonitor(u8::try_from(i).unwrap_or(0)));
     })));
+    let peek = out.clone();
+    viewer.set_thumbnails(Some(Arc::new(move |size| {
+        let size = size.map(|(w, h)| (u16::try_from(w).unwrap_or(u16::MAX), u16::try_from(h).unwrap_or(u16::MAX)));
+        let _ = peek.send(Message::Thumbnails(size));
+    })));
     // The window stops sending input, and offering monitors, however this
     // ends.
     struct TakeInput<'a>(&'a dyn Viewer);
@@ -343,6 +460,7 @@ fn watch(
         fn drop(&mut self) {
             self.0.set_input(None);
             self.0.set_pick(None);
+            self.0.set_thumbnails(None);
             self.0.monitors(&[], 0);
         }
     }
@@ -378,6 +496,11 @@ fn watch(
             ScreenUpdate::Idle => {}
             ScreenUpdate::Pointer(shape) => viewer.pointer(shape),
             ScreenUpdate::Monitors { showing, monitors } => viewer.monitors(&monitors, usize::from(showing)),
+            ScreenUpdate::Thumbnail { monitor, png } => {
+                if let Some(frame) = decode_thumbnail(&png) {
+                    viewer.thumbnail(usize::from(monitor), frame);
+                }
+            }
         }
     }
     Ok(())
@@ -628,6 +751,14 @@ mod tests {
             assert!(viewer.input(event));
         }
         wait_for("the input on B", || screens_b.injected() == click);
+
+        // Opening the choice of monitors brings a thumbnail of each, small.
+        assert!(viewer.ask_thumbnails(Some((16, 16))));
+        wait_for("a thumbnail", || viewer.thumbnails().first().is_some_and(|t| t.is_some()));
+        let thumb = viewer.thumbnails()[0].clone().unwrap();
+        assert_eq!((thumb.width, thumb.height), (16, 8));
+        assert_eq!(&thumb.bgra[..4], &[0, 0, 255, 255]);
+        assert!(viewer.ask_thumbnails(None));
 
         // Untying it ends the stream (no linger) and the window, and B lets
         // go of the Shift still held.

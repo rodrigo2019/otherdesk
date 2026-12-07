@@ -28,6 +28,46 @@ impl Frame {
     pub fn filled(width: u32, height: u32, bgra: [u8; 4]) -> Self {
         Frame { width, height, bgra: bgra.repeat(width as usize * height as usize) }
     }
+
+    /// The picture made smaller, the same shape, to fit in `width` by
+    /// `height`, each pixel the average of those it covers; as it is if it
+    /// fits already.
+    pub fn shrink_to_fit(&self, width: u32, height: u32) -> Frame {
+        let (w, h) = fit(self.width, self.height, width, height);
+        if (w, h) == (self.width, self.height) || self.width == 0 || self.height == 0 {
+            return self.clone();
+        }
+        let (xs, ys) = (spans(self.width as usize, w as usize), spans(self.height as usize, h as usize));
+        let stride = self.width as usize * 4;
+        let mut out = Frame::new(w, h);
+        for (row, &(ya, yb)) in out.bgra.chunks_exact_mut(w as usize * 4).zip(&ys) {
+            for (o, &(xa, xb)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
+                let mut sum = [0u32; 3];
+                for y in ya..yb {
+                    for p in self.bgra[y * stride + xa * 4..y * stride + xb * 4].as_chunks::<4>().0 {
+                        for c in 0..3 {
+                            sum[c] += u32::from(p[c]);
+                        }
+                    }
+                }
+                let n = ((yb - ya) * (xb - xa)) as u32;
+                let [b, g, r] = sum.map(|v| ((v + n / 2) / n) as u8);
+                *o = [b, g, r, 255];
+            }
+        }
+        out
+    }
+}
+
+/// The size a `width` by `height` picture takes to fit in `most_w` by
+/// `most_h`, keeping its shape and never growing: at least a pixel each way.
+pub fn fit(width: u32, height: u32, most_w: u32, most_h: u32) -> (u32, u32) {
+    let (w, h, mw, mh) = (u64::from(width), u64::from(height), u64::from(most_w.max(1)), u64::from(most_h.max(1)));
+    if w <= mw && h <= mh || w == 0 || h == 0 {
+        return (width, height);
+    }
+    let (w, h) = if w * mh > h * mw { (mw, (h * mw / w).max(1)) } else { ((w * mh / h).max(1), mh) };
+    (w as u32, h as u32)
 }
 
 impl std::fmt::Debug for Frame {
@@ -87,6 +127,10 @@ pub struct ScreenArea {
 /// list it was given.
 pub type PickSink = Arc<dyn Fn(usize) + Send + Sync>;
 
+/// Where a viewer asks for small pictures of every monitor, each fitting
+/// in the size given, or stops asking with `None`.
+pub type ThumbnailSink = Arc<dyn Fn(Option<(u32, u32)>) + Send + Sync>;
+
 /// Compresses frames of one size into a video stream.
 pub trait Encoder: Send {
     /// Compressed data for `frame`, possibly empty when the encoder holds it
@@ -128,6 +172,11 @@ pub trait Viewer: Send + Sync {
     fn monitors(&self, _list: &[Monitor], _showing: usize) {}
     /// Where to send the monitor picked, or nowhere with `None`.
     fn set_pick(&self, _pick: Option<PickSink>) {}
+    /// Where to ask for small pictures of the monitors, while the person
+    /// looks at them to pick one; nowhere with `None`.
+    fn set_thumbnails(&self, _ask: Option<ThumbnailSink>) {}
+    /// A small, recent picture of monitor `monitor`.
+    fn thumbnail(&self, _monitor: usize, _frame: Frame) {}
 }
 
 /// Everything screen sharing needs from the OS.
@@ -142,6 +191,13 @@ pub trait Screens: Send + Sync {
     fn viewer(&self, title: &str, desktop: Option<&DesktopId>) -> Result<Arc<dyn Viewer>>;
     /// Replays another computer's input on this screen.
     fn injector(&self) -> Result<Box<dyn InputInjector>>;
+    /// A picture of each monitor (as [`Capture::monitors`] numbers them),
+    /// made smaller to fit in `most`, pointer left out: cheap enough to
+    /// take a few times a second next to a [`Capture`], without disturbing
+    /// it.
+    fn thumbnails(&self, _most: (u32, u32)) -> Result<Vec<Frame>> {
+        Ok(Vec::new())
+    }
 }
 
 pub fn system_screens() -> Result<Arc<dyn Screens>> {
@@ -346,6 +402,7 @@ impl Screens for MemoryScreens {
             state: Mutex::new((None, String::new())),
             input: Mutex::new(None),
             pointer: Mutex::new(None),
+            thumbnails: Mutex::default(),
         });
         self.lock().viewers.push(v.clone());
         Ok(v)
@@ -353,6 +410,10 @@ impl Screens for MemoryScreens {
 
     fn injector(&self) -> Result<Box<dyn InputInjector>> {
         Ok(Box::new(MemoryInjector(self.clone(), Held::default())))
+    }
+
+    fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<Frame>> {
+        Ok(self.lock().screen.iter().map(|f| f.shrink_to_fit(most.0, most.1)).collect())
     }
 }
 
@@ -424,6 +485,8 @@ pub struct MemoryViewer {
     state: Mutex<(Option<Frame>, String)>,
     input: Mutex<Option<InputSink>>,
     pointer: Mutex<Option<PointerShape>>,
+    /// Where it asks for thumbnails, and the ones it got, by monitor.
+    thumbnails: Mutex<(Option<ThumbnailSink>, Vec<Option<Frame>>)>,
 }
 
 impl MemoryViewer {
@@ -437,6 +500,18 @@ impl MemoryViewer {
 
     pub fn status_text(&self) -> String {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    /// Plays the person opening (`Some`, the size wanted) or closing the
+    /// choice of monitors: true if the window had somewhere to ask.
+    pub fn ask_thumbnails(&self, size: Option<(u32, u32)>) -> bool {
+        let ask = self.thumbnails.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+        ask.map(|ask| ask(size)).is_some()
+    }
+
+    /// The latest thumbnail of each monitor, as far as any came.
+    pub fn thumbnails(&self) -> Vec<Option<Frame>> {
+        self.thumbnails.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
     /// Plays the person using mouse or keyboard on the window: true if the
@@ -462,6 +537,18 @@ impl Viewer for MemoryViewer {
 
     fn pointer(&self, shape: Option<PointerShape>) {
         *self.pointer.lock().unwrap_or_else(|e| e.into_inner()) = shape;
+    }
+
+    fn set_thumbnails(&self, ask: Option<ThumbnailSink>) {
+        self.thumbnails.lock().unwrap_or_else(|e| e.into_inner()).0 = ask;
+    }
+
+    fn thumbnail(&self, monitor: usize, frame: Frame) {
+        let list = &mut self.thumbnails.lock().unwrap_or_else(|e| e.into_inner()).1;
+        if list.len() <= monitor {
+            list.resize(monitor + 1, None);
+        }
+        list[monitor] = Some(frame);
     }
 }
 
@@ -518,6 +605,24 @@ mod tests {
         let grey = |x: usize| back.bgra[x * 4 + 1];
         assert!(grey(0) < 5 && grey(2) > 250 && grey(3) > 250, "{:?}", &back.bgra[..16]);
         assert!((100..160).contains(&grey(1)), "{:?}", &back.bgra[..16]);
+    }
+
+    #[test]
+    fn thumbnails_keep_the_shape_and_average() {
+        assert_eq!(fit(2880, 1800, 320, 200), (320, 200));
+        assert_eq!(fit(1920, 1080, 320, 200), (320, 180));
+        assert_eq!(fit(1080, 1920, 320, 200), (112, 200));
+        assert_eq!(fit(100, 50, 320, 200), (100, 50));
+        // Left half black, right half white, shrunk to 2 by 1.
+        let mut frame = Frame::filled(8, 4, [0, 0, 0, 255]);
+        for y in 0..4 {
+            for x in 4..8 {
+                frame.bgra[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].fill(255);
+            }
+        }
+        let small = frame.shrink_to_fit(2, 2);
+        assert_eq!((small.width, small.height), (2, 1));
+        assert_eq!(small.bgra, [0, 0, 0, 255, 255, 255, 255, 255]);
     }
 
     #[test]
