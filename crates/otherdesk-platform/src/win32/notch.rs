@@ -1,7 +1,9 @@
 //! The notch: a sliver of glass floating, still, under the top middle of a
-//! viewer window. When the pointer comes right by it, a drop gathers on its
-//! edge and leans toward the pointer, like a thin film of water drawn by a
-//! finger; when the pointer rests on it, it grows into a frosted panel
+//! viewer window. When the pointer comes right by it, the glass behaves
+//! like a film of water: it swells a little under the pointer and a drop
+//! gathers there, hanging from a fine neck and leaning toward the pointer,
+//! lit by it; let go, it draws back and a ripple runs along the edge. When
+//! the pointer rests on it, it grows into a frosted panel
 //! with a live thumbnail of each of the other computer's monitors, and
 //! clicking one shows it. It is drawn here, in software, into a window with
 //! per-pixel alpha (rounded corners, a soft shadow, springs and eased
@@ -76,16 +78,33 @@ const HANDLE_Y: f32 = 4.0;
 /// How far off the pointer is felt, across and down: only close by.
 const REACH_X: f32 = 90.0;
 const REACH_Y: f32 = 60.0;
-/// The drop the pointer draws from the handle's lower edge: its radius
-/// from first sign to fully drawn, how far below the edge its middle goes,
-/// and how softly it joins the handle (like surface tension).
-const DROP_R: (f32, f32) = (0.9, 1.6);
-const DROP_FALL: f32 = 2.2;
-const DROP_JOIN: f32 = 2.2;
-/// Springs (stiffness, damping): the drop slides and swells gently, a
-/// touch under critical so it settles like liquid.
+/// The water the pointer draws from the handle's lower edge (pixels at
+/// 100%): the edge swells this much, this wide, under the pointer; the
+/// drop's neck and body radii (first sign to fully drawn), how far its
+/// middle hangs below the edge, how softly it joins (surface tension), and
+/// how far it leans toward a pointer off to a side (radians).
+const SWELL: f32 = 0.9;
+const SWELL_W: f32 = 7.0;
+const NECK: f32 = 0.85;
+const DROP_R: (f32, f32) = (0.8, 2.1);
+const DROP_FALL: f32 = 2.9;
+const DROP_JOIN: f32 = 2.6;
+const LEAN_MOST: f32 = 0.6;
+/// The ripple that runs along the edge when the drop is let go: its
+/// height, wavelength, how often it beats, how far it carries, how long;
+/// and how fast the gleam it sends along the glass travels.
+const RIPPLE_H: f32 = 0.35;
+const RIPPLE_L: f32 = 11.0;
+const RIPPLE_HZ: f32 = 4.0;
+const RIPPLE_REACH: f32 = 14.0;
+const GLEAM_SPEED: f32 = 38.0;
+const RIPPLE_LIFE: Duration = Duration::from_millis(800);
+/// Springs (stiffness, damping). The drop swells like jelly, well under
+/// critical, and draws back quicker; it slides, leans and its light
+/// follows the pointer smoothly.
+const SWELL_SPRING: (f32, f32) = (170.0, 13.0);
+const RETRACT_SPRING: (f32, f32) = (320.0, 24.0);
 const SLIDE_SPRING: (f32, f32) = (220.0, 26.0);
-const SWELL_SPRING: (f32, f32) = (160.0, 22.0);
 /// Where the pointer opens the handle: wider and taller than it looks.
 const HOT_W: f32 = 180.0;
 const HOT_H: f32 = 16.0;
@@ -378,11 +397,162 @@ impl Spring {
     }
 }
 
-/// The drop on the handle: where along it, and how drawn (0 to 1).
+/// The water on the handle: where the drop hangs, how drawn it is (0 to
+/// about 1, over a little as it swells), where it leans, where the
+/// pointer's light falls, and a ripple running after a let-go.
 #[derive(Clone, Copy, Debug)]
 struct Handle {
     drop_x: Spring,
     pull: Spring,
+    lean: Spring,
+    light: Spring,
+    ripple: Option<Ripple>,
+}
+
+impl Handle {
+    fn still(x: f32) -> Self {
+        Handle {
+            drop_x: Spring::still(x),
+            pull: Spring::still(0.0),
+            lean: Spring::still(0.0),
+            light: Spring::still(x),
+            ripple: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Ripple {
+    x: f32,
+    start: Instant,
+    height: f32,
+}
+
+/// A drop hanging `from` a point on the glass, `toward` a direction (a
+/// unit vector), `length` long from there to its body's middle, its
+/// `neck` and `body` radii.
+struct Teardrop {
+    from: (f32, f32),
+    toward: (f32, f32),
+    length: f32,
+    neck: f32,
+    body: f32,
+}
+
+/// The handle as drawn in one frame: a sliver of glass with water on it.
+/// Window pixels; `scale` is 1 at 100%.
+#[derive(Clone, Copy, Debug)]
+struct Liquid {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    /// Where the drop hangs from, how drawn (0 for none), its lean.
+    x: f32,
+    pull: f32,
+    lean: f32,
+    /// Where the pointer's light falls along it, and how lit it is.
+    light: f32,
+    glow: f32,
+    /// A ripple: where from, how long ago (seconds), how high.
+    ripple: Option<(f32, f32, f32)>,
+    scale: f32,
+}
+
+impl Liquid {
+    /// How far the lower edge sinks at `x`: swollen under the drop,
+    /// rippling after a let-go.
+    fn sag(&self, x: f32) -> f32 {
+        let s = self.scale;
+        let swell = SWELL * s * self.pull.min(1.2) * (-((x - self.x) / (SWELL_W * s)).powi(2)).exp();
+        let ripple = self.ripple.map_or(0.0, |(x0, age, height)| {
+            let far = (x - x0).abs();
+            let wave = (std::f32::consts::TAU * (far / (RIPPLE_L * s) - age * RIPPLE_HZ)).sin();
+            let life = (1.0 - age / RIPPLE_LIFE.as_secs_f32()).clamp(0.0, 1.0);
+            RIPPLE_H * s * height * wave * life * life * (-far / (RIPPLE_REACH * s)).exp()
+        });
+        swell + ripple
+    }
+
+    /// How much of the let-go's gleam is at `x`: a band of light running
+    /// outward along the glass, fading.
+    fn gleam(&self, x: f32) -> f32 {
+        self.ripple.map_or(0.0, |(x0, age, height)| {
+            let s = self.scale;
+            let front = GLEAM_SPEED * s * age;
+            let life = (1.0 - age / RIPPLE_LIFE.as_secs_f32()).clamp(0.0, 1.0);
+            height.min(1.0) * life * (-(((x - x0).abs() - front) / (3.5 * s)).powi(2)).exp()
+        })
+    }
+
+    /// The drop; none while it is barely drawn.
+    fn drop(&self) -> Option<Teardrop> {
+        if self.pull < 0.02 {
+            return None;
+        }
+        let s = self.scale;
+        let p = self.pull.min(1.25);
+        let u = (self.lean.sin(), self.lean.cos());
+        let from = (self.x, self.bottom + self.sag(self.x) - 0.6 * s);
+        let neck = NECK * s * (0.6 + 0.4 * p.min(1.0));
+        let body = (DROP_R.0 + (DROP_R.1 - DROP_R.0) * p.min(1.0)) * s;
+        let length = (DROP_FALL * s * p).max((body - neck).abs() + 0.05);
+        Some(Teardrop { from, toward: u, length, neck, body })
+    }
+
+    /// The middle of the drop's body and its radius.
+    fn drop_body(&self) -> Option<((f32, f32), f32)> {
+        self.drop().map(|d| ((d.from.0 + d.toward.0 * d.length, d.from.1 + d.toward.1 * d.length), d.body))
+    }
+
+    /// Signed distance to the glass and its water: negative inside.
+    fn distance(&self, x: f32, y: f32) -> f32 {
+        let (hw, hh) = ((self.right - self.left) / 2.0, (self.bottom - self.top) / 2.0);
+        let sag = self.sag(x) / 2.0;
+        let bar = rounded_rect(x - (self.left + hw), y - (self.top + hh + sag), hw, hh + sag, hh + sag);
+        let Some(Teardrop { from: a, toward: u, length: h, neck: r1, body: r2 }) = self.drop() else { return bar };
+        // The drop: a capsule narrow at the edge and round at its end.
+        let (qx, qy) = (x - a.0, y - a.1);
+        let along = qx * u.0 + qy * u.1;
+        let across = (qx * u.1 - qy * u.0).abs();
+        let b = (r1 - r2) / h;
+        let c = (1.0 - b * b).max(0.0).sqrt();
+        let k = -b * across + c * along;
+        let drop = if k < 0.0 {
+            (across * across + along * along).sqrt() - r1
+        } else if k > c * h {
+            (across * across + (along - h).powi(2)).sqrt() - r2
+        } else {
+            across * c + along * b - r1
+        };
+        // Joined smoothly, the way water holds together.
+        let join = DROP_JOIN * self.scale * self.pull.min(1.0);
+        let t = (0.5 + 0.5 * (drop - bar) / join).clamp(0.0, 1.0);
+        drop + (bar - drop) * t - join * t * (1.0 - t)
+    }
+
+    /// Which way the surface faces at `x`, `y`.
+    fn normal(&self, x: f32, y: f32) -> (f32, f32) {
+        let e = 0.5;
+        let nx = self.distance(x + e, y) - self.distance(x - e, y);
+        let ny = self.distance(x, y + e) - self.distance(x, y - e);
+        let len = (nx * nx + ny * ny).sqrt().max(1e-6);
+        (nx / len, ny / len)
+    }
+
+    /// Everything it touches, shadow and glints included.
+    fn bounds(&self) -> (f32, f32, f32, f32) {
+        let s = self.scale;
+        let mut low = self.bottom + SWELL * s * 1.2 + RIPPLE_H * s;
+        let (mut left, mut right) = (self.left, self.right);
+        if let Some(((cx, cy), r)) = self.drop_body() {
+            low = low.max(cy + r + 4.0 * s);
+            left = left.min(cx - r - 4.0 * s);
+            right = right.max(cx + r + 4.0 * s);
+        }
+        let pad = 4.0 * s;
+        (left - pad, self.top - pad, right + pad, low + pad)
+    }
 }
 
 /// The handle's edges in a window `middle` across, at `scale`: left,
@@ -540,6 +710,7 @@ struct State {
     /// How strongly the pointer is felt, 0 to 1, and where it is across.
     pull: f32,
     pointer_x: f32,
+    pointer_y: f32,
     handle: Handle,
     /// When the springs last moved.
     stepped: Instant,
@@ -577,7 +748,8 @@ impl State {
             surface: None,
             pull: 0.0,
             pointer_x: 0.0,
-            handle: Handle { drop_x: Spring::still(0.0), pull: Spring::still(0.0) },
+            pointer_y: 0.0,
+            handle: Handle::still(0.0),
             stepped: Instant::now(),
             sensing: false,
             backdrop: None,
@@ -709,8 +881,7 @@ impl State {
 
     /// Puts the drop away, at once.
     fn settle_handle(&mut self) {
-        self.handle.drop_x = Spring::still(self.layout.middle);
-        self.handle.pull = Spring::still(0.0);
+        self.handle = Handle::still(self.layout.middle);
         self.pull = 0.0;
     }
 
@@ -728,10 +899,12 @@ impl State {
         let (x, y) = ((c.x - self.at.x) as f32, (c.y - self.at.y) as f32);
         let l = &self.layout;
         let pull = if over_us { pull_at(l.middle, l.scale, x, y) } else { 0.0 };
-        let changed = (pull - self.pull).abs() > 0.002 || (pull > 0.0 && (x - self.pointer_x).abs() >= 0.5);
+        let moved = (x - self.pointer_x).abs() >= 0.5 || (y - self.pointer_y).abs() >= 0.5;
+        let changed = (pull - self.pull).abs() > 0.002 || (pull > 0.0 && moved);
         if changed {
             self.pull = pull;
             self.pointer_x = x;
+            self.pointer_y = y;
             if !self.animating {
                 self.redraw();
             }
@@ -750,20 +923,65 @@ impl State {
         self.backdrop_at = Instant::now();
     }
 
-    /// Moves the drop's springs on to `now`: true while they move.
+    /// Moves the water's springs on to `now`: true while they move.
     fn step_handle(&mut self, now: Instant) -> bool {
         let dt = now.saturating_duration_since(self.stepped).as_secs_f32().min(0.05);
         self.stepped = now;
         let l = &self.layout;
-        let x = drop_x(l.middle, l.scale, self.pointer_x);
+        let s = l.scale;
+        let (left, right, _, bottom) = handle_rect(l.middle, s);
+        let x = drop_x(l.middle, s, self.pointer_x);
+        let light = self.pointer_x.clamp(left, right);
         let h = &mut self.handle;
         // Where the drop gathers moves only while it shows.
         if h.pull.at < 0.01 && self.pull > 0.0 {
             h.drop_x = Spring::still(x);
+            h.light = Spring::still(light);
         }
-        let sliding = h.drop_x.step(x, dt, SLIDE_SPRING);
-        let swelling = h.pull.step(self.pull, dt, SWELL_SPRING);
-        sliding || swelling
+        // Let go: the water draws back and a ripple runs along the edge.
+        if self.pull == 0.0 && h.pull.at > 0.3 && h.ripple.is_none() && self.animations {
+            h.ripple = Some(Ripple { x: h.drop_x.at, start: now, height: h.pull.at.min(1.0) });
+        }
+        if h.ripple.is_some_and(|r| now.saturating_duration_since(r.start) >= RIPPLE_LIFE) {
+            h.ripple = None;
+        }
+        let lean = if self.pull > 0.0 {
+            let down = (self.pointer_y - bottom).max(2.0 * s);
+            (self.pointer_x - h.drop_x.at).atan2(down).clamp(-LEAN_MOST, LEAN_MOST)
+        } else {
+            0.0
+        };
+        let swell = if self.pull < h.pull.at { RETRACT_SPRING } else { SWELL_SPRING };
+        let mut moving = h.pull.step(self.pull, dt, swell);
+        moving |= h.drop_x.step(x, dt, SLIDE_SPRING);
+        moving |= h.lean.step(lean, dt, SLIDE_SPRING);
+        moving |= h.light.step(light, dt, SLIDE_SPRING);
+        moving || h.ripple.is_some()
+    }
+
+    /// The handle as it is drawn at `now`.
+    fn liquid(&self, now: Instant) -> Liquid {
+        let s = self.layout.scale;
+        let (left, right, top, bottom) = handle_rect(self.layout.middle, s);
+        let h = &self.handle;
+        let pull = h.pull.at.clamp(0.0, 1.25);
+        Liquid {
+            left,
+            right,
+            top,
+            bottom,
+            x: h.drop_x.at,
+            // Without Windows' animations, no water: it only brightens.
+            pull: if self.animations { pull } else { 0.0 },
+            lean: h.lean.at,
+            light: h.light.at,
+            glow: pull.min(1.0),
+            ripple: h
+                .ripple
+                .filter(|_| self.animations)
+                .map(|r| (r.x, now.saturating_duration_since(r.start).as_secs_f32(), r.height)),
+            scale: s,
+        }
     }
 
     fn card_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -1001,11 +1219,7 @@ impl State {
         }
         let glass = if self.animations { 1.0 - (p / 0.22).min(1.0) } else { 1.0 - fade };
         if glass > 0.0 {
-            let pull = self.handle.pull.at.clamp(0.0, 1.2);
-            // Without Windows' animations, no drop: it only brightens.
-            let drop = if self.animations { pull } else { 0.0 };
-            let edges = handle_rect(l.middle, s);
-            canvas.glass(edges, self.handle.drop_x.at, drop, pull.min(1.0), glass, s);
+            canvas.glass(&self.liquid(now), glass);
         }
 
         if p > 0.25 && !self.monitors.is_empty() {
@@ -1287,49 +1501,63 @@ impl Canvas<'_> {
         }
     }
 
-    /// The handle: a sliver of frosted glass with its `edges`, at `alpha`,
-    /// `glow` (0 to 1) lit: a soft shadow so it shows on light pictures too,
-    /// a body lighter on top, a bright rim. A drop `drop` drawn (0 to 1)
-    /// hangs from its lower edge at `drop_x`, joined to it smoothly, like
-    /// water held by surface tension.
-    fn glass(&mut self, edges: (f32, f32, f32, f32), drop_x: f32, drop: f32, glow: f32, alpha: f32, scale: f32) {
-        let (left, right, top, bottom) = edges;
-        let (hw, hh) = ((right - left) / 2.0, (bottom - top) / 2.0);
-        let (cx, cy) = (left + hw, top + hh);
-        let (blur, below) = (2.5 * scale, 1.0 * scale);
-        // The drop: a small circle sinking out of the edge as it is drawn.
-        let dr = (DROP_R.0 + (DROP_R.1 - DROP_R.0) * drop.min(1.0)) * scale;
-        let dy = bottom - dr + (dr + DROP_FALL * scale) * drop;
-        let join = DROP_JOIN * scale;
-        let shape = |x: f32, y: f32| {
-            let d = rounded_rect(x - cx, y - cy, hw, hh, hh);
-            if drop < 0.01 {
-                return d;
-            }
-            // A smooth union: the two meet in a soft neck.
-            let e = ((x - drop_x).powi(2) + (y - dy).powi(2)).sqrt() - dr;
-            let k = join * drop.min(1.0);
-            let t = (0.5 + 0.5 * (e - d) / k).clamp(0.0, 1.0);
-            e + (d - e) * t - k * t * (1.0 - t)
-        };
-        let reach = blur + below + 1.0;
-        let low = bottom.max(dy + dr);
-        let (xs, ys) = self.span(left - reach, top - reach, right + reach, low + reach);
+    /// The handle, at `alpha`, lit from above the way a glass rod and a
+    /// bead of water are: a fine bright line along the top, a thin dark
+    /// rim where the edge bends the picture away, and the light that
+    /// passes through gathered inside, low, as a soft crescent (in the
+    /// drop most of all). A pin of light high on the drop; the pointer's
+    /// light, and a let-go's gleam, run along the top. A tight shadow so
+    /// it reads on light pictures too.
+    fn glass(&mut self, liquid: &Liquid, alpha: f32) {
+        // Light off glass is a touch cool, light through it a touch warm.
+        const COOL: [f32; 3] = [0.93, 0.97, 1.0];
+        const WARM: [f32; 3] = [1.0, 0.98, 0.94];
+        let s = liquid.scale;
+        let (x0, y0, x1, y1) = liquid.bounds();
+        let (xs, ys) = self.span(x0, y0, x1, y1);
+        let body = liquid.drop_body();
+        let p = liquid.pull.min(1.0);
+        let glow = liquid.glow;
         for y in ys {
             for x in xs.clone() {
                 let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let under = shape(fx, fy - below);
-                let shade = (1.0 - (under / blur).clamp(0.0, 1.0)).powi(2);
-                self.blend(x, y, [0.0; 3], (0.14 + 0.04 * glow) * shade * alpha);
-                let d = shape(fx, fy);
+                let under = liquid.distance(fx, fy - 0.8 * s);
+                let shade = (1.0 - (under / (1.8 * s)).clamp(0.0, 1.0)).powi(2);
+                self.blend(x, y, [0.0; 3], 0.11 * shade * alpha);
+                let d = liquid.distance(fx, fy);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    let v = ((fy - top) / (low - top).max(1.0)).clamp(0.0, 1.0);
-                    let body = 0.24 - 0.08 * v + 0.14 * glow;
-                    self.blend(x, y, WHITE, body * cov * alpha);
-                    // The rim, brightest along the top.
-                    let rim = (1.0 - (d + 0.5).abs()).clamp(0.0, 1.0);
-                    self.blend(x, y, WHITE, (0.22 + 0.18 * glow) * (1.2 - v) * rim * alpha);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let a = cov * alpha;
+                let (_, ny) = liquid.normal(fx, fy);
+                let (up, down) = ((-ny).max(0.0), ny.max(0.0));
+                // 1 on the edge, 0 a pixel in.
+                let rim = (1.0 + d / (0.9 * s)).clamp(0.0, 1.0);
+                // Clear, a breath lighter than what is behind.
+                self.blend(x, y, WHITE, (0.11 + 0.05 * glow) * a);
+                // The lower edge bends the picture away: a thin dark line.
+                self.blend(x, y, [0.0; 3], 0.20 * down * down * rim.powi(3) * a);
+                // Light through it, gathered low inside.
+                let inside = (-((d + 0.9 * s) / (0.8 * s)).powi(2)).exp();
+                self.blend(x, y, WARM, (0.14 + 0.08 * glow) * down.sqrt() * inside * a);
+                // The sky off its top, the pointer's light and the gleam.
+                let near = (-((fx - liquid.light) / (8.0 * s)).powi(2)).exp();
+                let top = 0.42 + 0.30 * glow * near + 0.45 * liquid.gleam(fx);
+                self.blend(x, y, COOL, top.min(0.95) * up.powi(3) * rim.powf(1.2) * a);
+                // The drop: a crescent of light low in it, a pin up high.
+                if let Some(((cx, cy), r)) = body {
+                    let (dx, dy) = ((fx - cx) / r, (fy - cy) / r);
+                    let far = (dx * dx + dy * dy).sqrt();
+                    if far < 1.0 {
+                        // Water: clearer and brighter than the glass.
+                        self.blend(x, y, WHITE, 0.08 * p * (1.0 - far * far) * a);
+                        let low = (dx * liquid.lean.sin() + dy * liquid.lean.cos()).max(0.0);
+                        let crescent = (-((far - 0.6) / 0.3).powi(2)).exp() * low.sqrt();
+                        self.blend(x, y, WARM, 0.42 * p * crescent * a);
+                    }
+                    let pin = ((dx + 0.38).powi(2) + (dy + 0.42).powi(2)).sqrt() / 0.34;
+                    self.blend(x, y, WHITE, 0.9 * p * (1.0 - pin).clamp(0.0, 1.0).powf(1.5) * a);
                 }
             }
         }
@@ -1778,8 +2006,13 @@ mod tests {
         assert_eq!(shape.coverage(40.0, 0.5), 0.0);
     }
 
+    fn liquid(pull: f32, lean: f32) -> Liquid {
+        let (left, right, top, bottom) = handle_rect(300.0, 1.0);
+        Liquid { left, right, top, bottom, x: 303.0, pull, lean, light: 303.0, glow: pull, ripple: None, scale: 1.0 }
+    }
+
     #[test]
-    fn a_drop_gathers_only_right_by_the_handle_and_settles() {
+    fn water_gathers_only_right_by_the_handle_and_settles() {
         let (middle, scale) = (300.0, 1.0);
         let (left, right, _, bottom) = handle_rect(middle, scale);
         assert_eq!(right - left, HANDLE_W);
@@ -1792,14 +2025,41 @@ mod tests {
         // The drop stays on the handle, off its rounded ends.
         assert!(drop_x(middle, scale, middle + 500.0) < right);
         assert_eq!(drop_x(middle, scale, middle + 3.0), middle + 3.0);
-        // A spring gets there and stops.
+        // Springs get there and stop; the swell overshoots, like jelly.
         let mut spring = Spring::still(0.0);
-        let mut steps = 0;
-        while spring.step(10.0, 1.0 / 120.0, SWELL_SPRING) {
+        let (mut steps, mut over) = (0, false);
+        while spring.step(1.0, 1.0 / 120.0, SWELL_SPRING) {
+            over |= spring.at > 1.02;
             steps += 1;
-            assert!(steps < 240, "a spring that never settles");
+            assert!(steps < 400, "a spring that never settles");
         }
-        assert_eq!(spring.at, 10.0);
+        assert!(over);
+        assert_eq!(spring.at, 1.0);
+    }
+
+    #[test]
+    fn the_drop_hangs_from_a_neck_and_leans_toward_the_pointer() {
+        // At rest: just the sliver, nothing below it.
+        let rest = liquid(0.0, 0.0);
+        assert!(rest.drop().is_none());
+        assert!(rest.distance(303.0, rest.bottom + 1.0) > 0.0);
+        // Drawn: the drop's body is filled, and so is the neck up to the
+        // glass; beside the neck is not.
+        let drawn = liquid(1.0, 0.0);
+        let ((cx, cy), r) = drawn.drop_body().unwrap();
+        assert!(cy > drawn.bottom + 1.0 && r > 1.5);
+        assert!(drawn.distance(cx, cy) < -1.0);
+        assert!(drawn.distance(303.0, drawn.bottom + 0.8) < 0.0);
+        assert!(drawn.distance(303.0 + r + 2.5, cy) > 0.0);
+        // Round at the bottom, light from above, dark below.
+        assert!(drawn.normal(cx, cy + r).1 > 0.9);
+        // Leaning right: its body is to the right of where it hangs.
+        let leaning = liquid(1.0, 0.5);
+        assert!(leaning.drop_body().unwrap().0.0 > 304.0);
+        // A ripple dies away.
+        let mut rippling = liquid(0.0, 0.0);
+        rippling.ripple = Some((303.0, RIPPLE_LIFE.as_secs_f32(), 1.0));
+        assert_eq!(rippling.sag(306.0), 0.0);
     }
 
     /// Paints the notch at rest, with a pointer right by it, half open
@@ -1863,16 +2123,55 @@ mod tests {
                 backdrop.blur(3);
             }
             s.backdrop = Some(backdrop);
-            let near = s.layout.middle + 9.0 * scale;
-            for (name, p, pull) in [("rest", 0.0, 0.0), ("near", 0.0, 1.0), ("half", 0.5, 0.0), ("open", 1.0, 0.0)] {
+            let mid = s.layout.middle;
+            // (name, openness, pull, pointer across, lean, ripple age)
+            let states = [
+                ("rest", 0.0, 0.0, mid, 0.0, None),
+                ("near", 0.0, 0.55, mid + 4.0 * scale, 0.0, None),
+                ("drawn", 0.0, 1.0, mid + 4.0 * scale, 0.0, None),
+                ("side", 0.0, 1.0, mid + 8.0 * scale, 0.5, None),
+                ("ripple1", 0.0, 0.15, mid + 4.0 * scale, 0.0, Some(0.08)),
+                ("ripple2", 0.0, 0.0, mid + 4.0 * scale, 0.0, Some(0.25)),
+                ("half", 0.5, 0.0, mid, 0.0, None),
+                ("open", 1.0, 0.0, mid, 0.0, None),
+            ];
+            for (name, p, pull, px, lean, ripple) in states {
                 s.open = Tween::still(p);
                 s.pull = pull;
-                s.pointer_x = near;
-                s.handle =
-                    Handle { drop_x: Spring::still(drop_x(s.layout.middle, scale, near)), pull: Spring::still(pull) };
+                s.pointer_x = px;
+                s.pointer_y = s.layout.scale * 20.0;
+                let mut handle = Handle::still(drop_x(mid, scale, px));
+                handle.pull = Spring::still(pull);
+                handle.lean = Spring::still(lean);
+                handle.light = Spring::still(px);
+                handle.ripple = ripple.map(|age| Ripple {
+                    x: drop_x(mid, scale, px),
+                    start: Instant::now() - Duration::from_secs_f32(age),
+                    height: 1.0,
+                });
+                s.handle = handle;
                 s.stepped = Instant::now();
                 let mut px = vec![0u8; (w * h * 4) as usize];
                 s.paint(&mut px, Instant::now());
+                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/notch");
+                std::fs::create_dir_all(&dir).unwrap();
+                // The handle close up, over dark and over light.
+                let (cw, ch) = ((80.0 * scale) as i32, (22.0 * scale) as i32);
+                let cx0 = (mid - cw as f32 / 2.0) as i32;
+                let mut crop = Vec::new();
+                for under in [[0.11, 0.15, 0.27], [0.95, 0.95, 0.96]] {
+                    for y in 0..ch {
+                        for x in cx0..cx0 + cw {
+                            let q = &px[((y * w + x) * 4) as usize..][..4];
+                            let a = f32::from(q[3]) / 255.0;
+                            for c in [2, 1, 0] {
+                                crop.push((f32::from(q[2 - c]) + under[c] * 255.0 * (1.0 - a)).round().min(255.0) as u8);
+                            }
+                            crop.push(255);
+                        }
+                    }
+                }
+                std::fs::write(dir.join(format!("close-{name}-{scale}-{cw}x{}.raw", ch * 2)), &crop).unwrap();
                 // Over the picture, as Windows would show it.
                 for (q, b) in px.as_chunks_mut::<4>().0.iter_mut().zip(&behind) {
                     let a = f32::from(q[3]) / 255.0;
@@ -1881,8 +2180,6 @@ mod tests {
                     }
                     q[3] = 255;
                 }
-                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/notch");
-                std::fs::create_dir_all(&dir).unwrap();
                 std::fs::write(dir.join(format!("{name}-{scale}-{w}x{h}.raw")), &px).unwrap();
             }
         }
