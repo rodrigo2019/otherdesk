@@ -18,8 +18,8 @@ pub use clipboard::{ClipData, Clipboard, FileSource, Image, MemoryClipboard, Vir
 pub use desktops::{Desktop, DesktopEditor, DesktopId, Desktops, MemoryDesktops, system_desktops};
 pub use input::{Held, InputEvent, InputInjector, InputSink, MouseButton};
 pub use screen::{
-    Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, ScreenArea, Screens,
-    Viewer, bgra_to_nv12,
+    Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, Rate, ScreenArea,
+    Screens, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12, bgra_to_nv12_pair, nv12_pair_to_bgra,
     nv12_to_bgra, system_screens, video_size,
 };
 

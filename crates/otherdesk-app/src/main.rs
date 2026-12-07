@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use otherdesk_core::{
     ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, Event, Me, Node, NodeConfig, PairingCode,
-    Settings, Snapshot, Status,
+    Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec,
 };
 use rune::tok::{self, radius, space, type_};
 use rune::{
@@ -112,6 +112,7 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     ));
     page = page.child(clipboard_section(net, t, dark));
     page = page.child(screen_section(net, t, dark));
+    page = page.child(stream_section(&net.settings.stream, t, dark));
 
     let nearby: Vec<El> = net
         .computers
@@ -340,6 +341,83 @@ fn screen_section(net: &Snapshot, t: tok::Theme, dark: bool) -> El {
         );
     }
     section("screen", "Screen", t, rows, "")
+}
+
+/// How the screens of other computers are streamed to this one: asked of
+/// the other computer each time a stream starts, so a change shows at once.
+fn stream_section(stream: &StreamSettings, t: tok::Theme, dark: bool) -> El {
+    let stream = *stream;
+    let pick = move |key: String, label: &str, chosen: StreamSettings| {
+        button(&key, label, stream == chosen, t, dark, move |s, _| {
+            s.with_node(|n| n.set_settings(Settings { stream: chosen, ..n.settings() }))
+        })
+    };
+    let mut rows = Vec::new();
+
+    let quality = [
+        ("max", "Best (LAN)", StreamQuality::Max),
+        ("balanced", "Balanced", StreamQuality::Balanced),
+        ("saver", "Data saver", StreamQuality::Saver),
+    ]
+    .into_iter()
+    .map(|(key, label, quality)| pick(format!("quality/{key}"), label, StreamSettings { quality, ..stream }))
+    .collect();
+    let about = match stream.quality {
+        StreamQuality::Max => {
+            "As sharp as this screen, every pixel's own color, 60 pictures a second. For a wired network: about 50 Mbit/s while text scrolls."
+        }
+        StreamQuality::Balanced => "Sharp text with less data: about 20 Mbit/s while text scrolls.",
+        StreamQuality::Saver => {
+            "For a slow or far network (a VPN, the internet): 30 pictures a second, a few Mbit/s. Text sharpens when the screen stops changing."
+        }
+    };
+    rows.push(choices("quality", "Quality", Some(about), quality, t));
+
+    let latency = [("Lowest", 1), ("Normal", 2), ("Smoothest", 3)]
+        .into_iter()
+        .map(|(label, in_flight)| pick(format!("latency/{in_flight}"), label, StreamSettings { in_flight, ..stream }))
+        .collect();
+    let about = match stream.in_flight {
+        1 => "Each picture shows as soon as possible; motion may stutter if the network or decoder lags.",
+        2 => "One picture can wait while the next is sent.",
+        _ => "Two pictures can wait: smoothest motion, a little more delay.",
+    };
+    rows.push(choices("latency", "Delay", Some(about), latency, t));
+
+    let codec = [
+        ("auto", "Automatic", None),
+        ("h264", "H.264", Some(VideoCodec::H264)),
+        ("hevc", "HEVC", Some(VideoCodec::Hevc)),
+        ("av1", "AV1", Some(VideoCodec::Av1)),
+    ]
+    .into_iter()
+    .map(|(key, label, codec)| pick(format!("codec/{key}"), label, StreamSettings { codec, ..stream }))
+    .collect();
+    let about = match stream.codec {
+        None | Some(VideoCodec::H264) => "H.264 works everywhere and its decoder shows each picture at once.",
+        Some(VideoCodec::Hevc) => "HEVC needs less data, but its decoder holds each picture back by one.",
+        Some(VideoCodec::Av1) => "AV1 needs the least data, but encodes slower. H.264 is used where it's missing.",
+    };
+    rows.push(choices("codec", "Codec", Some(about), codec, t));
+    section("stream", "Streaming other screens here", t, rows, "")
+}
+
+/// A label, a row of buttons to choose from, and what the choice means.
+fn choices(key: &'static str, label: &'static str, about: Option<&'static str>, buttons: Vec<El>, t: tok::Theme) -> El {
+    let mut r = row().gap(space::S2).wrap();
+    for b in buttons {
+        r = r.child(b);
+    }
+    let mut c = col()
+        .key(format!("setting/{key}"))
+        .w_full()
+        .gap(space::S2)
+        .child(text(label).font(type_::LABEL).color(t.text))
+        .child(r);
+    if let Some(about) = about {
+        c = c.child(text(about).key(format!("{key}/about")).w_full().wrap().font(type_::BODY).color(t.text_secondary));
+    }
+    c
 }
 
 fn setting_row(key: &'static str, label: &'static str, t: tok::Theme, controls: Vec<El>) -> El {
