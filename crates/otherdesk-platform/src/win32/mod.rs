@@ -106,15 +106,23 @@ impl Screens for WindowsScreens {
     }
 
     fn encoder(&self, width: u32, height: u32, options: &VideoOptions) -> Result<Box<dyn Encoder>> {
+        if options.format.codec == VideoCodec::Lossless {
+            return Ok(Box::new(crate::LosslessEncoder::new(width, height)));
+        }
         Ok(Box::new(codec::MfVideoEncoder::new(width, height, options)?))
     }
 
     fn decoder(&self, format: VideoFormat) -> Result<Box<dyn Decoder>> {
+        if format.codec == VideoCodec::Lossless {
+            return Ok(Box::new(crate::LosslessDecoder::new()));
+        }
         Ok(Box::new(codec::MfVideoDecoder::new(format)?))
     }
 
     fn decoders(&self) -> Vec<VideoCodec> {
-        codec::decoders()
+        let mut codecs = codec::decoders();
+        codecs.push(VideoCodec::Lossless);
+        codecs
     }
 
     fn viewer(&self, title: &str, desktop: Option<&DesktopId>) -> Result<Arc<dyn Viewer>> {

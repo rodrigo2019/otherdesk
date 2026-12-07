@@ -58,7 +58,7 @@ commands:
   desktop D none     make desktop D a normal desktop again
   desktop D remove   remove desktop D
   screen on|off      let paired computers see this one's screen
-  quality Q          how other screens stream here: best (wired LAN), balanced or saver
+  quality Q          how other screens stream here: best (wired LAN), balanced, saver or lossless
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
   settings           show the settings
@@ -203,12 +203,14 @@ fn settings(node: &Node) {
         StreamQuality::Max => "best",
         StreamQuality::Balanced => "balanced",
         StreamQuality::Saver => "saver",
+        StreamQuality::Lossless => "lossless",
     };
     let codec = match s.stream.codec {
         None => "auto",
         Some(VideoCodec::H264) => "h264",
         Some(VideoCodec::Hevc) => "hevc",
         Some(VideoCodec::Av1) => "av1",
+        Some(VideoCodec::Lossless) => "lossless",
     };
     println!("streaming here: quality {quality}, delay {}, codec {codec}", s.stream.in_flight);
 }
@@ -219,12 +221,13 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("quality", "best" | "max" | "lan") => stream.quality = StreamQuality::Max,
         ("quality", "balanced") => stream.quality = StreamQuality::Balanced,
         ("quality", "saver") => stream.quality = StreamQuality::Saver,
+        ("quality", "lossless") => stream.quality = StreamQuality::Lossless,
         ("delay", "1" | "2" | "3") => stream.in_flight = value.parse()?,
         ("codec", "auto") => stream.codec = None,
         ("codec", "h264") => stream.codec = Some(VideoCodec::H264),
         ("codec", "hevc") => stream.codec = Some(VideoCodec::Hevc),
         ("codec", "av1") => stream.codec = Some(VideoCodec::Av1),
-        ("quality", _) => bail!("expected `quality best`, `quality balanced` or `quality saver`"),
+        ("quality", _) => bail!("expected `quality best`, `balanced`, `saver` or `lossless`"),
         ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
         _ => bail!("expected `codec auto`, `codec h264`, `codec hevc` or `codec av1`"),
     }

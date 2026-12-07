@@ -287,7 +287,7 @@ fn spans(len: usize, out: usize) -> Vec<(usize, usize)> {
 }
 
 /// How many threads the color conversions split a picture between.
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16))
 }
@@ -391,6 +391,138 @@ impl<'a> Scaler<'a> {
             *o = acc.map(|v| ((v + (1 << 19)) >> 20) as i32);
         }
     }
+}
+
+/// How each of `out` pixels is made from 2 × `support` of `len` source
+/// pixels around it when a picture is made bigger: `kernel` gives the
+/// weight of a pixel at a distance, the sum of each one's is [`ONE`].
+struct Spread {
+    taps: usize,
+    index: Vec<usize>,
+    weights: Vec<i32>,
+}
+
+impl Spread {
+    fn new(len: usize, out: usize, support: usize, kernel: fn(f64) -> f64) -> Self {
+        let taps = 2 * support;
+        let (mut index, mut weights) = (Vec::with_capacity(out * taps), Vec::with_capacity(out * taps));
+        for i in 0..out {
+            // The centre of output pixel `i`, in source pixels.
+            let c = (i as f64 + 0.5) * len as f64 / out as f64 - 0.5;
+            let first = c.floor() as isize - (support as isize - 1);
+            let ws: Vec<f64> = (0..taps).map(|k| kernel(c - (first + k as isize) as f64)).collect();
+            let sum: f64 = ws.iter().sum();
+            let mut fixed: Vec<i32> = ws.iter().map(|w| (w / sum * f64::from(ONE)).round() as i32).collect();
+            // Rounding may leave the sum a little off: the biggest takes it.
+            let big = (0..taps).max_by(|&a, &b| ws[a].total_cmp(&ws[b])).unwrap_or(0);
+            fixed[big] += ONE as i32 - fixed.iter().sum::<i32>();
+            for k in 0..taps {
+                index.push((first + k as isize).clamp(0, len as isize - 1) as usize);
+            }
+            weights.extend(fixed);
+        }
+        Spread { taps, index, weights }
+    }
+
+    fn at(&self, i: usize) -> impl Iterator<Item = (usize, i32)> + '_ {
+        let r = i * self.taps..(i + 1) * self.taps;
+        self.index[r.clone()].iter().copied().zip(self.weights[r].iter().copied())
+    }
+}
+
+/// Catmull-Rom: sharp edges with little ringing, the usual choice for
+/// text made bigger.
+pub(crate) fn catmull_rom(t: f64) -> f64 {
+    let t = t.abs();
+    if t < 1.0 {
+        1.5 * t * t * t - 2.5 * t * t + 1.0
+    } else if t < 2.0 {
+        -0.5 * t * t * t + 2.5 * t * t - 4.0 * t + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// `frame` made `width` by `height`: by area where it shrinks (see
+/// [`Taps`]), with `kernel` over 2 × `support` pixels where it grows.
+pub(crate) fn resize_with(frame: &Frame, width: u32, height: u32, support: usize, kernel: fn(f64) -> f64) -> Frame {
+    let (w, h) = (width as usize, height as usize);
+    let (sw, sh) = (frame.width as usize, frame.height as usize);
+    let mut out = Frame::new(width, height);
+    if w == 0 || h == 0 || sw == 0 || sh == 0 {
+        return out;
+    }
+    let rows = h.div_ceil(threads()).max(1);
+    if w <= sw && h <= sh {
+        let scaler = Scaler::new(frame, w, h);
+        std::thread::scope(|scope| {
+            for (part, band) in out.bgra.chunks_mut(w * 4 * rows).enumerate() {
+                let scaler = &scaler;
+                scope.spawn(move || {
+                    let (mut sums, mut rgb) = (Vec::new(), vec![[0; 3]; w]);
+                    for (i, row) in band.chunks_exact_mut(w * 4).enumerate() {
+                        scaler.row(part * rows + i, &mut sums, &mut rgb);
+                        for (o, [r, g, b]) in row.as_chunks_mut::<4>().0.iter_mut().zip(&rgb) {
+                            *o = [*b as u8, *g as u8, *r as u8, 255];
+                        }
+                    }
+                });
+            }
+        });
+        return out;
+    }
+    let (xs, ys) = (Spread::new(sw, w, support, kernel), Spread::new(sh, h, support, kernel));
+    std::thread::scope(|scope| {
+        for (part, band) in out.bgra.chunks_mut(w * 4 * rows).enumerate() {
+            let (xs, ys) = (&xs, &ys);
+            scope.spawn(move || {
+                let mut column = vec![[0i32; 3]; sw];
+                for (i, row) in band.chunks_exact_mut(w * 4).enumerate() {
+                    // Down the columns first, then across.
+                    column.fill([0; 3]);
+                    for (sy, wy) in ys.at(part * rows + i) {
+                        let src = &frame.bgra[sy * sw * 4..(sy + 1) * sw * 4];
+                        for (c, p) in column.iter_mut().zip(src.as_chunks::<4>().0) {
+                            c[0] += i32::from(p[2]) * wy;
+                            c[1] += i32::from(p[1]) * wy;
+                            c[2] += i32::from(p[0]) * wy;
+                        }
+                    }
+                    for (x, o) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let mut acc = [0i64; 3];
+                        for (sx, wx) in xs.at(x) {
+                            for (a, v) in acc.iter_mut().zip(column[sx]) {
+                                *a += i64::from(v) * i64::from(wx);
+                            }
+                        }
+                        let [r, g, b] = acc.map(|v| ((v + (1 << 23)) >> 24).clamp(0, 255) as u8);
+                        *o = [b, g, r, 255];
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// `frame` made `width` by `height`, as sharp as it can be: by area where
+/// it shrinks, Catmull-Rom where it grows.
+pub fn resize(frame: &Frame, width: u32, height: u32) -> Frame {
+    resize_with(frame, width, height, 2, catmull_rom)
+}
+
+/// `frame` made as big as fits in `screen` keeping its shape, when it is
+/// smaller: done here, with a sharp filter, rather than left to the
+/// window, which would blur text it stretches. Bigger frames stay as they
+/// are.
+pub fn enlarge_to_fit(frame: Frame, screen: (u32, u32)) -> Frame {
+    let (w, h) = (f64::from(frame.width), f64::from(frame.height));
+    let scale = (f64::from(screen.0) / w).min(f64::from(screen.1) / h);
+    let (fw, fh) = ((w * scale).round() as u32, (h * scale).round() as u32);
+    if !scale.is_finite() || fw <= frame.width || fh <= frame.height {
+        return frame;
+    }
+    resize(&frame, fw, fh)
 }
 
 // BT.709 in limited range, the usual for HD video, in 8.8 fixed point.
@@ -841,6 +973,28 @@ mod tests {
         let grey = |x: usize| back.bgra[x * 4 + 1];
         assert!(grey(0) < 5 && grey(2) > 250 && grey(3) > 250, "{:?}", &back.bgra[..16]);
         assert!((155..185).contains(&grey(1)), "{:?}", &back.bgra[..16]);
+    }
+
+    #[test]
+    fn a_smaller_picture_is_enlarged_to_fit_the_screen() {
+        // Columns alternating dark and light, half again as big: the
+        // shape kept, nothing beyond the two colors' range, both still
+        // there (no blur to a flat grey).
+        let mut frame = Frame::filled(64, 36, [40, 40, 40, 255]);
+        for p in frame.bgra.as_chunks_mut::<4>().0.iter_mut().skip(1).step_by(2) {
+            *p = [200, 200, 200, 255];
+        }
+        let big = enlarge_to_fit(frame.clone(), (96, 60));
+        assert_eq!((big.width, big.height), (96, 54));
+        let row: Vec<u8> = big.bgra[..96 * 4].chunks(4).map(|p| p[1]).collect();
+        assert!(row.iter().all(|&v| (20..=220).contains(&v)), "{row:?}");
+        assert!(row.iter().any(|&v| v < 60) && row.iter().any(|&v| v > 180), "{row:?}");
+
+        // A flat picture stays flat; one as big as the screen stays.
+        let flat = enlarge_to_fit(Frame::filled(10, 10, [9, 99, 199, 255]), (30, 40));
+        assert_eq!(flat, Frame::filled(30, 30, [9, 99, 199, 255]));
+        assert_eq!(enlarge_to_fit(frame.clone(), (64, 36)), frame);
+        assert_eq!(enlarge_to_fit(frame.clone(), (32, 18)), frame);
     }
 
     #[test]

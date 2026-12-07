@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use otherdesk_platform::{
     Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, PointerShape, Rate, ScreenArea, Screens,
-    VideoCodec, VideoFormat, VideoOptions, Viewer, video_size,
+    VideoCodec, VideoFormat, VideoOptions, Viewer, enlarge_to_fit, video_size,
 };
 use otherdesk_proto::{
     Message, PROTOCOL_VERSION, ScreenUpdate, StreamQuality, read_message, read_update, write_message, write_update,
@@ -66,6 +66,16 @@ pub(crate) struct Request {
 /// How a quality is made: the video settings to try, best first (the
 /// next if this computer can't make one), and the most pictures a second.
 fn video_for(quality: StreamQuality, codecs: &[VideoCodec]) -> (Vec<VideoOptions>, u32) {
+    let mut options = Vec::new();
+    if quality == StreamQuality::Lossless && codecs.contains(&VideoCodec::Lossless) {
+        // Every pixel exactly: about 280 Mbit/s while a 1920×1200 screen
+        // of text scrolls, a few KB a word typed. Where the watcher can't
+        // decode it, as sharp as video gets.
+        options.push(VideoOptions {
+            format: VideoFormat { codec: VideoCodec::Lossless, full_chroma: true },
+            ..VideoOptions::default()
+        });
+    }
     // Every pixel's own color: text drawn with ClearType has colored
     // edges a pixel wide, which half-resolution color (4:2:0) smears.
     // Measured on a 2880×1800 screen of text sent at 1728×1080, 4:2:0
@@ -75,12 +85,11 @@ fn video_for(quality: StreamQuality, codecs: &[VideoCodec]) -> (Vec<VideoOptions
     let (qp, still_qp, fps) = match quality {
         // About 50 Mbit/s while text scrolls; a still screen within
         // 51 dB of the original, which looks the same.
-        StreamQuality::Max => (18, 4, 60),
+        StreamQuality::Max | StreamQuality::Lossless => (18, 4, 60),
         StreamQuality::Balanced => (24, 10, 60),
         StreamQuality::Saver => (30, 16, 30),
     };
-    let mut options = Vec::new();
-    let mut codecs: Vec<VideoCodec> = codecs.to_vec();
+    let mut codecs: Vec<VideoCodec> = codecs.iter().copied().filter(|&c| c != VideoCodec::Lossless).collect();
     if !codecs.contains(&VideoCodec::H264) {
         codecs.push(VideoCodec::H264);
     }
@@ -601,6 +610,12 @@ fn watch(
                             viewer.status("");
                             showing = true;
                         }
+                        // A picture smaller than this screen is made to
+                        // fit here, sharper than the window would.
+                        let frame = match viewer.screen_size() {
+                            Some(screen) => enlarge_to_fit(frame, screen),
+                            None => frame,
+                        };
                         viewer.show(frame);
                     }
                     Ok(None) => {}
@@ -950,6 +965,11 @@ mod tests {
             assert!(options.iter().all(|o| o.still_qp <= 20));
             assert!(fps >= 30);
         }
+        let (options, _) = video_for(StreamQuality::Lossless, &[VideoCodec::H264, VideoCodec::Lossless]);
+        assert_eq!(options[0].format.codec, VideoCodec::Lossless);
+        assert_eq!(options[1..], video_for(StreamQuality::Max, &[VideoCodec::H264]).0);
+        // A watcher that can't decode it gets the sharpest video instead.
+        assert_eq!(video_for(StreamQuality::Lossless, &[]).0, video_for(StreamQuality::Max, &[]).0);
         let qp = |q| match video_for(q, &[]).0[0].rate {
             Rate::Quality { qp } => qp,
             Rate::Bitrate(_) => panic!("a fixed bitrate"),

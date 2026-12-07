@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -112,6 +112,10 @@ pub enum StreamQuality {
     /// For slow or far networks (a VPN, the internet): 30 pictures a
     /// second and coarser still (a few Mbit/s while text scrolls).
     Saver,
+    /// Every pixel exactly as on the other screen, moving or still, for a
+    /// gigabit network: hundreds of Mbit/s while a whole screen scrolls.
+    /// Falls back to [`StreamQuality::Max`] where it can't be had.
+    Lossless,
 }
 
 /// A video codec.
@@ -120,6 +124,9 @@ pub enum VideoCodec {
     H264,
     Hevc,
     Av1,
+    /// Every pixel exactly as it is: the parts of the screen that changed,
+    /// compressed without loss.
+    Lossless,
 }
 
 impl VideoCodec {
@@ -128,6 +135,7 @@ impl VideoCodec {
             VideoCodec::H264 => 1,
             VideoCodec::Hevc => 2,
             VideoCodec::Av1 => 3,
+            VideoCodec::Lossless => 4,
         }
     }
 
@@ -136,6 +144,7 @@ impl VideoCodec {
             1 => VideoCodec::H264,
             2 => VideoCodec::Hevc,
             3 => VideoCodec::Av1,
+            4 => VideoCodec::Lossless,
             _ => return None,
         })
     }
@@ -578,6 +587,13 @@ mod tests {
                 keyframe: false,
                 format: VideoFormat { codec: VideoCodec::Av1, full_chroma: true },
                 data: vec![],
+            },
+            ScreenUpdate::Video {
+                width: 64,
+                height: 64,
+                keyframe: true,
+                format: VideoFormat { codec: VideoCodec::Lossless, full_chroma: true },
+                data: vec![1, 0, 1, 0, 1, 0x80],
             },
             ScreenUpdate::Status("a tela estÃ¡ bloqueada".into()),
             ScreenUpdate::Idle,
