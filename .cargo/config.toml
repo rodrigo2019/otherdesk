@@ -1,0 +1,4 @@
+# Build the C runtime into the executable, so Otherdesk runs on Windows PCs
+# without the Visual C++ redistributable installed.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -11,6 +11,9 @@
 //! ```
 
 #![forbid(unsafe_code)]
+// No console window next to the app in release builds; debug builds keep it
+// for logs and the headless tooling.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
