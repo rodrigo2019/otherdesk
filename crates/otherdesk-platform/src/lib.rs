@@ -21,8 +21,8 @@ pub use input::{Held, InputEvent, InputInjector, InputSink, MouseButton};
 pub use lossless::{LosslessDecoder, LosslessEncoder};
 pub use screen::{
     Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, Rate, ScreenArea,
-    Screens, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12, bgra_to_nv12_pair, enlarge_to_fit,
-    nv12_pair_to_bgra, nv12_to_bgra, resize, system_screens, video_size,
+    Screens, ThumbnailSink, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12, bgra_to_nv12_pair,
+    enlarge_to_fit, fit, nv12_pair_to_bgra, nv12_to_bgra, resize, system_screens, video_size,
 };
 
 pub type Result<T> = std::result::Result<T, PlatformError>;

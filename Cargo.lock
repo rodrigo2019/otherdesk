@@ -2753,6 +2753,7 @@ name = "otherdesk-app"
 version = "0.1.0"
 dependencies = [
  "otherdesk-core",
+ "png",
  "rune",
  "winresource",
 ]

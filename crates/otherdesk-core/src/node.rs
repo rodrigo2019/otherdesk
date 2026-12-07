@@ -825,7 +825,8 @@ fn read_loop(
             | Message::ScreenError(_)
             | Message::Keyframe
             | Message::Shown
-            | Message::ShowMonitor(_) => {}
+            | Message::ShowMonitor(_)
+            | Message::Thumbnails(_) => {}
         }
     }
 }
