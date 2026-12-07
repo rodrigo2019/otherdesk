@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::io::BufRead;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use otherdesk_core::{Computer, DeviceId, Event, Node, NodeConfig, Status};
+use otherdesk_core::{Computer, DeviceId, Event, Node, NodeConfig, Settings, Status, human_bytes};
 
 #[derive(Parser)]
 #[command(name = "otherdesk", version, about = "Turn a virtual desktop into another computer")]
@@ -28,6 +29,13 @@ enum Command {
         /// Name to show other computers (default: this computer's name).
         #[arg(long)]
         name: Option<String>,
+        /// Don't share this computer's clipboard.
+        #[arg(long)]
+        no_clipboard: bool,
+        /// Reachable only from this computer, without discovery: for trying
+        /// two copies side by side (`connect 127.0.0.1:PORT`).
+        #[arg(long, hide = true)]
+        local: bool,
     },
 }
 
@@ -39,23 +47,29 @@ commands:
   reject N           decline or cancel pairing with N
   unpair N           forget computer N
   connect IP:PORT    pair with a computer discovery can't see
+  files on|off       share copied files and folders, or only text and images
+  limit SIZE|none    largest copy of files to send or accept, like 500MB or 2GB
+  settings           show the settings
   quit";
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Run { port, name } => run(port, name),
+        Command::Run { port, name, no_clipboard, local } => run(port, name, no_clipboard, local),
     }
 }
 
-fn run(port: Option<u16>, name: Option<String>) -> Result<()> {
-    let mut config = NodeConfig { port, ..NodeConfig::default() };
+fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool) -> Result<()> {
+    let mut config = NodeConfig { port, local_only: local, ..NodeConfig::default() };
     if let Some(name) = name {
         config.name = name;
+    }
+    if no_clipboard {
+        config.clipboard = None;
     }
     let home = config.home.clone();
 
     let node_slot: Arc<OnceLock<Node>> = Arc::new(OnceLock::new());
-    let last: Arc<Mutex<HashMap<DeviceId, Computer>>> = Arc::default();
+    let last: Arc<Mutex<Seen>> = Arc::default();
     let notify = {
         let node_slot = node_slot.clone();
         move |event: Event| {
@@ -77,6 +91,9 @@ fn run(port: Option<u16>, name: Option<String>) -> Result<()> {
         println!("  address {}", SocketAddr::new(*ip, me.port));
     }
     println!("  data in {}", home.display());
+    if !me.clipboard {
+        println!("  clipboard not shared");
+    }
     println!("type `help` for commands");
 
     for line in std::io::stdin().lock().lines() {
@@ -99,6 +116,20 @@ fn run(port: Option<u16>, name: Option<String>) -> Result<()> {
             (Some("connect"), Some(addr)) => {
                 addr.parse().map(|a| node.pair_address(a)).context("expected IP:PORT, like 192.168.0.12:47480")
             }
+            (Some("files"), Some(on)) => match on {
+                "on" | "off" => {
+                    let new = Settings { share_files: on == "on", ..node.settings() };
+                    node.set_settings(new).map(|()| settings(&node)).map_err(Into::into)
+                }
+                _ => Err(anyhow::anyhow!("expected `files on` or `files off`")),
+            },
+            (Some("limit"), Some(size)) => parse_size(size)
+                .and_then(|max| Ok(node.set_settings(Settings { max_files_bytes: max, ..node.settings() })?))
+                .map(|()| settings(&node)),
+            (Some("settings"), _) => {
+                settings(&node);
+                Ok(())
+            }
             (Some("quit"), _) => break,
             _ => Err(anyhow::anyhow!("unknown command; type `help`")),
         };
@@ -108,6 +139,32 @@ fn run(port: Option<u16>, name: Option<String>) -> Result<()> {
     }
     node.shutdown();
     Ok(())
+}
+
+fn settings(node: &Node) {
+    let s = node.settings();
+    println!("files: {}", if s.share_files { "on" } else { "off" });
+    println!("limit: {}", s.max_files_bytes.map_or("none".into(), human_bytes));
+}
+
+/// "500MB", "2 GB", "none".
+fn parse_size(s: &str) -> Result<Option<u64>> {
+    let s = s.trim().to_ascii_uppercase();
+    if s == "NONE" {
+        return Ok(None);
+    }
+    let split = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let num: f64 = num.parse().context("expected a size like 500MB or 2GB, or `none`")?;
+    let unit = match unit.trim() {
+        "" | "B" => 1u64,
+        "KB" | "K" => 1 << 10,
+        "MB" | "M" => 1 << 20,
+        "GB" | "G" => 1 << 30,
+        "TB" | "T" => 1 << 40,
+        _ => bail!("unknown unit; use KB, MB, GB or TB"),
+    };
+    Ok(Some((num * unit as f64) as u64))
 }
 
 fn list(node: &Node) {
@@ -151,19 +208,39 @@ fn addrs(c: &Computer) -> String {
     c.addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
 }
 
-/// Prints a line for each computer whose status changed since last time.
-fn report_changes(node: &Node, last: &Mutex<HashMap<DeviceId, Computer>>) {
-    let now: HashMap<DeviceId, Computer> = node.snapshot().computers.into_iter().map(|c| (c.id, c)).collect();
-    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+/// What `report_changes` printed last.
+#[derive(Default)]
+struct Seen {
+    computers: HashMap<DeviceId, Computer>,
+    clipboard_at: Option<Instant>,
+}
+
+/// Prints a line for each computer whose status changed since last time, and
+/// for each copy shared.
+fn report_changes(node: &Node, seen: &Mutex<Seen>) {
+    let snapshot = node.snapshot();
+    let now: HashMap<DeviceId, Computer> = snapshot.computers.into_iter().map(|c| (c.id, c)).collect();
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     for (id, c) in &now {
-        if last.get(id).map(|old| old.status) != Some(c.status) {
+        if seen.computers.get(id).map(|old| old.status) != Some(c.status) {
             println!("{}: {}", c.name, describe(c));
         }
     }
-    for (id, old) in last.iter() {
+    for (id, old) in seen.computers.iter() {
         if !now.contains_key(id) {
             println!("{}: gone", old.name);
         }
     }
-    *last = now;
+    seen.computers = now;
+    if let Some(clip) = snapshot.clipboard
+        && seen.clipboard_at != Some(clip.at)
+    {
+        seen.clipboard_at = Some(clip.at);
+        match (clip.from, clip.refused) {
+            (Some(from), None) => println!("clipboard: {} from {from}", clip.what),
+            (None, None) => println!("clipboard: sent {} to {}", clip.what, clip.to.join(", ")),
+            (Some(from), Some(why)) => println!("clipboard: did not paste {} from {from}: {why}", clip.what),
+            (None, Some(why)) => println!("clipboard: did not send {}: {why}", clip.what),
+        }
+    }
 }

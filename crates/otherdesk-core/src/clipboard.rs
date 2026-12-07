@@ -1,0 +1,353 @@
+//! Keeping this computer's clipboard in step with paired computers': noticing
+//! what the user copies here, and putting what was copied there on ours.
+
+use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use otherdesk_platform::{ClipData, Clipboard, FileSource, Image};
+use otherdesk_proto::ClipboardContent;
+
+use crate::files;
+use crate::settings::Settings;
+
+/// What was copied, described for people.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copied {
+    Text {
+        chars: usize,
+    },
+    Image {
+        width: u32,
+        height: u32,
+    },
+    /// Files and folders: how many files in all, and their total size.
+    Files {
+        files: usize,
+        bytes: u64,
+    },
+}
+
+impl std::fmt::Display for Copied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Copied::Text { chars: 1 } => write!(f, "1 character of text"),
+            Copied::Text { chars } => write!(f, "{chars} characters of text"),
+            Copied::Image { width, height } => write!(f, "a {width}×{height} image"),
+            Copied::Files { files: 1, bytes } => write!(f, "1 file ({})", human_bytes(bytes)),
+            Copied::Files { files, bytes } => write!(f, "{files} files ({})", human_bytes(bytes)),
+        }
+    }
+}
+
+impl Copied {
+    pub(crate) fn of(content: &ClipboardContent) -> Copied {
+        match content {
+            ClipboardContent::Text(t) => Copied::Text { chars: t.chars().count() },
+            ClipboardContent::Image { width, height, .. } => Copied::Image { width: *width, height: *height },
+            ClipboardContent::Files { entries, .. } => Copied::Files {
+                files: entries.iter().filter(|e| !e.dir).count(),
+                bytes: entries.iter().map(|e| e.size).sum(),
+            },
+        }
+    }
+}
+
+/// "4.3 GB", "120 KB": sizes as Windows shows them.
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    match unit {
+        0 => format!("{bytes} bytes"),
+        _ if size < 10.0 => format!("{size:.1} {}", UNITS[unit]),
+        _ => format!("{size:.0} {}", UNITS[unit]),
+    }
+}
+
+/// How many offers of copied files stay valid: pasting the files copied
+/// a moment ago keeps working after copying something else.
+const KEEP_OFFERS: usize = 8;
+
+/// Largest image we decode from another computer: 32768×32768 would be 4 GiB.
+const MAX_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+
+/// What came of a new copy.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Polled {
+    Share(ClipboardContent),
+    /// Not shared, and why (too large, say).
+    Refused {
+        what: Copied,
+        why: String,
+    },
+}
+
+pub(crate) struct SharedClipboard {
+    board: Mutex<Board>,
+    /// Files copied here that other computers may fetch, newest last.
+    offers: Mutex<VecDeque<(u64, Vec<PathBuf>)>>,
+    next_offer: AtomicU64,
+}
+
+struct Board {
+    clipboard: Box<dyn Clipboard>,
+    /// The change count when we last looked.
+    seen: u64,
+    /// Hash of what we last sent or received, so the same content isn't
+    /// sent again (or back) when an app puts it on the clipboard once more.
+    last: Option<u64>,
+}
+
+impl SharedClipboard {
+    pub fn new(mut clipboard: Box<dyn Clipboard>) -> Self {
+        // Whatever is on the clipboard already was copied before we started:
+        // only what is copied from now on is shared.
+        let seen = clipboard.change_count().unwrap_or(0);
+        // Offer numbers start somewhere new each run, so another computer
+        // can't fetch a file from an earlier run's offer by mistake.
+        let start =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) << 16;
+        SharedClipboard {
+            board: Mutex::new(Board { clipboard, seen, last: None }),
+            offers: Mutex::new(VecDeque::new()),
+            next_offer: AtomicU64::new(start),
+        }
+    }
+
+    /// Called a few times a second. Returns what the user copied since the
+    /// last call, if anything new; with `share` false, only notes that it
+    /// was seen (nobody is connected to send it to).
+    pub fn poll(&self, share: bool, settings: &Settings) -> Option<Polled> {
+        let mut b = self.lock();
+        let count = b.clipboard.change_count().ok()?;
+        if count == b.seen {
+            return None;
+        }
+        if !share {
+            b.seen = count;
+            return None;
+        }
+        // On an error (another app has the clipboard open) leave `seen` as is
+        // and try again next time.
+        let data = b.clipboard.read().ok()?;
+        b.seen = count;
+        let data = data?;
+        if matches!(data, ClipData::Files(_)) && !settings.share_files {
+            return None;
+        }
+        let hash = hash_of(&data);
+        if b.last == Some(hash) {
+            return None;
+        }
+        b.last = Some(hash);
+        drop(b);
+        match self.to_content(data, settings) {
+            Ok(polled) => Some(polled),
+            Err(e) => {
+                eprintln!("otherdesk: could not prepare the clipboard to share: {e}");
+                None
+            }
+        }
+    }
+
+    /// Puts what another computer copied on this one's clipboard. Files
+    /// are read from `source(offer)` when they are pasted.
+    pub fn apply(
+        &self,
+        content: ClipboardContent,
+        source: impl FnOnce(u64) -> Arc<dyn FileSource>,
+    ) -> Result<(), String> {
+        let mut b = self.lock();
+        let hash = match content {
+            ClipboardContent::Files { offer, entries } => {
+                let files = files::to_virtual(&entries);
+                b.clipboard.write_files(files, source(offer)).map_err(|e| e.to_string())?;
+                None
+            }
+            other => {
+                drop(b);
+                let data = from_content(other)?;
+                b = self.lock();
+                b.clipboard.write(&data).map_err(|e| e.to_string())?;
+                Some(hash_of(&data))
+            }
+        };
+        // Our own write changed the count; don't take it for the user copying.
+        if let Ok(count) = b.clipboard.change_count() {
+            b.seen = count;
+        }
+        b.last = hash;
+        Ok(())
+    }
+
+    /// File `index` of an offer, if it is still offered.
+    pub fn offered(&self, offer: u64, index: u32) -> Option<PathBuf> {
+        let offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, paths) = offers.iter().find(|(id, _)| *id == offer)?;
+        paths.get(index as usize).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn latest_offer(&self) -> Option<u64> {
+        self.offers.lock().unwrap().back().map(|(id, _)| *id)
+    }
+
+    fn to_content(&self, data: ClipData, settings: &Settings) -> Result<Polled, String> {
+        match data {
+            ClipData::Text(t) => Ok(Polled::Share(ClipboardContent::Text(t))),
+            ClipData::Image(img) => {
+                let png = encode_png(&img).map_err(|e| e.to_string())?;
+                Ok(Polled::Share(ClipboardContent::Image { width: img.width, height: img.height, png }))
+            }
+            ClipData::Files(roots) => {
+                let listing = files::list(&roots)?;
+                if let Some(why) = settings.refuse_files(listing.bytes()) {
+                    let what = Copied::Files {
+                        files: listing.entries.iter().filter(|e| !e.dir).count(),
+                        bytes: listing.bytes(),
+                    };
+                    return Ok(Polled::Refused { what, why });
+                }
+                let offer = self.next_offer.fetch_add(1, Ordering::SeqCst);
+                let mut offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
+                offers.push_back((offer, listing.paths));
+                while offers.len() > KEEP_OFFERS {
+                    offers.pop_front();
+                }
+                Ok(Polled::Share(ClipboardContent::Files { offer, entries: listing.entries }))
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Board> {
+        self.board.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn hash_of(data: &ClipData) -> u64 {
+    let mut h = DefaultHasher::new();
+    data.hash(&mut h);
+    h.finish()
+}
+
+fn from_content(content: ClipboardContent) -> Result<ClipData, String> {
+    match content {
+        ClipboardContent::Text(t) => Ok(ClipData::Text(t)),
+        ClipboardContent::Image { png, .. } => decode_png(&png).map(ClipData::Image),
+        ClipboardContent::Files { .. } => Err("files are put on the clipboard with write_files".into()),
+    }
+}
+
+fn encode_png(img: &Image) -> Result<Vec<u8>, png::EncodingError> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, img.width, img.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    // Screenshots compress well even at the fast setting, and copying
+    // shouldn't stall on a big one.
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&img.rgba)?;
+    writer.finish()?;
+    Ok(out)
+}
+
+fn decode_png(bytes: &[u8]) -> Result<Image, String> {
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: MAX_IMAGE_BYTES });
+    // Whatever the PNG holds (palette, grey, 16-bit), turn it into 8-bit colour.
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let size = reader.output_buffer_size().ok_or("the image is too large")?;
+    let mut buf = vec![0; size];
+    let frame = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    buf.truncate(frame.buffer_size());
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => buf.as_chunks::<2>().0.iter().flat_map(|&[g, a]| [g, g, g, a]).collect(),
+        png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return Err("unexpected palette image".into()),
+    };
+    Ok(Image { width: frame.width, height: frame.height, rgba })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otherdesk_platform::MemoryClipboard;
+
+    fn image() -> Image {
+        let rgba = (0..6u8).flat_map(|i| [i * 40, 255 - i * 40, i, if i == 2 { 0 } else { 255 }]).collect();
+        Image { width: 3, height: 2, rgba }
+    }
+
+    #[test]
+    fn images_survive_png() {
+        let img = image();
+        assert_eq!(decode_png(&encode_png(&img).unwrap()).unwrap(), img);
+    }
+
+    #[test]
+    fn only_new_copies_are_shared_and_received_ones_are_not_sent_back() {
+        let on = Settings::default();
+        let user = MemoryClipboard::new();
+        user.set(ClipData::Text("copied before Otherdesk started".into()));
+        let shared = SharedClipboard::new(Box::new(user.clone()));
+        assert_eq!(shared.poll(true, &on), None);
+
+        user.set(ClipData::Text("hello".into()));
+        assert_eq!(shared.poll(true, &on), Some(Polled::Share(ClipboardContent::Text("hello".into()))));
+        assert_eq!(shared.poll(true, &on), None);
+
+        // An app putting the same text back is not a new copy.
+        user.set(ClipData::Text("hello".into()));
+        assert_eq!(shared.poll(true, &on), None);
+
+        // What arrives lands on the clipboard and isn't echoed.
+        let png = encode_png(&image()).unwrap();
+        shared.apply(ClipboardContent::Image { width: 3, height: 2, png }, |_| unreachable!()).unwrap();
+        assert_eq!(user.get(), Some(ClipData::Image(image())));
+        assert_eq!(shared.poll(true, &on), None);
+
+        // Copies made while nobody is connected are not sent later.
+        user.set(ClipData::Text("while alone".into()));
+        assert_eq!(shared.poll(false, &on), None);
+        assert_eq!(shared.poll(true, &on), None);
+    }
+
+    #[test]
+    fn files_follow_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, [0u8; 2000]).unwrap();
+        let user = MemoryClipboard::new();
+        let shared = SharedClipboard::new(Box::new(user.clone()));
+
+        let off = Settings { share_files: false, ..Settings::default() };
+        user.set(ClipData::Files(vec![file.clone()]));
+        assert_eq!(shared.poll(true, &off), None);
+        assert_eq!(shared.latest_offer(), None);
+
+        let small = Settings { share_files: true, max_files_bytes: Some(1000) };
+        user.set(ClipData::Files(vec![dir.path().to_owned()]));
+        match shared.poll(true, &small) {
+            Some(Polled::Refused { what: Copied::Files { files: 1, bytes: 2000 }, why }) => {
+                assert!(why.contains("limit"))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(shared.latest_offer(), None, "nothing offered");
+
+        user.set(ClipData::Files(vec![file]));
+        assert!(matches!(shared.poll(true, &Settings::default()), Some(Polled::Share(ClipboardContent::Files { .. }))));
+        assert!(shared.latest_offer().is_some());
+    }
+}

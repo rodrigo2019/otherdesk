@@ -17,12 +17,15 @@
 
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use otherdesk_core::{Computer, DeviceId, Event, Me, Node, NodeConfig, PairingCode, Snapshot, Status};
+use otherdesk_core::{
+    ClipboardActivity, Computer, Copied, DeviceId, Event, Me, Node, NodeConfig, PairingCode, Settings, Snapshot, Status,
+};
 use rune::tok::{self, radius, space, type_};
 use rune::{
-    App, AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem,
-    TraySpec, Tx, col, el, row, text,
+    App, AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    Tx, col, el, row, text,
 };
 
 #[derive(Default)]
@@ -53,25 +56,16 @@ const CODE_STYLE: TextStyle = TextStyle::new(30.0, 600.0);
 fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
     let dark = cx.system_dark();
     let t = tok::theme(dark);
-    let mut page = col()
-        .key("window")
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .px(space::S6)
-        .py(space::S6)
-        .gap(space::S6)
-        .child(
-            col()
-                .key("header")
-                .gap(space::S1)
-                .child(text("Otherdesk").key("title").font(type_::TITLE).color(t.text))
-                .child(text("Turn a virtual desktop into another computer.").font(type_::BODY).color(t.text_secondary)),
-        );
+    let mut page = col().key("window").w_full().h_full().fill(t.bg).px(space::S6).py(space::S6).gap(space::S6).child(
+        col()
+            .key("header")
+            .gap(space::S1)
+            .child(text("Otherdesk").key("title").font(type_::TITLE).color(t.text))
+            .child(text("Turn a virtual desktop into another computer.").font(type_::BODY).color(t.text_secondary)),
+    );
     if let Some(error) = &s.error {
-        page = page.child(
-            text(error.clone()).key("error").w_full().wrap().font(type_::BODY).color(tok::accent(3, dark)),
-        );
+        page =
+            page.child(text(error.clone()).key("error").w_full().wrap().font(type_::BODY).color(tok::accent(3, dark)));
     }
     let Some(net) = &s.net else {
         return page.child(text("Starting…").font(type_::BODY).color(t.text_secondary));
@@ -115,6 +109,7 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
         paired,
         "None yet. Pair with a computer on this network below.",
     ));
+    page = page.child(clipboard_section(net, t, dark));
 
     let nearby: Vec<El> = net
         .computers
@@ -125,21 +120,14 @@ fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
             let action = if c.status == Status::Connecting {
                 text("Connecting…").font(type_::BODY).color(t.text_secondary)
             } else {
-                button(&format!("pair/{}", id.to_hex()), "Pair", true, t, dark, move |s, _| {
-                    s.with_node(|n| n.pair(id))
-                })
+                button(&format!("pair/{}", id.to_hex()), "Pair", true, t, dark, move |s, _| s.with_node(|n| n.pair(id)))
             };
             let addr = c.addresses.first().map(|a| a.ip().to_string()).unwrap_or_default();
             computer_row(c, t, text(addr).font(type_::BODY).color(t.text_secondary), action)
         })
         .collect();
-    page = page.child(section(
-        "nearby",
-        "On this network",
-        t,
-        nearby,
-        "Looking for other computers running Otherdesk…",
-    ));
+    page =
+        page.child(section("nearby", "On this network", t, nearby, "Looking for other computers running Otherdesk…"));
 
     page.child(this_computer(&net.me, t))
 }
@@ -185,6 +173,81 @@ fn pairing_card(c: &Computer, code: PairingCode, confirmed_here: bool, t: tok::T
         .child(actions)
 }
 
+/// What sharing the clipboard does, and the last copy that went across.
+fn clipboard_section(net: &Snapshot, t: tok::Theme, dark: bool) -> El {
+    let line = |key: &'static str, s: String, color| text(s).key(key).w_full().wrap().font(type_::BODY).color(color);
+    let mut rows = Vec::new();
+    if !net.me.clipboard {
+        rows.push(line("clipboard/off", "This computer's clipboard can't be shared.".into(), t.text_secondary));
+        return section("clipboard", "Clipboard", t, rows, "");
+    }
+    let settings = net.settings;
+    rows.push(line(
+        "clipboard/how",
+        if settings.share_files {
+            "Copy text, an image, files or folders here and paste them on any paired computer that's connected."
+        } else {
+            "Copy text or an image here and paste it on any paired computer that's connected."
+        }
+        .into(),
+        t.text_secondary,
+    ));
+    if let Some(last) = &net.clipboard {
+        let what = match (&last.from, &last.refused) {
+            (Some(from), None) => format!("Last: {} from {from}", last.what),
+            (None, None) => format!("Last: {} sent to {}", last.what, last.to.join(", ")),
+            (Some(from), Some(why)) => format!("Last: {} from {from} wasn't pasted: {why}", last.what),
+            (None, Some(why)) => format!("Last: {} wasn't sent: {why}", last.what),
+        };
+        rows.push(line("clipboard/last", what, t.text));
+    }
+
+    let files_on = settings.share_files;
+    rows.push(setting_row(
+        "files",
+        "Share files and folders",
+        t,
+        vec![button("files/toggle", if files_on { "On" } else { "Off" }, files_on, t, dark, move |s, _| {
+            s.with_node(|n| n.set_settings(Settings { share_files: !files_on, ..n.settings() }))
+        })],
+    ));
+    if files_on {
+        const LIMITS: [(&str, Option<u64>); 4] =
+            [("No limit", None), ("100 MB", Some(100 << 20)), ("1 GB", Some(1 << 30)), ("10 GB", Some(10 << 30))];
+        let choices: Vec<El> = LIMITS
+            .iter()
+            .map(|&(label, max)| {
+                let key = format!("limit/{}", max.unwrap_or(0));
+                button(&key, label, settings.max_files_bytes == max, t, dark, move |s, _| {
+                    s.with_node(|n| n.set_settings(Settings { max_files_bytes: max, ..n.settings() }))
+                })
+            })
+            .collect();
+        let mut buttons = row().gap(space::S2);
+        for c in choices {
+            buttons = buttons.child(c);
+        }
+        rows.push(
+            col()
+                .key("setting/limit")
+                .w_full()
+                .gap(space::S2)
+                .child(text("Largest copy of files to send or accept").font(type_::LABEL).color(t.text))
+                .child(buttons),
+        );
+    }
+    section("clipboard", "Clipboard", t, rows, "")
+}
+
+fn setting_row(key: &'static str, label: &'static str, t: tok::Theme, controls: Vec<El>) -> El {
+    let mut r = row().key(format!("setting/{key}")).w_full().gap(space::S2).center_y();
+    r = r.child(text(label).font(type_::LABEL).color(t.text).grow(1.0));
+    for c in controls {
+        r = r.child(c);
+    }
+    r
+}
+
 fn this_computer(me: &Me, t: tok::Theme) -> El {
     // IPv4 is what people recognise; show IPv6 only when there's nothing else.
     let v4: Vec<String> = me.addresses.iter().filter(|a| a.is_ipv4()).map(IpAddr::to_string).collect();
@@ -218,17 +281,13 @@ fn section(key: &'static str, title: &'static str, t: tok::Theme, rows: Vec<El>,
         .fill(t.card)
         .border(1.0, t.card_border);
     if rows.is_empty() {
-        card = card.child(text(empty).key(format!("{key}/empty")).w_full().wrap().font(type_::BODY).color(t.text_secondary));
+        card = card
+            .child(text(empty).key(format!("{key}/empty")).w_full().wrap().font(type_::BODY).color(t.text_secondary));
     }
     for r in rows {
         card = card.child(r);
     }
-    col()
-        .key(key)
-        .w_full()
-        .gap(space::S2)
-        .child(text(title).font(type_::SECTION).color(t.text_secondary))
-        .child(card)
+    col().key(key).w_full().gap(space::S2).child(text(title).font(type_::SECTION).color(t.text_secondary)).child(card)
 }
 
 fn computer_row(c: &Computer, t: tok::Theme, detail: El, action: El) -> El {
@@ -344,13 +403,11 @@ fn start_node(handle: AppHandle<Ui>) {
 }
 
 fn make_tray(handle: AppHandle<Ui>) -> Result<Tray, impl std::fmt::Display> {
-    let spec = TraySpec::new("io.github.otherdesk", "Otherdesk", tray_icon())
-        .tooltip("Otherdesk")
-        .menu(vec![
-            TrayItem::action("open", "Open Otherdesk"),
-            TrayItem::Separator,
-            TrayItem::action("quit", "Quit"),
-        ]);
+    let spec = TraySpec::new("io.github.otherdesk", "Otherdesk", tray_icon()).tooltip("Otherdesk").menu(vec![
+        TrayItem::action("open", "Open Otherdesk"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit"),
+    ]);
     Tray::new(spec, move |event| match event {
         TrayEvent::Activate { token: Some(token) } => handle.activate(token),
         TrayEvent::Activate { token: None } => handle.open(),
@@ -393,6 +450,7 @@ fn sample_me() -> Me {
         id: DeviceId([0x3d; 32]),
         port: 47_480,
         addresses: vec!["192.168.100.20".parse().unwrap(), "2001:db8::8".parse().unwrap()],
+        clipboard: true,
     }
 }
 
@@ -406,7 +464,7 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
 }
 
 fn scene_empty(s: &mut Ui) {
-    s.net = Some(Snapshot { me: sample_me(), computers: vec![] });
+    s.net = Some(Snapshot { me: sample_me(), computers: vec![], clipboard: None, settings: Settings::default() });
 }
 
 fn scene_computers(s: &mut Ui) {
@@ -418,6 +476,14 @@ fn scene_computers(s: &mut Ui) {
             sample("STUDIO", 0x73, "192.168.100.44", Status::Found),
             sample("WORKSTATION", 0x84, "192.168.100.52", Status::Connecting),
         ],
+        clipboard: Some(ClipboardActivity {
+            what: Copied::Image { width: 1920, height: 1080 },
+            from: Some("LAPTOP".into()),
+            to: vec![],
+            refused: None,
+            at: Instant::now(),
+        }),
+        settings: Settings { share_files: true, max_files_bytes: Some(1 << 30) },
     });
 }
 

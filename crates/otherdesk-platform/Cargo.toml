@@ -10,3 +10,9 @@ repository.workspace = true
 [dependencies]
 otherdesk-proto.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+arboard.workspace = true
+clipboard-win.workspace = true
+windows.workspace = true
+windows-core.workspace = true

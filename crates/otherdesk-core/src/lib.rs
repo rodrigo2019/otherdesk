@@ -1,21 +1,27 @@
 //! Otherdesk's engine: who this computer is, encrypted connections to other
-//! computers, finding them on the local network, and pairing.
+//! computers, finding them on the local network, pairing, and sharing the
+//! clipboard with paired computers.
 //!
 //! Start a [`Node`]; it advertises this computer, lists the ones it finds,
 //! pairs with them when both people confirm the same code, and keeps paired
 //! computers connected.
 
+mod clipboard;
 pub mod discovery;
+mod files;
 pub mod identity;
 pub mod node;
 pub mod secure;
+mod settings;
 mod store;
 
 use std::path::PathBuf;
 
+pub use clipboard::{Copied, human_bytes};
 pub use identity::{DeviceId, computer_name, default_home};
-pub use node::{Computer, Event, Me, Node, NodeConfig, Snapshot, Status};
+pub use node::{ClipboardActivity, Computer, Event, Me, Node, NodeConfig, Snapshot, Status};
 pub use secure::PairingCode;
+pub use settings::Settings;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

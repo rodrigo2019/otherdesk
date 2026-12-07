@@ -15,10 +15,30 @@ otherdesk-proto = { path = "crates/otherdesk-proto" }
 otherdesk-platform = { path = "crates/otherdesk-platform" }
 otherdesk-core = { path = "crates/otherdesk-core" }
 anyhow = "1"
+arboard = "3.7"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+clipboard-win = "5.5"
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62"
 
 # Rune (https://github.com/anomalyco/rune) is pre-release: pin one `dev` revision.
 # Cargo doesn't take `[patch.crates-io]` from a dependency, so Rune's patches are

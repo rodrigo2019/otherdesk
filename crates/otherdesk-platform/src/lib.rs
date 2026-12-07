@@ -1,10 +1,19 @@
 //! OS integration for Otherdesk.
 //!
 //! These traits are what the rest of Otherdesk needs from the operating
-//! system. Each OS gets a backend module that implements them; none exist yet
-//! (Windows comes first, see the roadmap in the README).
+//! system. Each OS gets a backend that implements them; so far only the
+//! clipboard, on Windows (see the roadmap in the README).
+
+// Unsafe code only where COM requires it (Windows virtual files).
+#![deny(unsafe_code)]
+
+mod clipboard;
+#[cfg(windows)]
+mod win32;
 
 use otherdesk_proto::InputEvent;
+
+pub use clipboard::{ClipData, Clipboard, FileSource, Image, MemoryClipboard, VirtualFile, system_clipboard};
 
 pub type Result<T> = std::result::Result<T, PlatformError>;
 
@@ -27,11 +36,6 @@ pub trait VirtualDesktops {
     fn current(&self) -> Result<DesktopId>;
     /// Blocks until the user switches desktop, then returns the new one.
     fn wait_for_switch(&self) -> Result<DesktopId>;
-}
-
-pub trait Clipboard {
-    fn read_text(&mut self) -> Result<Option<String>>;
-    fn write_text(&mut self, text: &str) -> Result<()>;
 }
 
 /// Takes mouse and keyboard away from the local machine while a remote

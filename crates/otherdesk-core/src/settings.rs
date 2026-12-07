@@ -1,0 +1,87 @@
+//! What the person chose for this computer, kept in `settings.json`.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Result;
+
+/// Settings apply to this computer only: to what it sends and to what it
+/// accepts from others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Share copied files and folders, not only text and images.
+    pub share_files: bool,
+    /// Largest copy of files (all of them together) to send or accept;
+    /// `None` for no limit.
+    pub max_files_bytes: Option<u64>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { share_files: true, max_files_bytes: None }
+    }
+}
+
+impl Settings {
+    /// Why a copy of `bytes` worth of files isn't shared, if it isn't.
+    pub(crate) fn refuse_files(&self, bytes: u64) -> Option<String> {
+        if !self.share_files {
+            return Some("files are turned off".into());
+        }
+        match self.max_files_bytes {
+            Some(max) if bytes > max => Some(format!("larger than the {} limit", crate::human_bytes(max))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn load(home: &Path) -> Result<Self> {
+        let path = file(home);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| crate::Error::Corrupt(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn save(&self, home: &Path) -> Result<()> {
+        std::fs::create_dir_all(home)?;
+        let path = file(home);
+        // Write then rename, so a crash mid-write can't leave a half file.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+fn file(home: &Path) -> PathBuf {
+    home.join("settings.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_kept_and_missing_ones_get_defaults() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(Settings::load(home.path()).unwrap(), Settings::default());
+        let s = Settings { share_files: false, max_files_bytes: Some(1 << 30) };
+        s.save(home.path()).unwrap();
+        assert_eq!(Settings::load(home.path()).unwrap(), s);
+        // A file from an older version, without the newer settings.
+        std::fs::write(home.path().join("settings.json"), "{}").unwrap();
+        assert_eq!(Settings::load(home.path()).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn files_are_refused_when_off_or_too_large() {
+        let s = Settings { share_files: true, max_files_bytes: Some(1000) };
+        assert_eq!(s.refuse_files(1000), None);
+        assert!(s.refuse_files(1001).unwrap().contains("limit"));
+        let off = Settings { share_files: false, max_files_bytes: None };
+        assert!(off.refuse_files(0).is_some());
+    }
+}

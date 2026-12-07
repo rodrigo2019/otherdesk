@@ -8,10 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+otherdesk-platform.workspace = true
 otherdesk-proto.workspace = true
 dirs = "7"
 if-addrs = "0.16"
 mdns-sd = "0.22"
+png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snow = "0.10"

@@ -63,10 +63,7 @@ impl Identity {
     pub fn load_or_create(home: &Path, name: String) -> Result<Self> {
         let path = home.join("identity.key");
         let private_key = match std::fs::read_to_string(&path) {
-            Ok(hex) => DeviceId::from_hex(hex.trim())
-                .ok_or_else(|| Error::Corrupt(path.clone()))?
-                .0
-                .to_vec(),
+            Ok(hex) => DeviceId::from_hex(hex.trim()).ok_or_else(|| Error::Corrupt(path.clone()))?.0.to_vec(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let keypair = snow::Builder::new(NOISE_PARAMS.parse()?).generate_keypair()?;
                 std::fs::create_dir_all(home)?;
@@ -105,9 +102,7 @@ pub fn default_home() -> PathBuf {
 
 /// The computer's name as the OS reports it.
 pub fn computer_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "Unnamed computer".into())
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "Unnamed computer".into())
 }
 
 #[cfg(test)]

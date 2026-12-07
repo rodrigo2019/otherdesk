@@ -62,9 +62,7 @@ pub fn accept(tcp: TcpStream, me: &Identity) -> Result<Channel> {
 }
 
 fn handshake(mut tcp: TcpStream, me: &Identity, initiator: bool) -> Result<Channel> {
-    let builder = snow::Builder::new(NOISE_PARAMS.parse()?)
-        .local_private_key(me.private_key())?
-        .prologue(PROLOGUE)?;
+    let builder = snow::Builder::new(NOISE_PARAMS.parse()?).local_private_key(me.private_key())?.prologue(PROLOGUE)?;
     let mut hs = if initiator { builder.build_initiator()? } else { builder.build_responder()? };
     let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
     let mut payload = vec![0u8; MAX_NOISE_MESSAGE];
@@ -79,10 +77,8 @@ fn handshake(mut tcp: TcpStream, me: &Identity, initiator: bool) -> Result<Chann
             hs.read_message(&buf[..n], &mut payload)?;
         }
     }
-    let remote = hs
-        .get_remote_static()
-        .and_then(DeviceId::from_slice)
-        .ok_or(Error::Handshake("peer sent no device key"))?;
+    let remote =
+        hs.get_remote_static().and_then(DeviceId::from_slice).ok_or(Error::Handshake("peer sent no device key"))?;
     if remote == me.id {
         return Err(Error::Handshake("connected to itself"));
     }
@@ -141,10 +137,7 @@ impl Read for SecureReader {
         if self.pos == self.buf.len() {
             let n = read_chunk(&mut self.tcp, &mut self.cipher)?;
             self.buf.resize(MAX_NOISE_MESSAGE, 0);
-            let plain = self
-                .noise
-                .read_message(self.nonce, &self.cipher[..n], &mut self.buf)
-                .map_err(crypto_error)?;
+            let plain = self.noise.read_message(self.nonce, &self.cipher[..n], &mut self.buf).map_err(crypto_error)?;
             self.nonce += 1;
             self.buf.truncate(plain);
             self.pos = 0;

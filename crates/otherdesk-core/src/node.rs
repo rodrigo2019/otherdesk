@@ -2,17 +2,24 @@
 //! with them and keeps paired ones connected.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use otherdesk_proto::{DEFAULT_PORT, Message, PROTOCOL_VERSION, read_message, write_message};
+use otherdesk_platform::{Clipboard, FileSource};
+use otherdesk_proto::{
+    DEFAULT_PORT, Message, PROTOCOL_VERSION, encode_frame, read_message, write_frame, write_message,
+};
 
+use crate::clipboard::{Copied, Polled, SharedClipboard};
 use crate::discovery::{Discovery, Found, local_addresses};
 use crate::identity::{DeviceId, Identity};
 use crate::secure::{self, PairingCode, SecureReader, SecureWriter};
+use crate::settings::Settings;
 use crate::store::PairedStore;
 use crate::{Error, Result};
 
@@ -21,6 +28,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_EVERY: Duration = Duration::from_secs(3);
 /// A connection with nothing received for this long is treated as gone.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long a file transfer may stall (Explorer asking whether to replace a
+/// file, a slow disk) before it is given up.
+const FILE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How often to look for a new copy: fast enough that it is there by the time
+/// you reach the other keyboard.
+const CLIPBOARD_POLL: Duration = Duration::from_millis(250);
 
 pub struct NodeConfig {
     /// The name other computers show for this one.
@@ -32,6 +45,12 @@ pub struct NodeConfig {
     pub port: Option<u16>,
     /// Advertise and look for computers on the local network.
     pub discovery: bool,
+    /// Reachable only from this computer (127.0.0.1), with no discovery: for
+    /// running two copies side by side in tests. Windows doesn't ask to let
+    /// it through the firewall.
+    pub local_only: bool,
+    /// The clipboard to share with paired computers; `None` shares nothing.
+    pub clipboard: Option<Box<dyn Clipboard>>,
 }
 
 impl Default for NodeConfig {
@@ -41,6 +60,14 @@ impl Default for NodeConfig {
             home: crate::identity::default_home(),
             port: None,
             discovery: true,
+            local_only: false,
+            clipboard: match otherdesk_platform::system_clipboard() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("otherdesk: the clipboard won't be shared: {e}");
+                    None
+                }
+            },
         }
     }
 }
@@ -58,6 +85,21 @@ pub struct Snapshot {
     pub me: Me,
     /// Every computer we know of, paired or just seen, sorted by name.
     pub computers: Vec<Computer>,
+    /// The last copy shared with or from another computer.
+    pub clipboard: Option<ClipboardActivity>,
+    pub settings: Settings,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipboardActivity {
+    pub what: Copied,
+    /// The computer it was copied on; `None` for this one.
+    pub from: Option<String>,
+    /// The computers it went to, when copied here.
+    pub to: Vec<String>,
+    /// Why it wasn't sent (copied here) or pasted (copied there), if so.
+    pub refused: Option<String>,
+    pub at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +108,8 @@ pub struct Me {
     pub id: DeviceId,
     pub port: u16,
     pub addresses: Vec<IpAddr>,
+    /// Whether this computer's clipboard is shared with paired ones.
+    pub clipboard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,11 +147,14 @@ pub struct Node(Arc<Inner>);
 
 struct Inner {
     me: Identity,
+    home: PathBuf,
+    settings: Mutex<Settings>,
     port: u16,
     state: Mutex<State>,
     notify: Box<dyn Fn(Event) + Send + Sync>,
     next_serial: AtomicU64,
     discovery: Mutex<Option<Discovery>>,
+    clipboard: Option<SharedClipboard>,
     stopped: AtomicBool,
 }
 
@@ -116,6 +163,7 @@ struct State {
     found: HashMap<DeviceId, FoundComputer>,
     sessions: HashMap<DeviceId, Session>,
     dialing: HashSet<DeviceId>,
+    last_clip: Option<ClipboardActivity>,
 }
 
 struct FoundComputer {
@@ -132,6 +180,8 @@ struct Session {
     writer: Arc<Mutex<SecureWriter>>,
     code: PairingCode,
     phase: Phase,
+    /// Where it listens, for fetching the files it offers.
+    listens_on: SocketAddr,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -146,23 +196,29 @@ impl Node {
     pub fn start(config: NodeConfig, notify: impl Fn(Event) + Send + Sync + 'static) -> Result<Node> {
         let me = Identity::load_or_create(&config.home, config.name)?;
         let paired = PairedStore::load(&config.home)?;
+        let settings = Settings::load(&config.home)?;
+        let ip = if config.local_only { "127.0.0.1" } else { "0.0.0.0" };
         let listener = match config.port {
-            Some(p) => TcpListener::bind(("0.0.0.0", p))?,
-            None => TcpListener::bind(("0.0.0.0", DEFAULT_PORT)).or_else(|_| TcpListener::bind(("0.0.0.0", 0)))?,
+            Some(p) => TcpListener::bind((ip, p))?,
+            None => TcpListener::bind((ip, DEFAULT_PORT)).or_else(|_| TcpListener::bind((ip, 0)))?,
         };
         let port = listener.local_addr()?.port();
         let inner = Arc::new(Inner {
             me,
+            home: config.home,
+            settings: Mutex::new(settings),
             port,
             state: Mutex::new(State {
                 paired,
                 found: HashMap::new(),
                 sessions: HashMap::new(),
                 dialing: HashSet::new(),
+                last_clip: None,
             }),
             notify: Box::new(notify),
             next_serial: AtomicU64::new(1),
             discovery: Mutex::new(None),
+            clipboard: config.clipboard.map(SharedClipboard::new),
             stopped: AtomicBool::new(false),
         });
 
@@ -170,8 +226,12 @@ impl Node {
         spawn("otherdesk-listen", move || accept_loop(listener, weak));
         let weak = Arc::downgrade(&inner);
         spawn("otherdesk-upkeep", move || upkeep_loop(weak));
+        if inner.clipboard.is_some() {
+            let weak = Arc::downgrade(&inner);
+            spawn("otherdesk-clipboard", move || clipboard_loop(weak));
+        }
 
-        if config.discovery {
+        if config.discovery && !config.local_only {
             let weak = Arc::downgrade(&inner);
             let discovery = Discovery::start(&inner.me, port, move |found| {
                 if let Some(inner) = weak.upgrade() {
@@ -228,9 +288,24 @@ impl Node {
                 id: inner.me.id,
                 port: inner.port,
                 addresses: local_addresses(),
+                clipboard: inner.clipboard.is_some(),
             },
             computers,
+            clipboard: st.last_clip.clone(),
+            settings: inner.settings(),
         }
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.0.settings()
+    }
+
+    /// Changes this computer's settings and saves them.
+    pub fn set_settings(&self, settings: Settings) -> Result<()> {
+        settings.save(&self.0.home)?;
+        *self.0.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+        self.0.changed();
+        Ok(())
     }
 
     /// Starts pairing with a computer discovery found.
@@ -255,8 +330,12 @@ impl Node {
     pub fn confirm(&self, id: DeviceId) {
         let send = {
             let mut st = self.0.state();
-            let Some(session) = st.sessions.get_mut(&id) else { return };
-            let Phase::Pairing { there, .. } = session.phase else { return };
+            let Some(session) = st.sessions.get_mut(&id) else {
+                return;
+            };
+            let Phase::Pairing { there, .. } = session.phase else {
+                return;
+            };
             session.phase = Phase::Pairing { here: true, there };
             let writer = session.writer.clone();
             if there {
@@ -306,6 +385,10 @@ impl Node {
 }
 
 impl Inner {
+    fn settings(&self) -> Settings {
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -333,8 +416,18 @@ fn send_on(writer: &Mutex<SecureWriter>, msg: &Message) {
     }
 }
 
+/// [`send_on`] for a frame encoded once for several connections.
+fn send_frame(writer: &Mutex<SecureWriter>, frame: &[u8]) {
+    let mut w = lock(writer);
+    if write_frame(&mut *w, frame).is_err() {
+        w.shutdown();
+    }
+}
+
 fn complete_pairing(st: &mut State, id: DeviceId) {
-    let Some(session) = st.sessions.get_mut(&id) else { return };
+    let Some(session) = st.sessions.get_mut(&id) else {
+        return;
+    };
     session.phase = Phase::Connected;
     let name = session.name.clone();
     if let Err(e) = st.paired.insert(id, name) {
@@ -382,6 +475,61 @@ fn upkeep_loop(inner: Weak<Inner>) {
     }
 }
 
+/// Sends whatever the user copies to every paired computer that is connected.
+fn clipboard_loop(inner: Weak<Inner>) {
+    loop {
+        std::thread::sleep(CLIPBOARD_POLL);
+        let Some(node) = inner.upgrade() else { return };
+        if node.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(clipboard) = &node.clipboard else {
+            return;
+        };
+        let peers: Vec<(String, Arc<Mutex<SecureWriter>>)> = node
+            .state()
+            .sessions
+            .values()
+            .filter(|s| s.phase == Phase::Connected)
+            .map(|s| (s.name.clone(), s.writer.clone()))
+            .collect();
+        let content = match clipboard.poll(!peers.is_empty(), &node.settings()) {
+            None => continue,
+            Some(Polled::Share(content)) => content,
+            Some(Polled::Refused { what, why }) => {
+                node.state().last_clip = Some(ClipboardActivity {
+                    what,
+                    from: None,
+                    to: Vec::new(),
+                    refused: Some(why),
+                    at: Instant::now(),
+                });
+                node.changed();
+                continue;
+            }
+        };
+        let what = Copied::of(&content);
+        let frame = match encode_frame(&Message::Clipboard(content)) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("otherdesk: not sharing {what}: {e}");
+                continue;
+            }
+        };
+        for (_, writer) in &peers {
+            send_frame(writer, &frame);
+        }
+        node.state().last_clip = Some(ClipboardActivity {
+            what,
+            from: None,
+            to: peers.into_iter().map(|(name, _)| name).collect(),
+            refused: None,
+            at: Instant::now(),
+        });
+        node.changed();
+    }
+}
+
 fn on_found(inner: &Arc<Inner>, found: Found) {
     let dial_now = {
         let mut st = inner.state();
@@ -414,7 +562,9 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
     let inner = inner.clone();
     spawn("otherdesk-dial", move || {
         for addr in addrs {
-            let Ok(tcp) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else { continue };
+            let Ok(tcp) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
+                continue;
+            };
             // An address that answers may still be the wrong machine (another
             // network's 192.168.0.x, or ourselves); then try the next.
             if run_connection(&inner, tcp, true).is_ok() {
@@ -436,19 +586,23 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool) -> Result<()
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let remote_ip = tcp.peer_addr()?.ip();
     let mut ch = if dialed { secure::connect(tcp, &inner.me)? } else { secure::accept(tcp, &inner.me)? };
     let remote = ch.remote;
 
     let trusted_here = inner.state().paired.contains(&remote);
-    write_message(
-        &mut ch.writer,
-        &Message::Hello { version: PROTOCOL_VERSION, name: inner.me.name.clone(), trusted: trusted_here },
-    )?;
-    let (name, trusted_there) = match read_message(&mut ch.reader)? {
-        Message::Hello { version, name, trusted } if version == PROTOCOL_VERSION => (name, trusted),
+    write_message(&mut ch.writer, &hello(inner, trusted_here))?;
+    let (name, trusted_there, port) = match read_message(&mut ch.reader)? {
+        Message::Hello { version, name, trusted, port } if version == PROTOCOL_VERSION => (name, trusted, port),
         Message::Hello { version, .. } => return Err(Error::Version(version)),
+        // A paired computer pasting files we offered.
+        Message::Fetch { offer, index, offset } if !dialed => {
+            serve_file(inner, remote, ch, offer, index, offset);
+            return Ok(());
+        }
         _ => return Err(Error::Protocol),
     };
+    let listens_on = SocketAddr::new(remote_ip, port);
     ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT))?;
 
     let serial = inner.next_serial.fetch_add(1, Ordering::SeqCst);
@@ -480,7 +634,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool) -> Result<()
         };
         st.sessions.insert(
             remote,
-            Session { serial, name: name.clone(), initiator, writer: writer.clone(), code: ch.code, phase },
+            Session { serial, name: name.clone(), initiator, writer: writer.clone(), code: ch.code, phase, listens_on },
         );
         matches!(phase, Phase::Pairing { .. })
     };
@@ -540,19 +694,196 @@ fn read_loop(
                 inner.state().paired.remove(&remote)?;
                 return Ok(());
             }
-            // Clipboard, input and focus come in later steps.
-            Message::Hello { .. } | Message::Clipboard(_) | Message::Input(_) | Message::Focus(_) => {}
+            Message::Clipboard(content) => {
+                // Only from paired computers, and only if we share ours.
+                let Some(clipboard) = &inner.clipboard else {
+                    continue;
+                };
+                let name = match inner.state().sessions.get(&remote) {
+                    Some(s) if s.serial == serial && s.phase == Phase::Connected => s.name.clone(),
+                    _ => continue,
+                };
+                let what = Copied::of(&content);
+                let activity = |refused| ClipboardActivity {
+                    what,
+                    from: Some(name.clone()),
+                    to: Vec::new(),
+                    refused,
+                    at: Instant::now(),
+                };
+                if let Copied::Files { bytes, .. } = what
+                    && let Some(why) = inner.settings().refuse_files(bytes)
+                {
+                    inner.state().last_clip = Some(activity(Some(why)));
+                    inner.changed();
+                    continue;
+                }
+                let source = |offer| -> Arc<dyn FileSource> {
+                    Arc::new(PeerFiles { node: Arc::downgrade(inner), peer: remote, offer })
+                };
+                match clipboard.apply(content, source) {
+                    Ok(()) => {
+                        inner.state().last_clip = Some(activity(None));
+                        inner.changed();
+                    }
+                    Err(e) => eprintln!("otherdesk: could not paste {what} from {name}: {e}"),
+                }
+            }
+            // Input and focus come in later steps; the rest only start a
+            // connection or belong to file transfers.
+            Message::Hello { .. }
+            | Message::Input(_)
+            | Message::Focus(_)
+            | Message::Fetch { .. }
+            | Message::FileStart { .. }
+            | Message::FileError(_) => {}
         }
+    }
+}
+
+fn hello(inner: &Inner, trusted: bool) -> Message {
+    Message::Hello { version: PROTOCOL_VERSION, name: inner.me.name.clone(), trusted, port: inner.port }
+}
+
+/// Sends one file a paired computer is pasting, on the connection it opened
+/// for it, then closes it.
+fn serve_file(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel, offer: u64, index: u32, offset: u64) {
+    let opened = (|| -> std::result::Result<(File, u64), String> {
+        if !inner.state().paired.contains(&remote) {
+            return Err("this computer isn't paired".into());
+        }
+        if !inner.settings().share_files {
+            return Err("files are turned off on that computer".into());
+        }
+        let path = inner
+            .clipboard
+            .as_ref()
+            .and_then(|c| c.offered(offer, index))
+            .ok_or("that file is no longer on the clipboard")?;
+        let mut file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        if offset > size {
+            return Err("the file got smaller".into());
+        }
+        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        Ok((file, size - offset))
+    })();
+    let (file, len) = match opened {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = write_message(&mut ch.writer, &Message::FileError(e));
+            return;
+        }
+    };
+    if write_message(&mut ch.writer, &Message::FileStart { len }).is_err() {
+        return;
+    }
+    // Explorer may pause between reads (asking whether to replace a file,
+    // say): give it time.
+    let _ = ch.reader.tcp().set_write_timeout(Some(FILE_TIMEOUT));
+    let mut file = file.take(len);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if ch.writer.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // Sending fewer bytes than promised tells the other side.
+            Err(_) => break,
+        }
+    }
+    let _ = ch.writer.flush();
+    ch.writer.shutdown();
+}
+
+/// Files another computer offered, fetched from it as they are pasted here.
+struct PeerFiles {
+    node: Weak<Inner>,
+    peer: DeviceId,
+    offer: u64,
+}
+
+impl FileSource for PeerFiles {
+    fn open(&self, index: usize, offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
+        let fail = |what: &str| std::io::Error::other(what.to_owned());
+        let inner = self.node.upgrade().ok_or_else(|| fail("Otherdesk is shutting down"))?;
+        let addr = inner
+            .state()
+            .sessions
+            .get(&self.peer)
+            .filter(|s| s.phase == Phase::Connected)
+            .map(|s| s.listens_on)
+            .ok_or_else(|| fail("the computer the files came from isn't connected"))?;
+        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+        tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        let mut ch = secure::connect(tcp, &inner.me).map_err(|e| fail(&e.to_string()))?;
+        if ch.remote != self.peer {
+            return Err(fail("a different computer answered"));
+        }
+        let index = u32::try_from(index).map_err(|_| fail("no such file"))?;
+        let proto = |e: otherdesk_proto::ProtoError| fail(&e.to_string());
+        write_message(&mut ch.writer, &Message::Fetch { offer: self.offer, index, offset }).map_err(proto)?;
+        match read_message(&mut ch.reader).map_err(proto)? {
+            Message::Hello { version, .. } if version == PROTOCOL_VERSION => {}
+            _ => return Err(fail("the other computer answered something unexpected")),
+        }
+        let len = match read_message(&mut ch.reader).map_err(proto)? {
+            Message::FileStart { len } => len,
+            Message::FileError(e) => return Err(fail(&e)),
+            _ => return Err(fail("the other computer answered something unexpected")),
+        };
+        ch.reader.tcp().set_read_timeout(Some(FILE_TIMEOUT))?;
+        Ok(Box::new(Incoming { reader: ch.reader, _writer: ch.writer, left: len }))
+    }
+}
+
+/// The bytes of one file arriving; an error if the connection ends early.
+struct Incoming {
+    reader: SecureReader,
+    /// Kept so the connection stays open while reading.
+    _writer: SecureWriter,
+    left: u64,
+}
+
+impl Read for Incoming {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.reader.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= n as u64;
+        Ok(n)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use otherdesk_platform::{ClipData, Image, MemoryClipboard};
 
     fn node(home: &std::path::Path, name: &str) -> Node {
-        let config = NodeConfig { name: name.into(), home: home.to_owned(), port: Some(0), discovery: false };
+        node_with_clipboard(home, name, None)
+    }
+
+    fn node_with_clipboard(home: &std::path::Path, name: &str, clipboard: Option<MemoryClipboard>) -> Node {
+        let config = NodeConfig {
+            name: name.into(),
+            home: home.to_owned(),
+            port: Some(0),
+            discovery: false,
+            local_only: true,
+            clipboard: clipboard.map(|c| Box::new(c) as Box<dyn Clipboard>),
+        };
         Node::start(config, |_| {}).unwrap()
     }
 
@@ -634,5 +965,125 @@ mod tests {
         // And B's copy on disk is gone too.
         let b2 = node(hb.path(), "desk-b");
         assert_eq!(status_of(&b2, a.id()), None);
+    }
+
+    #[test]
+    fn copies_reach_paired_computers_only() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+
+        // While the code is still on screen, nothing is shared.
+        a.pair_address(addr(&b));
+        wait_for("pairing request", || code_of(&b, a.id()).is_some());
+        clip_a.set(ClipData::Text("not yet".into()));
+        std::thread::sleep(CLIPBOARD_POLL * 3);
+        assert_eq!(clip_b.get(), None);
+        a.confirm(b.id());
+        b.confirm(a.id());
+        wait_for("both to connect", || {
+            status_of(&a, b.id()) == Some(Status::Connected) && status_of(&b, a.id()) == Some(Status::Connected)
+        });
+
+        clip_a.set(ClipData::Text("olá do A".into()));
+        wait_for("text to reach B", || clip_b.get() == Some(ClipData::Text("olá do A".into())));
+        let seen = b.snapshot().clipboard.unwrap();
+        assert_eq!((seen.what, seen.from.as_deref()), (Copied::Text { chars: 8 }, Some("desk-a")));
+
+        let img = Image { width: 2, height: 2, rgba: (0..16).collect() };
+        clip_b.set(ClipData::Image(img.clone()));
+        wait_for("image to reach A", || clip_a.get() == Some(ClipData::Image(img.clone())));
+        // And it doesn't bounce back to B as a new copy.
+        std::thread::sleep(CLIPBOARD_POLL * 3);
+        assert_eq!(b.snapshot().clipboard.unwrap().from, None);
+        assert_eq!(a.snapshot().clipboard.unwrap().from.as_deref(), Some("desk-b"));
+    }
+
+    fn read_all(source: &dyn FileSource, index: usize, offset: u64) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        source.open(index, offset)?.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn copied_files_are_fetched_when_pasted() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+        pair(&a, &b);
+
+        let files = tempfile::tempdir().unwrap();
+        let folder = files.path().join("Fotos");
+        std::fs::create_dir(&folder).unwrap();
+        // Bigger than one encrypted message and one read buffer.
+        let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(folder.join("grande.bin"), &big).unwrap();
+        std::fs::write(folder.join("vazio.txt"), b"").unwrap();
+        clip_a.set(ClipData::Files(vec![folder]));
+
+        wait_for("files to reach B", || clip_b.get_files().is_some());
+        let (list, source) = clip_b.get_files().unwrap();
+        let names: Vec<_> = list.iter().map(|f| (f.path.as_str(), f.dir, f.size)).collect();
+        assert_eq!(names, [("Fotos", true, 0), ("Fotos/grande.bin", false, 3_000_000), ("Fotos/vazio.txt", false, 0)]);
+        let seen = b.snapshot().clipboard.unwrap();
+        assert_eq!(seen.what, Copied::Files { files: 2, bytes: 3_000_000 });
+
+        assert!(read_all(&*source, 1, 0).unwrap() == big);
+        assert!(read_all(&*source, 1, 2_999_000).unwrap() == big[2_999_000..]);
+        assert_eq!(read_all(&*source, 2, 0).unwrap(), b"");
+        assert!(read_all(&*source, 99, 0).is_err(), "only offered files");
+
+        // Once unpaired, nothing more can be fetched.
+        a.unpair(b.id()).unwrap();
+        wait_for("both to forget", || status_of(&a, b.id()).is_none() && status_of(&b, a.id()).is_none());
+        assert!(read_all(&*source, 1, 0).is_err());
+    }
+
+    #[test]
+    fn a_computer_that_is_not_paired_cannot_fetch() {
+        let (ha, hb, hc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_c) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node(hb.path(), "desk-b");
+        let c = node_with_clipboard(hc.path(), "desk-c", Some(clip_c.clone()));
+        pair(&a, &c);
+
+        // A offers a file to C, which it is paired with.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"secret").unwrap();
+        clip_a.set(ClipData::Files(vec![file.path().to_owned()]));
+        wait_for("files to reach C", || clip_c.get_files().is_some());
+        let offer = a.0.clipboard.as_ref().unwrap().latest_offer().unwrap();
+
+        // B, not paired, asks for it with the right offer number.
+        let tcp = TcpStream::connect(addr(&a)).unwrap();
+        let mut ch = secure::connect(tcp, &b.0.me).unwrap();
+        write_message(&mut ch.writer, &Message::Fetch { offer, index: 0, offset: 0 }).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::FileError(_)));
+    }
+
+    #[test]
+    fn each_computer_applies_its_own_file_settings() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+        pair(&a, &b);
+        b.set_settings(Settings { share_files: true, max_files_bytes: Some(1000) }).unwrap();
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [7u8; 5000]).unwrap();
+        clip_a.set(ClipData::Files(vec![file.path().to_owned()]));
+        wait_for("B to turn it down", || b.snapshot().clipboard.is_some_and(|c| c.refused.is_some()));
+        assert!(clip_b.get_files().is_none());
+        assert!(b.snapshot().clipboard.unwrap().refused.unwrap().contains("limit"));
+
+        // And the setting is still there after a restart.
+        b.shutdown();
+        let b2 = node(hb.path(), "desk-b");
+        assert_eq!(b2.settings().max_files_bytes, Some(1000));
     }
 }

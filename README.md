@@ -9,8 +9,10 @@ again. No extra window, no remote screen: the other computer's own monitor
 shows it, and your desktop switcher becomes the KVM.
 
 > **Status: early development.** Computers running Otherdesk find each other
-> on the local network and pair over an encrypted connection. Clipboard, input
-> and desktop switching are not implemented yet. See the [roadmap](#roadmap).
+> on the local network, pair over an encrypted connection and share the
+> clipboard: text, images, files and folders. Input and desktop switching are
+> not implemented yet.
+> See the [roadmap](#roadmap).
 
 ## Try it
 
@@ -27,8 +29,9 @@ cargo run -p otherdesk-app
 Otherdesk sits in the tray. Its window lists the computers it finds on the
 local network; press **Pair** on one, check that both screens show the same
 6-digit code, and confirm on both. From then on the two reconnect on their own
-whenever both are running. Windows asks once whether to let Otherdesk through
-the firewall: allow it on private networks.
+whenever both are running, and whatever text, image, file or folder you copy
+on one can be pasted on the other. Windows asks once whether to let Otherdesk through the
+firewall: allow it on private networks.
 
 Without a window (for a server, or to run a second copy on the same machine
 with its own data folder):
@@ -37,7 +40,10 @@ with its own data folder):
 OTHERDESK_HOME=/tmp/second cargo run -p otherdesk -- run
 ```
 
-Type `help` there for its commands.
+Type `help` there for its commands; `--no-clipboard` keeps that copy off the
+clipboard. To try two copies on one computer without the firewall asking, add
+`--local` to both (they listen on 127.0.0.1 only and skip discovery) and pair
+them with `connect 127.0.0.1:PORT`.
 
 ## How computers trust each other
 
@@ -49,14 +55,36 @@ code derived from that handshake: a machine in the middle would produce a
 different code on each screen. Paired IDs are kept in `paired.json`; anything
 else that connects has to be paired before it can do anything.
 
+## The shared clipboard
+
+When you copy text or an image, Otherdesk sends it to every paired computer
+that is connected, so it is already there when you press `Ctrl+V` on the other
+keyboard. Images travel as PNG, up to 64 MiB. Only what you copy while
+computers are connected is sent, never what was on the clipboard before, and
+nothing goes to a computer that isn't paired.
+
+Files and folders copied in Explorer work like Remote Desktop's: only their
+names and sizes are sent when you copy. Pasting asks the computer they came
+from for each file over its own encrypted connection, and Explorer writes it
+as it arrives, with its usual progress window, so there is no size limit and
+nothing is transferred for a copy you never paste. The files must still be
+there, and that computer still connected, when you paste. Names Windows can't
+store are changed, and nothing can land outside the folder you paste in.
+
+The **Clipboard** section of the window turns files off or sets the largest
+copy of files to send or accept (CLI: `files on|off`, `limit 2GB|none`). Each
+computer's settings cover what it sends and what it accepts, in
+`settings.json` next to `paired.json`. With `OTHERDESK_TRACE` set to a file
+path, Otherdesk logs there what Explorer asks for while pasting.
+
 ## Roadmap
 
 - [x] Peer protocol: framed messages, handshake with protocol version
 - [x] Encrypted connections and pairing with a code
 - [x] Find computers on the local network automatically
 - [ ] Tray app and settings (started: tray icon, computers found and paired)
-- [ ] Shared clipboard: text and images
-- [ ] Shared clipboard: files and folders of any size, sent when pasted, with an optional size limit
+- [x] Shared clipboard: text and images (Windows)
+- [x] Shared clipboard: files and folders of any size, sent when pasted, with an optional size limit (Windows)
 - [ ] Trust computers signed in to the same Microsoft account without a code
 - [ ] Windows: detect virtual desktop switches
 - [ ] Bind a virtual desktop to a peer
@@ -69,9 +97,9 @@ else that connects has to be paired before it can do anything.
 |---|---|
 | [`otherdesk-app`](crates/otherdesk-app) | Tray icon and settings window, built with [Rune](https://github.com/anomalyco/rune) |
 | [`otherdesk`](crates/otherdesk) | The same without a window: `otherdesk run` |
-| [`otherdesk-core`](crates/otherdesk-core) | The engine: identity, encrypted connections, discovery, pairing |
+| [`otherdesk-core`](crates/otherdesk-core) | The engine: identity, encrypted connections, discovery, pairing, clipboard sharing |
 | [`otherdesk-proto`](crates/otherdesk-proto) | Messages peers exchange, and how they are framed on the wire |
-| [`otherdesk-platform`](crates/otherdesk-platform) | What Otherdesk needs from the OS: clipboard, input, virtual desktops |
+| [`otherdesk-platform`](crates/otherdesk-platform) | What Otherdesk needs from the OS: clipboard (done for Windows), input, virtual desktops |
 
 Only `otherdesk-app` depends on Rune. Rune is pre-release and pinned to one
 revision in the root `Cargo.toml`; to bump it, change that revision everywhere

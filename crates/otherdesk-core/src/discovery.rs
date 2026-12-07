@@ -30,11 +30,7 @@ impl Discovery {
         // Instance names must be unique on the network; the name alone isn't.
         let instance = format!("{} {}", me.name, &id_hex[..8]);
         let host = format!("otherdesk-{}.local.", &id_hex[..16]);
-        let props = [
-            ("id", id_hex.clone()),
-            ("name", me.name.clone()),
-            ("v", PROTOCOL_VERSION.to_string()),
-        ];
+        let props = [("id", id_hex.clone()), ("name", me.name.clone()), ("v", PROTOCOL_VERSION.to_string())];
         let info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, "", port, &props[..])?.enable_addr_auto();
         daemon.register(info)?;
 
