@@ -1,4 +1,9 @@
-# Otherdesk
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/otherdesk-logo-dark.svg">
+    <img src="assets/brand/otherdesk-logo.svg" alt="Otherdesk" height="56">
+  </picture>
+</h1>
 
 **Turn a virtual desktop into another computer.**
 

@@ -24,8 +24,8 @@ use otherdesk_core::{
 };
 use rune::tok::{self, radius, space, type_};
 use rune::{
-    App, AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextStyle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    Tx, col, el, row, text,
+    App, AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextStyle, Tray, TrayError, TrayEvent, TrayIcon, TrayItem,
+    TraySpec, Tx, col, el, row, text,
 };
 
 #[derive(Default)]
@@ -353,6 +353,10 @@ fn on_key(_: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    // The window and the taskbar show the icon `build.rs` puts in the .exe.
+    #[cfg(windows)]
+    rune::set_app_icon_resource(APP_ICON_ID);
+
     let app = App::new(AppSpec::<Ui> {
         on_key: Some(on_key),
         scenes: &[("empty", scene_empty), ("computers", scene_computers), ("pairing", scene_pairing)],
@@ -402,8 +406,8 @@ fn start_node(handle: AppHandle<Ui>) {
     }
 }
 
-fn make_tray(handle: AppHandle<Ui>) -> Result<Tray, impl std::fmt::Display> {
-    let spec = TraySpec::new("io.github.otherdesk", "Otherdesk", tray_icon()).tooltip("Otherdesk").menu(vec![
+fn make_tray(handle: AppHandle<Ui>) -> Result<Tray, TrayError> {
+    let spec = TraySpec::new("io.github.otherdesk", "Otherdesk", tray_icon()?).tooltip("Otherdesk").menu(vec![
         TrayItem::action("open", "Open Otherdesk"),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit"),
@@ -417,29 +421,29 @@ fn make_tray(handle: AppHandle<Ui>) -> Result<Tray, impl std::fmt::Display> {
     })
 }
 
-/// Placeholder tray icon until the brand has a logo: two overlapping desktop
-/// outlines, drawn at 32×32.
-fn tray_icon() -> TrayIcon {
-    const SIZE: u32 = 32;
-    // (left, top, right, bottom) of each screen outline, in pixels.
-    const SCREENS: [(u32, u32, u32, u32); 2] = [(3, 5, 21, 19), (11, 13, 29, 27)];
-    const STROKE: u32 = 2;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let on_outline = SCREENS.iter().any(|&(l, t, r, b)| {
-                let inside = x >= l && x < r && y >= t && y < b;
-                let interior = x >= l + STROKE && x < r - STROKE && y >= t + STROKE && y < b - STROKE;
-                inside && !interior
-            });
-            if on_outline {
-                let i = ((y * SIZE + x) * 4) as usize;
-                pixels[i..i + 4].copy_from_slice(&[240, 240, 240, 255]);
-            }
-        }
+/// The logo at every size a tray asks for: 16 to 32 px for Windows at 100 to
+/// 200 % scaling, 22 and 44 px for the macOS menu bar. Drawn by
+/// `assets/brand/generate.py`.
+const TRAY_PNGS: [&[u8]; 6] = [
+    include_bytes!("../../../assets/brand/png/otherdesk-16.png"),
+    include_bytes!("../../../assets/brand/png/otherdesk-20.png"),
+    include_bytes!("../../../assets/brand/png/otherdesk-22.png"),
+    include_bytes!("../../../assets/brand/png/otherdesk-24.png"),
+    include_bytes!("../../../assets/brand/png/otherdesk-32.png"),
+    include_bytes!("../../../assets/brand/png/otherdesk-44.png"),
+];
+
+/// The id `build.rs` gives the .exe's icon resource.
+#[cfg(windows)]
+const APP_ICON_ID: u16 = 1;
+
+fn tray_icon() -> Result<TrayIcon, TrayError> {
+    let mut icon = TrayIcon::from_png(TRAY_PNGS[0])?;
+    for png in &TRAY_PNGS[1..] {
+        icon = icon.with_representation(TrayIcon::from_png(png)?);
     }
     // A template icon lets macOS tint it for light and dark menu bars.
-    TrayIcon::rgba(SIZE, SIZE, pixels).template(true)
+    Ok(icon.template(true))
 }
 
 // Sample states for `--scene`, so the window can be checked without a network.

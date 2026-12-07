@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Otherdesk Logo Exploration</title>
+<style>
+  :root {
+    --bg: #f4f3f8; --card: #ffffff; --ink: #16151c; --muted: #6b6878; --line: #e3e1ea;
+    --strip: #1b1a22; --brand: #6449DB; --brand-2: #16151c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f0e13; --card: #1a1922; --ink: #f1f0f6; --muted: #9a97a8; --line: #2b2935;
+      --strip: #f4f3f8; --brand-2: #f1f0f6;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0f0e13; --card: #1a1922; --ink: #f1f0f6; --muted: #9a97a8; --line: #2b2935;
+    --strip: #f4f3f8; --brand-2: #f1f0f6;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 32px 16px 64px; }
+  header { max-width: 1180px; margin: 0 auto 24px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  header p { margin: 0; color: var(--muted); }
+  .grid { max-width: 1180px; margin: 0 auto; display: grid; gap: 16px;
+          grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+          display: flex; flex-direction: column; }
+  .stage { height: 190px; display: grid; place-items: center; padding: 24px; }
+  .stage svg { width: 100%; max-width: 180px; max-height: 140px; }
+  .stage.wide svg { max-width: 230px; }
+  .sizes { display: flex; align-items: center; gap: 14px; padding: 10px 16px; background: var(--strip); }
+  .sizes svg { display: block; }
+  .meta { padding: 12px 16px 14px; border-top: 1px solid var(--line); }
+  .meta b { font-variant-numeric: tabular-nums; margin-right: 6px; }
+  .meta span { color: var(--muted); font-size: 13.5px; display: block; margin-top: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Otherdesk: variações do símbolo</h1>
+  <p>Faixa escura em cada cartão: o símbolo em 48, 32, 24 e 16 px, como ficaria na bandeja e na barra de tarefas.</p>
+</header>
+<main class="grid" id="grid"></main>
+
+<script>
+// One L-shaped half. The other half is the same shape turned 180° about the centre.
+// X×Y: whole mark. g: gap. arm: width of the arm that interlocks. H: height of one half.
+// tl/tr/bl: outer corner radii. c: radius of the corners along the cut (0 = sharp).
+function half({ X = 100, Y = 64, g = 6, arm = 28, H = 50, tl = 16, tr = 10, bl = 10, c = 0 }) {
+  const a = (Y - g) / 2;            // where the arm ends
+  const W = (X - g + arm) / 2;      // width of one half
+  const n = W - arm;                // where the notch starts
+  const cc = Math.min(c, arm / 2, a / 2);
+  const arc = (r, x, y, sweep = 1) => r ? `A${r} ${r} 0 0 ${sweep} ${x} ${y}` : `L${x} ${y}`;
+  return [
+    `M${tl} 0H${W - tr}`, arc(tr, W, tr),
+    `V${a - cc}`, arc(cc, W - cc, a),
+    `H${n + cc}`, arc(cc, n, a + cc, 0),
+    `V${H - cc}`, arc(cc, n - cc, H),
+    `H${bl}`, arc(bl, 0, H - bl),
+    `V${tl}`, arc(tl, tl, 0), 'Z'
+  ].join('');
+}
+
+function mark(p, size) {
+  const X = p.X ?? 100, Y = p.Y ?? 64;
+  const d = half(p);
+  const fillA = p.fillA ?? 'var(--brand)', fillB = p.fillB ?? 'var(--brand)';
+  const rot = `rotate(180 ${X / 2} ${Y / 2})`;
+  const stroke = p.outlineA
+    ? `<path d="${d}" fill="none" stroke="${fillA}" stroke-width="${p.outlineA}" transform="scale(${(X - p.outlineA) / X} ${(Y - p.outlineA) / Y}) translate(${p.outlineA / 2} ${p.outlineA / 2})"/>`
+    : `<path d="${d}" fill="${fillA}"/>`;
+  let inner = `${stroke}<path d="${d}" fill="${fillB}" transform="${rot}"/>`;
+  if (p.vertical) inner = `<g transform="rotate(90 ${X / 2} ${X / 2}) translate(0 ${X - Y})">${inner}</g>`;
+  let vb = p.vertical ? `0 0 ${Y} ${X}` : `0 0 ${X} ${Y}`;
+  if (p.appIcon) {
+    const pad = 28, S = X + pad * 2;
+    vb = `0 0 ${S} ${S}`;
+    inner = `<rect width="${S}" height="${S}" rx="${S * 0.23}" fill="var(--brand)"/>
+             <g transform="translate(${pad} ${(S - Y) / 2})">${inner}</g>`;
+  }
+  const dims = size ? `width="${size}" height="${size}"` : '';
+  return `<svg viewBox="${vb}" ${dims} xmlns="http://www.w3.org/2000/svg" role="img">${inner}</svg>`;
+}
+
+const ink = 'var(--brand-2)';
+const variants = [
+  { name: 'Base limpa', note: 'A sua, com o espaço uniforme e as duas metades iguais.', p: {} },
+  { name: 'Cantos iguais', note: 'Todos os cantos externos com o mesmo raio: mais calmo.', p: { tl: 12, tr: 12, bl: 12 } },
+  { name: 'Técnico', note: 'Cantos pequenos, cara de ferramenta de desenvolvedor.', p: { tl: 5, tr: 5, bl: 5 } },
+  { name: 'Macio', note: 'Cantos grandes, mais amigável, quase uma bolha.', p: { tl: 26, tr: 16, bl: 16, c: 4 } },
+  { name: 'Corte arredondado', note: 'O degrau do meio também é arredondado.', p: { c: 6 } },
+  { name: 'Espaço largo', note: 'Mais ar entre as peças; aguenta melhor em 16 px.', p: { g: 11, arm: 30 } },
+  { name: 'Espaço fino', note: 'Quase um bloco só, cortado por uma linha.', p: { g: 3 } },
+  { name: 'Duas cores', note: 'Este computador (escuro) e o outro (roxo).', p: { fillA: ink } },
+  { name: 'Contorno + sólido', note: 'Uma área de trabalho vazia e outra ativa.', p: { outlineA: 7, g: 7 } },
+  { name: 'Quadrado', note: 'Proporção 1:1, encaixa melhor como ícone de app.', p: { X: 100, Y: 100, H: 74, arm: 34, tl: 20, tr: 12, bl: 12 } },
+  { name: 'Panorâmico', note: 'Mais largo, como duas telas 16:9.', p: { X: 100, Y: 52, H: 40, arm: 26, tl: 12, tr: 8, bl: 8 } },
+  { name: 'Braço longo', note: 'Encaixe mais profundo; as peças se abraçam mais.', p: { arm: 40, H: 54 } },
+  { name: 'Vertical', note: 'Uma tela acima da outra.', p: { vertical: true } },
+  { name: 'Ícone de app', note: 'Branco sobre roxo, para a barra de tarefas e o instalador.', p: { appIcon: true, fillA: '#fff', fillB: '#fff' } },
+  { name: 'Ícone de app, duas cores', note: 'Uma metade branca, a outra em roxo claro.', p: { appIcon: true, fillA: '#fff', fillB: '#b9abf5', g: 7 } },
+];
+
+const grid = document.getElementById('grid');
+variants.forEach((v, i) => {
+  const wide = (v.p.X ?? 100) / (v.p.Y ?? 64) > 1.7;
+  const card = document.createElement('article');
+  card.className = 'card';
+  card.innerHTML = `
+    <div class="stage${wide ? ' wide' : ''}">${mark(v.p)}</div>
+    <div class="sizes">${[48, 32, 24, 16].map(s => mark(v.p, s)).join('')}</div>
+    <div class="meta"><b>${i + 1}</b>${v.name}<span>${v.note}</span></div>`;
+  grid.appendChild(card);
+});
+
+// Lockup with the name, using the base mark.
+const lock = document.createElement('article');
+lock.className = 'card';
+lock.style.gridColumn = '1 / -1';
+lock.innerHTML = `
+  <div class="stage" style="height:160px">
+    <div style="display:flex;align-items:center;gap:18px">
+      <div style="width:84px">${mark({})}</div>
+      <div style="font-size:52px;font-weight:650;letter-spacing:-0.035em">otherdesk</div>
+    </div>
+  </div>
+  <div class="meta"><b>${variants.length + 1}</b>Símbolo + nome<span>Para o README e o site. A fonte aqui é a do sistema, só para ter uma ideia.</span></div>`;
+grid.appendChild(lock);
+</script>
+</body>
+</html>
