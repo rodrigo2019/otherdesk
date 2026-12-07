@@ -10,13 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use otherdesk_platform::{Clipboard, DesktopEditor, DesktopId, Desktops, FileSource, Screens};
+use otherdesk_platform::{Clipboard, DesktopEditor, DesktopId, Desktops, DriveMounter, FileSource, Screens};
 use otherdesk_proto::{
     DEFAULT_PORT, Message, PROTOCOL_VERSION, encode_frame, read_message, write_frame, write_message,
 };
 
 use crate::clipboard::{Copied, Polled, SharedClipboard};
 use crate::discovery::{Discovery, Found, local_addresses};
+use crate::drives::{DriveState, Mount};
 use crate::identity::{DeviceId, Identity};
 use crate::secure::{self, PairingCode, SecureReader, SecureWriter};
 use crate::settings::Settings;
@@ -56,6 +57,9 @@ pub struct NodeConfig {
     /// This computer's virtual desktops, to show other computers on;
     /// `None` shows none.
     pub desktops: Option<Box<dyn Desktops>>,
+    /// Shows paired computers' drives here (in This PC, on Windows);
+    /// `None` shows none.
+    pub mounter: Option<Arc<dyn DriveMounter>>,
 }
 
 impl Default for NodeConfig {
@@ -75,6 +79,7 @@ impl Default for NodeConfig {
             },
             screens: otherdesk_platform::system_screens().ok(),
             desktops: otherdesk_platform::system_desktops().ok(),
+            mounter: otherdesk_platform::system_drive_mounter(),
         }
     }
 }
@@ -102,6 +107,10 @@ pub struct Snapshot {
     /// Whether Otherdesk can make and remove desktops here
     /// ([`Node::make_desktop`]), or people have to do it themselves.
     pub can_make_desktops: bool,
+    /// Paired computers looking at this one's drives now.
+    pub browsed_by: Vec<String>,
+    /// Whether paired computers' drives can be shown here at all.
+    pub can_show_drives: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -143,6 +152,8 @@ pub struct Computer {
     /// Where discovery last saw it; empty when it isn't on the network.
     pub addresses: Vec<SocketAddr>,
     pub status: Status,
+    /// Its drives, shown here, when it lets this computer open them.
+    pub drive: Option<DriveState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -183,6 +194,7 @@ pub(crate) struct Inner {
     clipboard: Option<SharedClipboard>,
     pub(crate) screens: Option<Arc<dyn Screens>>,
     desktop_editor: Option<Arc<dyn DesktopEditor>>,
+    pub(crate) mounter: Option<Arc<dyn DriveMounter>>,
     pub(crate) stopped: AtomicBool,
 }
 
@@ -201,6 +213,10 @@ pub(crate) struct State {
     pub(crate) watchers: Vec<(u64, String)>,
     /// This computer's virtual desktops, as last seen.
     pub(crate) desktops: Vec<DesktopView>,
+    /// Paired computers' drives shown here.
+    pub(crate) mounts: HashMap<DeviceId, Mount>,
+    /// Computers looking at this one's drives: (connection serial, name).
+    pub(crate) browsers: Vec<(u64, String)>,
 }
 
 struct FoundComputer {
@@ -210,7 +226,7 @@ struct FoundComputer {
 }
 
 pub(crate) struct Session {
-    serial: u64,
+    pub(crate) serial: u64,
     pub(crate) name: String,
     /// Who dialed: decides which connection survives when both dial at once.
     initiator: DeviceId,
@@ -254,6 +270,8 @@ impl Node {
                 last_clip: None,
                 watchers: Vec::new(),
                 desktops: Vec::new(),
+                mounts: HashMap::new(),
+                browsers: Vec::new(),
             }),
             notify: Box::new(notify),
             next_serial: AtomicU64::new(1),
@@ -261,6 +279,7 @@ impl Node {
             clipboard: config.clipboard.map(SharedClipboard::new),
             desktop_editor: config.desktops.as_ref().and_then(|d| d.editor()),
             screens: config.screens,
+            mounter: config.mounter,
             stopped: AtomicBool::new(false),
         });
 
@@ -325,7 +344,13 @@ impl Node {
                     None if st.dialing.contains_key(&id) => Status::Connecting,
                     None => Status::Found,
                 };
-                Computer { id, name, addresses: found.map(|f| f.addrs.clone()).unwrap_or_default(), status }
+                Computer {
+                    id,
+                    name,
+                    addresses: found.map(|f| f.addrs.clone()).unwrap_or_default(),
+                    status,
+                    drive: st.mounts.get(&id).map(|m| m.state.clone()),
+                }
             })
             .collect();
         computers.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
@@ -343,7 +368,26 @@ impl Node {
             desktops: st.desktops.clone(),
             watched_by: st.watchers.iter().map(|(_, name)| name.clone()).collect(),
             can_make_desktops: inner.desktop_editor.is_some() && inner.screens.is_some(),
+            browsed_by: st.browsers.iter().map(|(_, name)| name.clone()).collect(),
+            can_show_drives: inner.mounter.is_some(),
         }
+    }
+
+    /// Opens a paired computer's drives in the file manager (Explorer), or
+    /// tries again to show them here if that failed.
+    pub fn show_drive(&self, computer: DeviceId) -> Result<()> {
+        let mounter = self.0.mounter.clone().ok_or(otherdesk_platform::PlatformError::Unsupported)?;
+        let (state, serial) = {
+            let st = self.0.state();
+            let m = st.mounts.get(&computer).ok_or(Error::NotFound)?;
+            (m.state.clone(), m.serial)
+        };
+        match state {
+            DriveState::Ready(path) => mounter.show(&path)?,
+            DriveState::Failed(_) => crate::drives::offered(&self.0, computer, serial, true),
+            DriveState::Opening => {}
+        }
+        Ok(())
     }
 
     /// Makes virtual desktop `desktop` show `computer`'s screen, or nothing
@@ -388,7 +432,22 @@ impl Node {
     /// Changes this computer's settings and saves them.
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         settings.save(&self.0.home)?;
-        *self.0.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+        let drives = settings.share_drives;
+        let before = std::mem::replace(&mut *self.0.settings.lock().unwrap_or_else(|e| e.into_inner()), settings);
+        if before.share_drives != drives {
+            // Tell paired computers, so they show or remove this one's drives.
+            let writers: Vec<_> = self
+                .0
+                .state()
+                .sessions
+                .values()
+                .filter(|s| s.phase == Phase::Connected)
+                .map(|s| s.writer.clone())
+                .collect();
+            for w in writers {
+                send_on(&w, &Message::Drives(drives));
+            }
+        }
         self.0.changed();
         Ok(())
     }
@@ -413,7 +472,7 @@ impl Node {
 
     /// This side's person confirmed that both screens show the same code.
     pub fn confirm(&self, id: DeviceId) {
-        let send = {
+        let (send, paired) = {
             let mut st = self.0.state();
             let Some(session) = st.sessions.get_mut(&id) else {
                 return;
@@ -426,9 +485,12 @@ impl Node {
             if there {
                 complete_pairing(&mut st, id);
             }
-            writer
+            (writer, there)
         };
         send_on(&send, &Message::PairConfirm);
+        if paired {
+            send_on(&send, &Message::Drives(self.0.settings().share_drives));
+        }
         self.0.changed();
     }
 
@@ -467,6 +529,7 @@ impl Node {
         for w in writers {
             lock(&w).shutdown();
         }
+        crate::drives::forget_all(&self.0);
     }
 }
 
@@ -734,6 +797,11 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
             crate::screen::serve(inner, remote, ch, request);
             return Ok(());
         }
+        // A paired computer opening our drives.
+        Message::OpenDrives if !dialed => {
+            crate::drives::serve(inner, remote, ch);
+            return Ok(());
+        }
         _ => return Err(Error::Protocol),
     };
     let listens_on = SocketAddr::new(remote_ip, port);
@@ -778,6 +846,9 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
     if pairing && !dialed {
         (inner.notify)(Event::PairingRequested { id: remote, name });
     }
+    if !pairing {
+        send_on(&writer, &Message::Drives(inner.settings().share_drives));
+    }
 
     // Ends on disconnect, timeout, a garbled message, or the other side
     // leaving; all of them just close the connection.
@@ -790,6 +861,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
             st.sessions.remove(&remote);
         }
     }
+    crate::drives::forget(inner, remote, Some(serial));
     inner.changed();
     Ok(())
 }
@@ -811,20 +883,28 @@ fn read_loop(
             Message::Ping => send_on(writer, &Message::Pong),
             Message::Pong => {}
             Message::PairConfirm => {
-                {
+                let paired = {
                     let mut st = inner.state();
                     let Some(session) = st.sessions.get_mut(&remote).filter(|s| s.serial == serial) else {
                         return Ok(());
                     };
-                    if let Phase::Pairing { here, .. } = session.phase {
-                        session.phase = Phase::Pairing { here, there: true };
-                        if here {
-                            complete_pairing(&mut st, remote);
+                    match session.phase {
+                        Phase::Pairing { here, .. } => {
+                            session.phase = Phase::Pairing { here, there: true };
+                            if here {
+                                complete_pairing(&mut st, remote);
+                            }
+                            here
                         }
+                        Phase::Connected => false,
                     }
+                };
+                if paired {
+                    send_on(writer, &Message::Drives(inner.settings().share_drives));
                 }
                 inner.changed();
             }
+            Message::Drives(open) => crate::drives::offered(inner, remote, serial, open),
             Message::PairReject => return Ok(()),
             Message::Unpair => {
                 let mut st = inner.state();
@@ -881,6 +961,9 @@ fn read_loop(
             | Message::Keyframe
             | Message::Shown
             | Message::ShowMonitor(_)
+            | Message::OpenDrives
+            | Message::DrivesStart
+            | Message::DrivesError(_)
             | Message::Thumbnails(_) => {}
         }
     }
@@ -1030,6 +1113,7 @@ pub(crate) mod tests {
             clipboard: clipboard.map(|c| Box::new(c) as Box<dyn Clipboard>),
             screens: None,
             desktops: None,
+            mounter: None,
         };
         Node::start(config, |_| {}).unwrap()
     }

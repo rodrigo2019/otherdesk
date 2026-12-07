@@ -1,0 +1,1212 @@
+//! Another computer's drives as a drive here, through WinFsp
+//! (<https://winfsp.dev>): a file system driver that hands every file
+//! operation on the drive to this process, which asks the other computer.
+//!
+//! WinFsp is installed separately; its DLL is loaded when the first drive is
+//! mounted, so Otherdesk builds and runs without it (and stays under its own
+//! license: WinFsp's exception for open-source programs covers using it this
+//! way). The structures below follow WinFsp 2's `winfsp.h` and `fsctl.h`.
+
+#![allow(unsafe_code)]
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use otherdesk_proto::{FsError, FsInfo, FsOk, FsOp};
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAGS_AND_ATTRIBUTES, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    SetFileAttributesW,
+};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::core::{PCSTR, PCWSTR};
+
+use crate::drives::{DriveMounter, DriveSource, MountedDrive};
+use crate::{PlatformError, Result};
+
+/// The file system name our drives report, which is also how we tell them
+/// from this computer's own drives.
+const FS_NAME: &str = "Otherdesk";
+
+#[cfg(target_arch = "aarch64")]
+const DLL: &str = "winfsp-a64.dll";
+#[cfg(not(target_arch = "aarch64"))]
+const DLL: &str = "winfsp-x64.dll";
+
+type NtStatus = i32;
+
+const STATUS_SUCCESS: NtStatus = 0;
+const STATUS_BUFFER_OVERFLOW: NtStatus = 0x8000_0005_u32 as i32;
+const STATUS_END_OF_FILE: NtStatus = 0xC000_0011_u32 as i32;
+const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022_u32 as i32;
+const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034_u32 as i32;
+const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035_u32 as i32;
+const STATUS_SHARING_VIOLATION: NtStatus = 0xC000_0043_u32 as i32;
+const STATUS_DISK_FULL: NtStatus = 0xC000_007F_u32 as i32;
+const STATUS_FILE_IS_A_DIRECTORY: NtStatus = 0xC000_00BA_u32 as i32;
+const STATUS_UNEXPECTED_IO_ERROR: NtStatus = 0xC000_00E9_u32 as i32;
+const STATUS_DIRECTORY_NOT_EMPTY: NtStatus = 0xC000_0101_u32 as i32;
+const STATUS_NOT_A_DIRECTORY: NtStatus = 0xC000_0103_u32 as i32;
+
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+
+const FILE_DIRECTORY_FILE: u32 = 0x1;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const FILE_WRITE_DATA: u32 = 0x2;
+const FILE_APPEND_DATA: u32 = 0x4;
+const CLEANUP_DELETE: u32 = 0x1;
+
+const DRIVE_CDROM: u32 = 5;
+
+/// How long a folder's listing answers questions about what is in it, so
+/// that Explorer looking at every file of a folder (and for `desktop.ini`
+/// in it) doesn't cross the network each time.
+const LISTING_FRESH: Duration = Duration::from_secs(3);
+/// How long Windows may keep file and folder details before asking again.
+const INFO_TIMEOUT_MS: u32 = 1000;
+const SECTOR: u64 = 4096;
+
+// fsctl.h
+
+#[repr(C)]
+struct VolumeParams {
+    version: u16,
+    sector_size: u16,
+    sectors_per_allocation_unit: u16,
+    max_component_length: u16,
+    volume_creation_time: u64,
+    volume_serial_number: u32,
+    transact_timeout: u32,
+    irp_timeout: u32,
+    irp_capacity: u32,
+    file_info_timeout: u32,
+    flags: u32,
+    prefix: [u16; 192],
+    file_system_name: [u16; 16],
+    flags_v1: u32,
+    volume_info_timeout: u32,
+    dir_info_timeout: u32,
+    security_timeout: u32,
+    stream_info_timeout: u32,
+    ea_timeout: u32,
+    fsext_control_code: u32,
+    reserved32: [u32; 1],
+    reserved64: [u64; 2],
+}
+const _: () = assert!(size_of::<VolumeParams>() == 504);
+
+// Bits of `VolumeParams::flags`.
+const CASE_PRESERVED_NAMES: u32 = 1 << 1;
+const UNICODE_ON_DISK: u32 = 1 << 2;
+const PERSISTENT_ACLS: u32 = 1 << 3;
+const POST_CLEANUP_WHEN_MODIFIED_ONLY: u32 = 1 << 10;
+const FLUSH_AND_PURGE_ON_CLEANUP: u32 = 1 << 14;
+const UM_FILE_CONTEXT_IS_USER_CONTEXT2: u32 = 1 << 16;
+
+#[repr(C)]
+struct VolumeInfo {
+    total_size: u64,
+    free_size: u64,
+    volume_label_length: u16,
+    volume_label: [u16; 32],
+}
+const _: () = assert!(size_of::<VolumeInfo>() == 88);
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FileInfo {
+    file_attributes: u32,
+    reparse_tag: u32,
+    allocation_size: u64,
+    file_size: u64,
+    creation_time: u64,
+    last_access_time: u64,
+    last_write_time: u64,
+    change_time: u64,
+    index_number: u64,
+    hard_links: u32,
+    ea_size: u32,
+}
+const _: () = assert!(size_of::<FileInfo>() == 72);
+
+/// `FSP_FSCTL_DIR_INFO` with room for the longest name.
+#[repr(C)]
+struct DirInfo {
+    size: u16,
+    file_info: FileInfo,
+    next_offset: [u8; 24],
+    name: [u16; 256],
+}
+const DIR_INFO_HEAD: usize = 104;
+const _: () = assert!(std::mem::offset_of!(DirInfo, name) == DIR_INFO_HEAD);
+
+// winfsp.h
+
+/// The start of `FSP_FILE_SYSTEM`: all we touch of it.
+#[repr(C)]
+struct FileSystemHead {
+    version: u16,
+    user_context: *mut c_void,
+}
+
+/// `FSP_FILE_SYSTEM_INTERFACE`: 64 operations, unset ones null.
+#[repr(C)]
+struct Interface([*const c_void; 64]);
+
+const GET_VOLUME_INFO: usize = 0;
+const GET_SECURITY_BY_NAME: usize = 2;
+const CREATE: usize = 3;
+const OPEN: usize = 4;
+const OVERWRITE: usize = 5;
+const CLEANUP: usize = 6;
+const CLOSE: usize = 7;
+const READ: usize = 8;
+const WRITE: usize = 9;
+const FLUSH: usize = 10;
+const GET_FILE_INFO: usize = 11;
+const SET_BASIC_INFO: usize = 12;
+const SET_FILE_SIZE: usize = 13;
+const CAN_DELETE: usize = 14;
+const RENAME: usize = 15;
+const GET_SECURITY: usize = 16;
+const SET_SECURITY: usize = 17;
+const READ_DIRECTORY: usize = 18;
+
+type Fs = *mut c_void;
+type Ctx = *mut c_void;
+type Wstr = *const u16;
+
+struct Api {
+    create: unsafe extern "C" fn(Wstr, *const VolumeParams, *const Interface, *mut Fs) -> NtStatus,
+    delete: unsafe extern "C" fn(Fs),
+    set_mount_point: unsafe extern "C" fn(Fs, Wstr) -> NtStatus,
+    remove_mount_point: unsafe extern "C" fn(Fs),
+    start_dispatcher: unsafe extern "C" fn(Fs, u32) -> NtStatus,
+    stop_dispatcher: unsafe extern "C" fn(Fs),
+    mount_point: unsafe extern "C" fn(Fs) -> Wstr,
+    add_dir_info: unsafe extern "C" fn(*mut DirInfo, *mut c_void, u32, *mut u32) -> u8,
+}
+
+// SAFETY: plain function pointers into a DLL that stays loaded.
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+fn api() -> Result<&'static Api> {
+    static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
+    API.get_or_init(load)
+        .as_ref()
+        .map_err(|e| if e.is_empty() { PlatformError::NotInstalled("WinFsp") } else { PlatformError::Os(e.clone()) })
+}
+
+/// Loads WinFsp's DLL: from the DLL search path, or from where its
+/// installer put it. An empty error means it isn't installed.
+fn load() -> std::result::Result<Api, String> {
+    let module = match unsafe { LoadLibraryW(PCWSTR(wide(DLL).as_ptr())) } {
+        Ok(m) => m,
+        Err(_) => {
+            let mut dir = [0u16; 260];
+            let mut size = size_of_val(&dir) as u32;
+            let found = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(wide("SOFTWARE\\WOW6432Node\\WinFsp").as_ptr()),
+                    PCWSTR(wide("InstallDir").as_ptr()),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(dir.as_mut_ptr().cast()),
+                    Some(&mut size),
+                )
+            };
+            if found.is_err() {
+                return Err(String::new());
+            }
+            let dir = String::from_utf16_lossy(&dir[..(size as usize / 2).saturating_sub(1)]);
+            let path = Path::new(&dir).join("bin").join(DLL);
+            unsafe { LoadLibraryW(PCWSTR(wide(&path.to_string_lossy()).as_ptr())) }
+                .map_err(|e| format!("loading {}: {e}", path.display()))?
+        }
+    };
+    let get = |name: &str| -> std::result::Result<*const c_void, String> {
+        let cname = format!("{name}\0");
+        unsafe { GetProcAddress(module, PCSTR(cname.as_ptr())) }
+            .map(|f| f as *const c_void)
+            .ok_or_else(|| format!("{DLL} has no {name}; update WinFsp"))
+    };
+    /// An export as the function type of the field it goes in.
+    unsafe fn as_fn<F: Copy>(p: *const c_void) -> F {
+        const { assert!(size_of::<F>() == size_of::<*const c_void>()) };
+        // SAFETY: the caller names the export's real C signature.
+        unsafe { std::mem::transmute_copy(&p) }
+    }
+    // SAFETY: each pointer is the export of that name, whose C signature
+    // the field's type repeats.
+    unsafe {
+        Ok(Api {
+            create: as_fn(get("FspFileSystemCreate")?),
+            delete: as_fn(get("FspFileSystemDelete")?),
+            set_mount_point: as_fn(get("FspFileSystemSetMountPoint")?),
+            remove_mount_point: as_fn(get("FspFileSystemRemoveMountPoint")?),
+            start_dispatcher: as_fn(get("FspFileSystemStartDispatcher")?),
+            stop_dispatcher: as_fn(get("FspFileSystemStopDispatcher")?),
+            mount_point: as_fn(get("FspFileSystemMountPointF")?),
+            add_dir_info: as_fn(get("FspFileSystemAddDirInfo")?),
+        })
+    }
+}
+
+pub(crate) struct WinFspMounter;
+
+impl DriveMounter for WinFspMounter {
+    fn mount(&self, label: &str, source: Arc<dyn DriveSource>) -> Result<Box<dyn MountedDrive>> {
+        let api = api()?;
+        let volume = Volume::new(label, source)?;
+        // Known before the drive shows, so Explorer's first look has it.
+        let got = Space::fetch(&*volume.source);
+        volume.space.lock().unwrap_or_else(|e| e.into_inner()).set(got);
+        let volume = Box::into_raw(Box::new(volume));
+        let mut params: VolumeParams = unsafe { std::mem::zeroed() };
+        params.version = size_of::<VolumeParams>() as u16;
+        params.sector_size = SECTOR as u16;
+        params.sectors_per_allocation_unit = 1;
+        params.max_component_length = 255;
+        params.volume_creation_time = filetime(SystemTime::now());
+        params.volume_serial_number =
+            label.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16_777_619));
+        params.file_info_timeout = INFO_TIMEOUT_MS;
+        params.flags = CASE_PRESERVED_NAMES
+            | UNICODE_ON_DISK
+            | PERSISTENT_ACLS
+            | POST_CLEANUP_WHEN_MODIFIED_ONLY
+            | FLUSH_AND_PURGE_ON_CLEANUP
+            | UM_FILE_CONTEXT_IS_USER_CONTEXT2;
+        for (slot, c) in params.file_system_name.iter_mut().zip(FS_NAME.encode_utf16()) {
+            *slot = c;
+        }
+
+        let mut fs: Fs = std::ptr::null_mut();
+        let device = wide("WinFsp.Disk");
+        // SAFETY: the parameters and interface outlive the call (WinFsp
+        // copies what it keeps of them), and `volume` lives until the drive
+        // is dropped, after the dispatcher stopped.
+        unsafe {
+            let status = (api.create)(device.as_ptr(), &params, interface(), &mut fs);
+            if status != STATUS_SUCCESS {
+                drop(Box::from_raw(volume));
+                return Err(status_error("making the drive", status));
+            }
+            (*fs.cast::<FileSystemHead>()).user_context = volume.cast();
+            let drive = WinFspDrive { api, fs, volume };
+            let status = (api.set_mount_point)(fs, std::ptr::null());
+            if status != STATUS_SUCCESS {
+                return Err(status_error("giving the drive a letter", status));
+            }
+            let status = (api.start_dispatcher)(fs, 0);
+            if status != STATUS_SUCCESS {
+                return Err(status_error("starting the drive", status));
+            }
+            Ok(Box::new(drive))
+        }
+    }
+
+    fn show(&self, path: &str) -> Result<()> {
+        let folder = format!("{}\\", path.trim_end_matches('\\'));
+        std::process::Command::new("explorer.exe")
+            .arg(folder)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| PlatformError::Os(format!("opening Explorer: {e}")))
+    }
+}
+
+fn status_error(doing: &str, status: NtStatus) -> PlatformError {
+    PlatformError::Os(format!("{doing}: WinFsp error 0x{:08X}", status as u32))
+}
+
+fn interface() -> &'static Interface {
+    struct Shared(Interface);
+    // SAFETY: function pointers, never changed.
+    unsafe impl Sync for Shared {}
+    unsafe impl Send for Shared {}
+    static INTERFACE: OnceLock<Shared> = OnceLock::new();
+    &INTERFACE
+        .get_or_init(|| {
+            let mut slots = [std::ptr::null::<c_void>(); 64];
+            slots[GET_VOLUME_INFO] = get_volume_info as *const c_void;
+            slots[GET_SECURITY_BY_NAME] = get_security_by_name as *const c_void;
+            slots[CREATE] = create as *const c_void;
+            slots[OPEN] = open as *const c_void;
+            slots[OVERWRITE] = overwrite as *const c_void;
+            slots[CLEANUP] = cleanup as *const c_void;
+            slots[CLOSE] = close as *const c_void;
+            slots[READ] = read as *const c_void;
+            slots[WRITE] = write as *const c_void;
+            slots[FLUSH] = flush as *const c_void;
+            slots[GET_FILE_INFO] = get_file_info as *const c_void;
+            slots[SET_BASIC_INFO] = set_basic_info as *const c_void;
+            slots[SET_FILE_SIZE] = set_file_size as *const c_void;
+            slots[CAN_DELETE] = can_delete as *const c_void;
+            slots[RENAME] = rename as *const c_void;
+            slots[GET_SECURITY] = get_security as *const c_void;
+            slots[SET_SECURITY] = set_security as *const c_void;
+            slots[READ_DIRECTORY] = read_directory as *const c_void;
+            Shared(Interface(slots))
+        })
+        .0
+}
+
+struct WinFspDrive {
+    api: &'static Api,
+    fs: Fs,
+    volume: *mut Volume,
+}
+
+// SAFETY: WinFsp's file system object may be stopped and deleted from any
+// thread; `Volume` is Sync.
+unsafe impl Send for WinFspDrive {}
+
+impl MountedDrive for WinFspDrive {
+    fn path(&self) -> String {
+        // SAFETY: the file system is alive while we are.
+        unsafe { from_wide((self.api.mount_point)(self.fs)) }
+    }
+}
+
+impl Drop for WinFspDrive {
+    fn drop(&mut self) {
+        // SAFETY: the letter goes first so nothing new starts, then the
+        // dispatcher (waiting for operations under way), then the rest;
+        // only then is nothing left that uses the volume.
+        unsafe {
+            (self.api.remove_mount_point)(self.fs);
+            (self.api.stop_dispatcher)(self.fs);
+            (self.api.delete)(self.fs);
+            drop(Box::from_raw(self.volume));
+        }
+    }
+}
+
+/// Folders listed lately, by path in lower case: when, and their entries.
+type Listings = HashMap<String, (Instant, HashMap<String, FsInfo>)>;
+
+/// One mounted drive: where its files come from, and what we remember.
+struct Volume {
+    source: Arc<dyn DriveSource>,
+    label: Vec<u16>,
+    /// Every file and folder's security descriptor: everyone may do
+    /// anything; the other computer decides what really happens.
+    security: Vec<u8>,
+    /// Folders listed lately, by lowercased path: when, and their entries
+    /// by lowercased name.
+    listings: Mutex<Listings>,
+    /// Size and free space, refreshed in the background: see
+    /// [`get_volume_info`].
+    space: Arc<Mutex<Space>>,
+}
+
+#[derive(Default)]
+struct Space {
+    at: Option<Instant>,
+    total: u64,
+    free: u64,
+    refreshing: bool,
+}
+
+impl Space {
+    fn fetch(source: &dyn DriveSource) -> Option<(u64, u64)> {
+        match source.call(FsOp::Space, &[]) {
+            Ok((FsOk::Space { total, free }, _)) => Some((total, free)),
+            _ => None,
+        }
+    }
+
+    fn set(&mut self, got: Option<(u64, u64)>) {
+        self.at = Some(Instant::now());
+        self.refreshing = false;
+        if let Some((total, free)) = got {
+            (self.total, self.free) = (total, free);
+        }
+    }
+}
+
+impl Volume {
+    fn new(label: &str, source: Arc<dyn DriveSource>) -> Result<Self> {
+        let mut label: Vec<u16> = label.encode_utf16().collect();
+        label.truncate(32);
+        Ok(Volume {
+            source,
+            label,
+            security: security_descriptor("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)")?,
+            listings: Mutex::new(HashMap::new()),
+            space: Arc::default(),
+        })
+    }
+
+    fn call(&self, op: FsOp, data: &[u8]) -> std::result::Result<(FsOk, Vec<u8>), FsError> {
+        self.source.call(op, data)
+    }
+
+    fn info(&self, op: FsOp) -> std::result::Result<FsInfo, FsError> {
+        match self.call(op, &[])? {
+            (FsOk::Info(info), _) => Ok(info),
+            _ => Err(unexpected()),
+        }
+    }
+
+    fn done(&self, op: FsOp) -> std::result::Result<(), FsError> {
+        match self.call(op, &[])? {
+            (FsOk::Done, _) => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    fn listings(&self) -> MutexGuard<'_, Listings> {
+        self.listings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stat(&self, path: &str) -> std::result::Result<FsInfo, FsError> {
+        if path.is_empty() {
+            return Ok(FsInfo {
+                name: String::new(),
+                dir: true,
+                size: 0,
+                attributes: FILE_ATTRIBUTE_DIRECTORY,
+                created: 0,
+                accessed: 0,
+                modified: 0,
+            });
+        }
+        let (parent, name) = split(path);
+        if let Some((at, entries)) = self.listings().get(&parent.to_lowercase())
+            && at.elapsed() < LISTING_FRESH
+        {
+            return entries.get(&name.to_lowercase()).cloned().ok_or(FsError::NotFound);
+        }
+        self.info(FsOp::Stat { path: path.to_owned() })
+    }
+
+    fn list(&self, path: &str) -> std::result::Result<Vec<FsInfo>, FsError> {
+        let entries = match self.call(FsOp::List { path: path.to_owned() }, &[])? {
+            (FsOk::List(entries), _) => entries,
+            _ => return Err(unexpected()),
+        };
+        let by_name = entries.iter().map(|e| (e.name.to_lowercase(), e.clone())).collect();
+        self.listings().insert(path.to_lowercase(), (Instant::now(), by_name));
+        Ok(entries)
+    }
+
+    /// Something at `path` changed: what we remember of it, and of the
+    /// folder it is in, is out of date.
+    fn forget(&self, path: &str) {
+        let mut listings = self.listings();
+        listings.remove(&path.to_lowercase());
+        listings.remove(&split(path).0.to_lowercase());
+    }
+}
+
+fn unexpected() -> FsError {
+    FsError::Other("the other computer answered something unexpected".into())
+}
+
+/// An open file or folder.
+struct Open {
+    path: Mutex<String>,
+    dir: bool,
+    write: bool,
+    /// The other computer's handle, opened the first time the contents are
+    /// needed: Explorer opens many files only to look at their details.
+    remote: Mutex<Option<u64>>,
+    /// The folder's entries as last listed, for reading it in parts.
+    listing: Mutex<Vec<FsInfo>>,
+}
+
+impl Open {
+    fn path(&self) -> String {
+        self.path.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn handle(&self, volume: &Volume) -> std::result::Result<u64, FsError> {
+        let mut remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = *remote {
+            return Ok(h);
+        }
+        let path = self.path();
+        let opened = volume.call(FsOp::Open { path: path.clone(), write: self.write, create: false }, &[]);
+        // A read-only or busy file can often still be read: then only
+        // writing to it fails.
+        let opened = match opened {
+            Err(FsError::Denied | FsError::InUse) if self.write => {
+                volume.call(FsOp::Open { path, write: false, create: false }, &[])
+            }
+            other => other,
+        };
+        match opened? {
+            (FsOk::Opened { handle, .. }, _) => {
+                *remote = Some(handle);
+                Ok(handle)
+            }
+            _ => Err(unexpected()),
+        }
+    }
+
+    fn close_remote(&self, volume: &Volume) {
+        if let Some(handle) = self.remote.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = volume.done(FsOp::Close { handle });
+        }
+    }
+}
+
+// The operations. Each runs on one of WinFsp's dispatcher threads.
+
+/// The volume a callback is for.
+///
+/// # Safety
+/// `fs` is one of our file systems, whose user context is its `Volume`.
+unsafe fn volume<'a>(fs: Fs) -> &'a Volume {
+    unsafe { &*(*fs.cast::<FileSystemHead>()).user_context.cast::<Volume>() }
+}
+
+/// # Safety
+/// `ctx` came from `create` or `open` and isn't closed yet.
+unsafe fn opened<'a>(ctx: Ctx) -> &'a Open {
+    unsafe { &*ctx.cast::<Open>() }
+}
+
+/// Runs an operation, turning its error, or a panic, into a status:
+/// unwinding into WinFsp would abort the app.
+fn guard(f: impl FnOnce() -> std::result::Result<(), FsError>) -> NtStatus {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(())) => STATUS_SUCCESS,
+        Ok(Err(e)) => status_of(&e),
+        Err(_) => STATUS_UNEXPECTED_IO_ERROR,
+    }
+}
+
+fn status_of(e: &FsError) -> NtStatus {
+    match e {
+        FsError::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
+        FsError::Exists => STATUS_OBJECT_NAME_COLLISION,
+        FsError::Denied => STATUS_ACCESS_DENIED,
+        FsError::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+        FsError::InUse => STATUS_SHARING_VIOLATION,
+        FsError::NotADirectory => STATUS_NOT_A_DIRECTORY,
+        FsError::IsADirectory => STATUS_FILE_IS_A_DIRECTORY,
+        FsError::Full => STATUS_DISK_FULL,
+        FsError::Other(_) => STATUS_UNEXPECTED_IO_ERROR,
+    }
+}
+
+/// Fails with this status, for the few that aren't an [`FsError`].
+struct Status(NtStatus);
+
+fn guard_status(f: impl FnOnce() -> std::result::Result<(), Status>) -> NtStatus {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(())) => STATUS_SUCCESS,
+        Ok(Err(Status(s))) => s,
+        Err(_) => STATUS_UNEXPECTED_IO_ERROR,
+    }
+}
+
+impl From<FsError> for Status {
+    fn from(e: FsError) -> Self {
+        Status(status_of(&e))
+    }
+}
+
+/// Answers from memory, never waiting for the other computer: to tell its
+/// own drives from ours, it asks Windows about every drive it has, ours too,
+/// which lands here. Waiting for it then would wait for ourselves.
+unsafe extern "C" fn get_volume_info(fs: Fs, info: *mut VolumeInfo) -> NtStatus {
+    guard(|| {
+        let v = unsafe { volume(fs) };
+        let (total, free) = {
+            let mut space = v.space.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = space.at.is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
+            if stale && !space.refreshing {
+                space.refreshing = true;
+                let (source, space) = (v.source.clone(), v.space.clone());
+                std::thread::spawn(move || {
+                    let got = Space::fetch(&*source);
+                    space.lock().unwrap_or_else(|e| e.into_inner()).set(got);
+                });
+            }
+            (space.total, space.free)
+        };
+        let info = unsafe { &mut *info };
+        info.total_size = total;
+        info.free_size = free;
+        info.volume_label = [0; 32];
+        info.volume_label[..v.label.len()].copy_from_slice(&v.label);
+        info.volume_label_length = (v.label.len() * 2) as u16;
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn get_security_by_name(
+    fs: Fs,
+    name: Wstr,
+    attributes: *mut u32,
+    descriptor: *mut c_void,
+    descriptor_size: *mut usize,
+) -> NtStatus {
+    guard_status(|| {
+        let v = unsafe { volume(fs) };
+        let info = v.stat(&wire_path(name))?;
+        if !attributes.is_null() {
+            unsafe { *attributes = file_info(&info).file_attributes };
+        }
+        unsafe { copy_security(v, descriptor, descriptor_size) }
+    })
+}
+
+/// # Safety
+/// `descriptor` has room for `*descriptor_size` bytes; either may be null.
+unsafe fn copy_security(
+    v: &Volume,
+    descriptor: *mut c_void,
+    descriptor_size: *mut usize,
+) -> std::result::Result<(), Status> {
+    if descriptor_size.is_null() {
+        return Ok(());
+    }
+    let room = unsafe { *descriptor_size };
+    unsafe { *descriptor_size = v.security.len() };
+    if room < v.security.len() {
+        return Err(Status(STATUS_BUFFER_OVERFLOW));
+    }
+    if !descriptor.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(v.security.as_ptr(), descriptor.cast(), v.security.len()) };
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn create(
+    fs: Fs,
+    name: Wstr,
+    options: u32,
+    _granted: u32,
+    attributes: u32,
+    _descriptor: *mut c_void,
+    _allocation: u64,
+    ctx: *mut Ctx,
+    out: *mut FileInfo,
+) -> NtStatus {
+    guard(|| {
+        let v = unsafe { volume(fs) };
+        let path = wire_path(name);
+        if depth(&path) < 2 {
+            // Drives can't be made from here.
+            return Err(FsError::Denied);
+        }
+        let dir = options & FILE_DIRECTORY_FILE != 0;
+        v.forget(&path);
+        let (mut info, handle) = if dir {
+            (v.info(FsOp::MakeDir { path: path.clone() })?, None)
+        } else {
+            match v.call(FsOp::Open { path: path.clone(), write: true, create: true }, &[])? {
+                (FsOk::Opened { handle, info }, _) => (info, Some(handle)),
+                _ => return Err(unexpected()),
+            }
+        };
+        let extra = attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        if extra != 0 {
+            let set = FsOp::SetInfo {
+                path: path.clone(),
+                attributes: Some(attributes & !FILE_ATTRIBUTE_DIRECTORY),
+                created: None,
+                accessed: None,
+                modified: None,
+            };
+            if let Ok(i) = v.info(set) {
+                info = i;
+            }
+        }
+        let open = Open {
+            path: Mutex::new(path),
+            dir,
+            write: true,
+            remote: Mutex::new(handle),
+            listing: Mutex::new(Vec::new()),
+        };
+        unsafe {
+            *ctx = Box::into_raw(Box::new(open)).cast();
+            *out = file_info(&info);
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn open(
+    fs: Fs,
+    name: Wstr,
+    options: u32,
+    granted: u32,
+    ctx: *mut Ctx,
+    out: *mut FileInfo,
+) -> NtStatus {
+    guard(|| {
+        let v = unsafe { volume(fs) };
+        let path = wire_path(name);
+        let info = v.stat(&path)?;
+        if options & FILE_DIRECTORY_FILE != 0 && !info.dir {
+            return Err(FsError::NotADirectory);
+        }
+        if options & FILE_NON_DIRECTORY_FILE != 0 && info.dir {
+            return Err(FsError::IsADirectory);
+        }
+        let open = Open {
+            path: Mutex::new(path),
+            dir: info.dir,
+            write: granted & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0,
+            remote: Mutex::new(None),
+            listing: Mutex::new(Vec::new()),
+        };
+        unsafe {
+            *ctx = Box::into_raw(Box::new(open)).cast();
+            *out = file_info(&info);
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn overwrite(
+    fs: Fs,
+    ctx: Ctx,
+    attributes: u32,
+    replace: u8,
+    _allocation: u64,
+    out: *mut FileInfo,
+) -> NtStatus {
+    guard(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let handle = o.handle(v)?;
+        v.forget(&o.path());
+        let mut info = v.info(FsOp::SetSize { handle, size: 0 })?;
+        if replace != 0 || attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
+            let set = FsOp::SetInfo {
+                path: o.path(),
+                attributes: Some(if replace != 0 { attributes } else { info.attributes | attributes }),
+                created: None,
+                accessed: None,
+                modified: None,
+            };
+            if let Ok(i) = v.info(set) {
+                info = i;
+            }
+        }
+        unsafe { *out = file_info(&info) };
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn cleanup(fs: Fs, ctx: Ctx, _name: Wstr, flags: u32) {
+    let _ = guard(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        if flags & CLEANUP_DELETE != 0 {
+            o.close_remote(v);
+            let path = o.path();
+            v.forget(&path);
+            // Windows has no way to report this failing.
+            let _ = v.done(FsOp::Delete { path, dir: o.dir });
+        }
+        Ok(())
+    });
+}
+
+unsafe extern "C" fn close(fs: Fs, ctx: Ctx) {
+    let _ = guard(|| {
+        let v = unsafe { volume(fs) };
+        // SAFETY: WinFsp closes each context once, last.
+        let o = unsafe { Box::from_raw(ctx.cast::<Open>()) };
+        o.close_remote(v);
+        Ok(())
+    });
+}
+
+unsafe extern "C" fn read(fs: Fs, ctx: Ctx, buffer: *mut c_void, offset: u64, len: u32, done: *mut u32) -> NtStatus {
+    guard_status(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let handle = o.handle(v)?;
+        let data = match v.call(FsOp::Read { handle, offset, len }, &[])? {
+            (FsOk::Data { .. }, data) => data,
+            _ => return Err(unexpected().into()),
+        };
+        if data.is_empty() && len > 0 {
+            return Err(Status(STATUS_END_OF_FILE));
+        }
+        let n = data.len().min(len as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), buffer.cast::<u8>(), n);
+            *done = n as u32;
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn write(
+    fs: Fs,
+    ctx: Ctx,
+    buffer: *const c_void,
+    offset: u64,
+    len: u32,
+    to_end: u8,
+    constrained: u8,
+    done: *mut u32,
+    out: *mut FileInfo,
+) -> NtStatus {
+    guard(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let handle = o.handle(v)?;
+        let data = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), len as usize) };
+        let op = FsOp::Write { handle, offset: (to_end == 0).then_some(offset), len, within: constrained != 0 };
+        v.forget(&o.path());
+        match v.call(op, data)? {
+            (FsOk::Written { len, info }, _) => unsafe {
+                *done = len;
+                *out = file_info(&info);
+            },
+            _ => return Err(unexpected()),
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn flush(fs: Fs, ctx: Ctx, out: *mut FileInfo) -> NtStatus {
+    guard(|| {
+        if ctx.is_null() {
+            // The whole drive: nothing kept here.
+            return Ok(());
+        }
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let handle = *o.remote.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = handle {
+            v.done(FsOp::Flush { handle })?;
+        }
+        if !out.is_null() {
+            let info = v.stat(&o.path())?;
+            unsafe { *out = file_info(&info) };
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn get_file_info(fs: Fs, ctx: Ctx, out: *mut FileInfo) -> NtStatus {
+    guard(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let info = v.stat(&o.path())?;
+        unsafe { *out = file_info(&info) };
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn set_basic_info(
+    fs: Fs,
+    ctx: Ctx,
+    attributes: u32,
+    created: u64,
+    accessed: u64,
+    modified: u64,
+    _changed: u64,
+    out: *mut FileInfo,
+) -> NtStatus {
+    guard(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let path = o.path();
+        if depth(&path) < 2 {
+            let info = v.stat(&path)?;
+            unsafe { *out = file_info(&info) };
+            return Ok(());
+        }
+        let some = |t: u64| (t != 0).then_some(t);
+        let op = FsOp::SetInfo {
+            path: path.clone(),
+            attributes: (attributes != INVALID_FILE_ATTRIBUTES).then_some(attributes & !FILE_ATTRIBUTE_DIRECTORY),
+            created: some(created),
+            accessed: some(accessed),
+            modified: some(modified),
+        };
+        v.forget(&path);
+        let info = v.info(op)?;
+        unsafe { *out = file_info(&info) };
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn set_file_size(fs: Fs, ctx: Ctx, size: u64, allocation: u8, out: *mut FileInfo) -> NtStatus {
+    guard(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let path = o.path();
+        let current = v.stat(&path)?;
+        // Room set aside for a file only matters here when it is less
+        // than what the file holds: then the file is cut short.
+        let info = if allocation == 0 || size < current.size {
+            let handle = o.handle(v)?;
+            v.forget(&path);
+            v.info(FsOp::SetSize { handle, size })?
+        } else {
+            current
+        };
+        unsafe { *out = file_info(&info) };
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn can_delete(fs: Fs, ctx: Ctx, _name: Wstr) -> NtStatus {
+    guard(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let path = o.path();
+        if depth(&path) < 2 {
+            return Err(FsError::Denied);
+        }
+        if o.dir && !v.list(&path)?.is_empty() {
+            return Err(FsError::NotEmpty);
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn rename(fs: Fs, ctx: Ctx, _name: Wstr, new_name: Wstr, replace: u8) -> NtStatus {
+    guard(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let from = o.path();
+        let to = wire_path(new_name);
+        if depth(&from) < 2 || depth(&to) < 2 {
+            return Err(FsError::Denied);
+        }
+        v.forget(&from);
+        v.forget(&to);
+        v.done(FsOp::Rename { from, to: to.clone(), replace: replace != 0 })?;
+        *o.path.lock().unwrap_or_else(|e| e.into_inner()) = to;
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn get_security(fs: Fs, _ctx: Ctx, descriptor: *mut c_void, descriptor_size: *mut usize) -> NtStatus {
+    guard_status(|| unsafe { copy_security(volume(fs), descriptor, descriptor_size) })
+}
+
+unsafe extern "C" fn set_security(_fs: Fs, _ctx: Ctx, _what: u32, _descriptor: *mut c_void) -> NtStatus {
+    // Permissions are the other computer's business; accept and move on.
+    STATUS_SUCCESS
+}
+
+unsafe extern "C" fn read_directory(
+    fs: Fs,
+    ctx: Ctx,
+    _pattern: Wstr,
+    marker: Wstr,
+    buffer: *mut c_void,
+    len: u32,
+    done: *mut u32,
+) -> NtStatus {
+    guard(|| {
+        let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        let api = api().map_err(|e| FsError::Other(e.to_string()))?;
+        let path = o.path();
+        let mut listing = o.listing.lock().unwrap_or_else(|e| e.into_inner());
+        if marker.is_null() || listing.is_empty() {
+            let mut entries = v.list(&path)?;
+            entries.sort_by_key(|e| e.name.to_lowercase());
+            let mut all = Vec::with_capacity(entries.len() + 2);
+            if !path.is_empty() {
+                let here = v.stat(&path).unwrap_or_else(|_| v.stat("").expect("the top level"));
+                all.push(FsInfo { name: ".".into(), ..here.clone() });
+                all.push(FsInfo { name: "..".into(), ..here });
+            }
+            all.extend(entries);
+            *listing = all;
+        }
+        // Go on after the entry named by the marker (the last one already
+        // given); if it is gone, after where it would be.
+        let start = if marker.is_null() {
+            0
+        } else {
+            let marker = unsafe { from_wide(marker) };
+            match listing.iter().position(|e| e.name.eq_ignore_ascii_case(&marker) || e.name == marker) {
+                Some(i) => i + 1,
+                None => {
+                    let key = marker.to_lowercase();
+                    listing
+                        .iter()
+                        .position(|e| e.name != "." && e.name != ".." && e.name.to_lowercase() > key)
+                        .unwrap_or(listing.len())
+                }
+            }
+        };
+        unsafe { *done = 0 };
+        for entry in &listing[start..] {
+            let name: Vec<u16> = entry.name.encode_utf16().collect();
+            if name.len() > 255 {
+                continue;
+            }
+            let mut d = DirInfo {
+                size: (DIR_INFO_HEAD + name.len() * 2) as u16,
+                file_info: file_info(entry),
+                next_offset: [0; 24],
+                name: [0; 256],
+            };
+            d.name[..name.len()].copy_from_slice(&name);
+            if unsafe { (api.add_dir_info)(&mut d, buffer, len, done) } == 0 {
+                // The buffer is full: Windows asks again from here.
+                return Ok(());
+            }
+        }
+        unsafe { (api.add_dir_info)(std::ptr::null_mut(), buffer, len, done) };
+        Ok(())
+    })
+}
+
+// Helpers.
+
+fn file_info(info: &FsInfo) -> FileInfo {
+    let mut attributes = info.attributes & !0x400; // no reparse points here
+    if info.dir {
+        attributes |= FILE_ATTRIBUTE_DIRECTORY;
+    } else if attributes == 0 {
+        attributes = FILE_ATTRIBUTE_NORMAL;
+    }
+    FileInfo {
+        file_attributes: attributes,
+        allocation_size: info.size.div_ceil(SECTOR) * SECTOR,
+        file_size: info.size,
+        creation_time: info.created,
+        last_access_time: info.accessed,
+        last_write_time: info.modified,
+        change_time: info.modified,
+        ..FileInfo::default()
+    }
+}
+
+/// WinFsp's `\C\Users` as the protocol's `C/Users`.
+fn wire_path(name: Wstr) -> String {
+    if name.is_null() {
+        return String::new();
+    }
+    let name = unsafe { from_wide(name) };
+    name.trim_matches('\\').replace('\\', "/")
+}
+
+/// How many folders deep `path` is: 0 for the top level, 1 for a drive.
+fn depth(path: &str) -> usize {
+    if path.is_empty() { 0 } else { path.split('/').count() }
+}
+
+/// `C/Users/ana` → (`C/Users`, `ana`).
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// # Safety
+/// `p` is null or a NUL-terminated UTF-16 string.
+unsafe fn from_wide(p: Wstr) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while unsafe { *p.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+}
+
+fn filetime(t: SystemTime) -> u64 {
+    const FROM_1601: u64 = 116_444_736_000_000_000;
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| FROM_1601 + (d.as_nanos() / 100) as u64)
+}
+
+fn security_descriptor(sddl: &str) -> Result<Vec<u8>> {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide(sddl).as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            Some(&mut size),
+        )
+        .map_err(|e| PlatformError::Os(format!("making the drive's permissions: {e}")))?;
+        let bytes = std::slice::from_raw_parts(sd.0.cast::<u8>(), size as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        Ok(bytes)
+    }
+}
+
+// This computer's own drives, for other computers to open.
+
+pub(crate) fn local_drives() -> Vec<char> {
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| char::from(b'A' + i)).filter(|&c| !is_ours(c)).collect()
+}
+
+/// Whether drive `letter` shows another computer.
+fn is_ours(letter: char) -> bool {
+    let root = wide(&format!("{letter}:\\"));
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_CDROM {
+        return false;
+    }
+    let mut name = [0u16; 32];
+    let ok = unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut name)) }.is_ok();
+    ok && unsafe { from_wide(name.as_ptr()) } == FS_NAME
+}
+
+pub(crate) fn disk_space(root: &Path) -> Option<(u64, u64)> {
+    let root: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    Some((total, free))
+}
+
+pub(crate) fn set_attributes(path: &Path, attributes: u32) -> Result<()> {
+    let attributes = if attributes == 0 { FILE_ATTRIBUTE_NORMAL } else { attributes };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attributes)) }
+        .map_err(|e| PlatformError::Os(format!("{}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_and_details_turn_into_windows_ones() {
+        let name = wide("\\C\\Users\\ana");
+        assert_eq!(wire_path(name.as_ptr()), "C/Users/ana");
+        assert_eq!(wire_path(wide("\\").as_ptr()), "");
+        assert_eq!((depth(""), depth("C"), depth("C/x")), (0, 1, 2));
+        assert_eq!(split("C/Users/ana"), ("C/Users", "ana"));
+        assert_eq!(split("C"), ("", "C"));
+        let info =
+            FsInfo { name: "a".into(), dir: false, size: 5000, attributes: 0, created: 1, accessed: 2, modified: 3 };
+        let fi = file_info(&info);
+        assert_eq!((fi.file_attributes, fi.allocation_size, fi.last_write_time), (FILE_ATTRIBUTE_NORMAL, 8192, 3));
+        let dir = file_info(&FsInfo { dir: true, attributes: 0x400 | 0x2, ..info });
+        assert_eq!(dir.file_attributes, FILE_ATTRIBUTE_DIRECTORY | 0x2);
+    }
+
+    #[test]
+    fn this_computer_has_drives_and_a_permissive_descriptor() {
+        let drives = local_drives();
+        assert!(drives.contains(&'C'), "{drives:?}");
+        let (total, free) = disk_space(Path::new("C:\\")).unwrap();
+        assert!(total > 0 && free <= total);
+        assert!(!security_descriptor("O:BAG:BAD:P(A;;FA;;;WD)").unwrap().is_empty());
+    }
+}

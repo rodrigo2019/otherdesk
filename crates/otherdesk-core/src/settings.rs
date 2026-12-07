@@ -21,6 +21,9 @@ pub struct Settings {
     /// Let paired computers see this one's screen (and, later, use its
     /// mouse and keyboard).
     pub share_screen: bool,
+    /// Let paired computers open this one's drives, with the access the
+    /// person signed in here has. Off until turned on.
+    pub share_drives: bool,
     /// Virtual desktops that show another computer: desktop ID (as the OS
     /// names it) → the computer's device ID, in hex.
     pub desktops: BTreeMap<String, String>,
@@ -54,6 +57,7 @@ impl Default for Settings {
             share_files: true,
             max_files_bytes: None,
             share_screen: true,
+            share_drives: false,
             desktops: BTreeMap::new(),
             stream: StreamSettings::default(),
         }
@@ -108,6 +112,7 @@ mod tests {
             share_files: false,
             max_files_bytes: Some(1 << 30),
             share_screen: false,
+            share_drives: true,
             desktops: [("{D1}".to_owned(), "ab".repeat(32))].into(),
             stream: StreamSettings { quality: StreamQuality::Saver, in_flight: 1, codec: Some(VideoCodec::Av1) },
         };

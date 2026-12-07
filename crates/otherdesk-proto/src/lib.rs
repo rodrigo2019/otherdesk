@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -91,6 +91,18 @@ pub enum Message {
     /// From the computer watching: show this monitor (an index into the
     /// last [`ScreenUpdate::Monitors`]).
     ShowMonitor(u8),
+    /// The receiver may now (`true`) or may no longer (`false`) open the
+    /// sender's drives. Sent once a paired connection is up, and again when
+    /// that setting changes.
+    Drives(bool),
+    /// Instead of `Hello`, on a connection of its own: let me use your
+    /// drives. The answer is `Hello`, then `DrivesStart` and a [`FsReply`]
+    /// to each [`FsRequest`] until the connection closes, or `DrivesError`.
+    OpenDrives,
+    /// Requests can be sent after this frame.
+    DrivesStart,
+    /// The drives can't be opened, and why.
+    DrivesError(String),
     /// From the computer watching: send small pictures of every monitor,
     /// each fitting in `width` by `height` pixels, now and whenever they
     /// change ([`ScreenUpdate::Thumbnail`]); `None` stops them. Asked for
@@ -164,6 +176,203 @@ impl Default for VideoFormat {
     fn default() -> Self {
         VideoFormat { codec: VideoCodec::H264, full_chroma: false }
     }
+}
+
+/// One request on a drives connection. Requests may be answered out of
+/// order: the reply carries the same `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FsRequest {
+    pub id: u64,
+    pub op: FsOp,
+}
+
+/// What a drives connection can ask. Paths are relative to the other
+/// computer's top level, folders separated by `/`: its top level lists one
+/// folder per drive (`C`, `D`), so `C/Users/ana/notes.txt` is
+/// `C:\Users\ana\notes.txt` on Windows. The empty path is the top level.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FsOp {
+    /// Keeps the connection open while nothing else is asked.
+    Ping,
+    /// What is at `path`.
+    Stat { path: String },
+    /// What is in the folder at `path`.
+    List { path: String },
+    /// Opens the file at `path` for reading, and for writing too when
+    /// `write`. With `create` it is made first, and fails if it exists.
+    /// Answered with [`FsOk::Opened`].
+    Open { path: String, write: bool, create: bool },
+    /// Makes the folder `path`; fails if something is there.
+    MakeDir { path: String },
+    /// Up to `len` bytes of an open file from `offset`. Answered with
+    /// [`FsOk::Data`], fewer bytes (or none) at the end of the file.
+    Read { handle: u64, offset: u64, len: u32 },
+    /// `len` bytes follow this request, to write at `offset`, or at the end
+    /// of the file when `None`. With `within`, only what fits in the file's
+    /// size now is written (the rest is dropped). Answered with
+    /// [`FsOk::Written`].
+    Write { handle: u64, offset: Option<u64>, len: u32, within: bool },
+    /// Makes an open file `size` bytes long.
+    SetSize { handle: u64, size: u64 },
+    /// Changes what is given; `None` keeps it. Times as in [`FsInfo`].
+    SetInfo {
+        path: String,
+        attributes: Option<u32>,
+        created: Option<u64>,
+        accessed: Option<u64>,
+        modified: Option<u64>,
+    },
+    /// Writes what an open file holds in memory to disk.
+    Flush { handle: u64 },
+    /// Done with an open file.
+    Close { handle: u64 },
+    /// Removes the file, or the empty folder when `dir`.
+    Delete { path: String, dir: bool },
+    /// Moves or renames; replaces a file at `to` only when `replace`.
+    Rename { from: String, to: String, replace: bool },
+    /// Size and free space of the drives, together.
+    Space,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FsReply {
+    pub id: u64,
+    pub result: Result<FsOk, FsError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FsOk {
+    Done,
+    Info(FsInfo),
+    List(Vec<FsInfo>),
+    Opened {
+        handle: u64,
+        info: FsInfo,
+    },
+    /// `len` bytes follow this reply.
+    Data {
+        len: u32,
+    },
+    /// How many bytes were written, and the file afterwards.
+    Written {
+        len: u32,
+        info: FsInfo,
+    },
+    Space {
+        total: u64,
+        free: u64,
+    },
+}
+
+/// A file or folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsInfo {
+    /// Its name in its folder; empty for the top level.
+    pub name: String,
+    pub dir: bool,
+    /// In bytes; 0 for folders.
+    pub size: u64,
+    /// Windows' `FILE_ATTRIBUTE_*` bits (read-only, hidden, system,
+    /// archive…).
+    pub attributes: u32,
+    /// Times in 100-nanosecond steps since 1601 (Windows' `FILETIME`); 0
+    /// when unknown.
+    pub created: u64,
+    pub accessed: u64,
+    pub modified: u64,
+}
+
+/// Why a request failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum FsError {
+    #[error("not found")]
+    NotFound,
+    #[error("already exists")]
+    Exists,
+    #[error("access denied")]
+    Denied,
+    #[error("the folder isn't empty")]
+    NotEmpty,
+    #[error("in use by another program")]
+    InUse,
+    #[error("not a folder")]
+    NotADirectory,
+    #[error("a folder, not a file")]
+    IsADirectory,
+    #[error("the disk is full")]
+    Full,
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Sends a request, and the bytes of a [`FsOp::Write`] right after it.
+pub fn write_fs_request<W: Write + ?Sized>(w: &mut W, request: &FsRequest, data: &[u8]) -> Result<(), ProtoError> {
+    write_json(w, request)?;
+    w.write_all(data)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Reads a request, and the bytes of a [`FsOp::Write`].
+pub fn read_fs_request<R: Read + ?Sized>(r: &mut R) -> Result<(FsRequest, Vec<u8>), ProtoError> {
+    let request: FsRequest = read_json(r)?;
+    let data = match request.op {
+        FsOp::Write { len, .. } => read_bytes(r, len)?,
+        _ => Vec::new(),
+    };
+    Ok((request, data))
+}
+
+/// Sends a reply, and the bytes of a [`FsOk::Data`] right after it.
+pub fn write_fs_reply<W: Write + ?Sized>(w: &mut W, reply: &FsReply, data: &[u8]) -> Result<(), ProtoError> {
+    write_json(w, reply)?;
+    w.write_all(data)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Reads a reply, and the bytes of a [`FsOk::Data`].
+pub fn read_fs_reply<R: Read + ?Sized>(r: &mut R) -> Result<(FsReply, Vec<u8>), ProtoError> {
+    let reply: FsReply = read_json(r)?;
+    let data = match reply.result {
+        Ok(FsOk::Data { len }) => read_bytes(r, len)?,
+        _ => Vec::new(),
+    };
+    Ok((reply, data))
+}
+
+fn write_json<W: Write + ?Sized, T: Serialize>(w: &mut W, value: &T) -> Result<(), ProtoError> {
+    let mut frame = vec![0u8; 4];
+    serde_json::to_writer(&mut frame, value)?;
+    let len = frame.len() - 4;
+    if len > MAX_FRAME_BYTES {
+        return Err(ProtoError::TooLarge(len));
+    }
+    frame[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    w.write_all(&frame)?;
+    Ok(())
+}
+
+fn read_json<R: Read + ?Sized, T: serde::de::DeserializeOwned>(r: &mut R) -> Result<T, ProtoError> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(ProtoError::TooLarge(len));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+fn read_bytes<R: Read + ?Sized>(r: &mut R, len: u32) -> Result<Vec<u8>, ProtoError> {
+    let len = len as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(ProtoError::TooLarge(len));
+    }
+    let mut data = vec![0u8; len];
+    r.read_exact(&mut data)?;
+    Ok(data)
 }
 
 /// One item of a screen stream: binary, not JSON, since it is most of what
@@ -507,15 +716,7 @@ pub fn write_frame<W: Write + ?Sized>(w: &mut W, frame: &[u8]) -> Result<(), Pro
 }
 
 pub fn read_message<R: Read + ?Sized>(r: &mut R) -> Result<Message, ProtoError> {
-    let mut len = [0u8; 4];
-    r.read_exact(&mut len)?;
-    let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME_BYTES {
-        return Err(ProtoError::TooLarge(len));
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
-    Ok(serde_json::from_slice(&body)?)
+    read_json(r)
 }
 
 #[cfg(test)]
@@ -557,6 +758,10 @@ mod tests {
             Message::Keyframe,
             Message::Shown,
             Message::ShowMonitor(1),
+            Message::Drives(true),
+            Message::OpenDrives,
+            Message::DrivesStart,
+            Message::DrivesError("off".into()),
             Message::Thumbnails(Some((320, 200))),
             Message::Thumbnails(None),
         ];
@@ -618,6 +823,46 @@ mod tests {
         let mut reader = wire.as_slice();
         for u in &updates {
             assert_eq!(&read_update(&mut reader).unwrap(), u);
+        }
+    }
+
+    #[test]
+    fn drive_requests_and_replies_carry_their_bytes() {
+        let info = FsInfo {
+            name: "notas.txt".into(),
+            dir: false,
+            size: 5,
+            attributes: 0x20,
+            created: 1,
+            accessed: 2,
+            modified: 3,
+        };
+        let requests = [
+            (FsRequest { id: 1, op: FsOp::List { path: "C/Users".into() } }, vec![]),
+            (FsRequest { id: 2, op: FsOp::Write { handle: 7, offset: None, len: 3, within: false } }, vec![1, 2, 3]),
+            (FsRequest { id: 3, op: FsOp::Rename { from: "C/a".into(), to: "C/b".into(), replace: true } }, vec![]),
+        ];
+        let replies = [
+            (FsReply { id: 1, result: Ok(FsOk::List(vec![info.clone()])) }, vec![]),
+            (FsReply { id: 2, result: Ok(FsOk::Data { len: 4 }) }, vec![9, 8, 7, 6]),
+            (FsReply { id: 3, result: Err(FsError::Other("não".into())) }, vec![]),
+            (FsReply { id: 4, result: Ok(FsOk::Written { len: 3, info }) }, vec![]),
+        ];
+        let mut wire = Vec::new();
+        for (r, data) in &requests {
+            write_fs_request(&mut wire, r, data).unwrap();
+        }
+        let mut reader = wire.as_slice();
+        for r in &requests {
+            assert_eq!(&read_fs_request(&mut reader).unwrap(), r);
+        }
+        let mut wire = Vec::new();
+        for (r, data) in &replies {
+            write_fs_reply(&mut wire, r, data).unwrap();
+        }
+        let mut reader = wire.as_slice();
+        for r in &replies {
+            assert_eq!(&read_fs_reply(&mut reader).unwrap(), r);
         }
     }
 

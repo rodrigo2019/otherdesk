@@ -8,6 +8,7 @@
 
 mod clipboard;
 pub mod discovery;
+mod drives;
 mod files;
 pub mod identity;
 pub mod node;
@@ -19,6 +20,7 @@ mod store;
 use std::path::PathBuf;
 
 pub use clipboard::{Copied, human_bytes};
+pub use drives::DriveState;
 pub use identity::{DeviceId, computer_name, default_home};
 pub use node::{ClipboardActivity, Computer, DesktopView, Event, Me, Node, NodeConfig, Snapshot, Status};
 pub use otherdesk_platform::DesktopId;

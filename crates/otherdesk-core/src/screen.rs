@@ -853,6 +853,7 @@ mod tests {
             clipboard: None,
             screens: Some(Arc::new(screens.clone())),
             desktops: Some(Box::new(desktops.clone())),
+            mounter: None,
         };
         Node::start(config, |_| {}).unwrap()
     }

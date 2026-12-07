@@ -11,6 +11,7 @@ pub(crate) mod notch;
 pub(crate) mod shell;
 pub(crate) mod viewer;
 mod virtual_files;
+pub(crate) mod winfsp;
 
 use std::borrow::Cow;
 use std::sync::Arc;
