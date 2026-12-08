@@ -408,12 +408,20 @@ fn switch_desktop(left: bool) {
     let _ = super::input::send(&inputs);
 }
 
+/// The main monitor, in real pixels whichever thread asks: one that isn't
+/// DPI-aware would get it scaled down (1707×960 for a 2560×1440 screen at
+/// 150%), and the other computer would send pictures that small.
 fn main_screen() -> RECT {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: `info` has its size filled in.
+    // SAFETY: `info` has its size filled in; the thread's DPI awareness is
+    // put back as it was.
     unsafe {
+        let was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
         let _ = GetMonitorInfoW(monitor, &mut info);
+        if !was.is_invalid() {
+            SetThreadDpiAwarenessContext(was);
+        }
     }
     info.rcMonitor
 }

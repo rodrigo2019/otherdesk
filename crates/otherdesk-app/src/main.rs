@@ -476,6 +476,19 @@ fn stream_section(stream: &StreamSettings, t: tok::Theme, dark: bool) -> El {
     };
     rows.push(choices("latency", "Delay", Some(about), latency, t));
 
+    let resolution = [("match", "Match this screen", true), ("keep", "Keep theirs", false)]
+        .into_iter()
+        .map(|(key, label, match_resolution)| {
+            pick(format!("resolution/{key}"), label, StreamSettings { match_resolution, ..stream })
+        })
+        .collect();
+    let about = if stream.match_resolution {
+        "While its screen shows here, the other computer switches to the display mode closest to this screen, and back after: every pixel sent is one here, with no black bars."
+    } else {
+        "The other computer keeps its own resolution; its picture is made smaller to fit this screen if it has to."
+    };
+    rows.push(choices("resolution", "Resolution", Some(about), resolution, t));
+
     let codec = [
         ("auto", "Automatic", None),
         ("h264", "H.264", Some(VideoCodec::H264)),

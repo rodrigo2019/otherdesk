@@ -63,6 +63,7 @@ commands:
   quality Q          how other screens stream here: best (wired LAN), balanced, saver or lossless
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
+  resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
   settings           show the settings
   quit";
 
@@ -156,7 +157,7 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 _ => Err(anyhow::anyhow!("expected `drives on` or `drives off`")),
             },
             (Some("open"), Some(n)) => pick(&node, n).and_then(|id| Ok(node.show_drive(id)?)),
-            (Some(what @ ("quality" | "delay" | "codec")), Some(value)) => {
+            (Some(what @ ("quality" | "delay" | "codec" | "resolution")), Some(value)) => {
                 stream_setting(node.settings().stream, what, value).and_then(|stream| {
                     node.set_settings(Settings { stream, ..node.settings() })?;
                     settings(&node);
@@ -223,10 +224,11 @@ fn settings(node: &Node) {
         Some(VideoCodec::Av1) => "av1",
         Some(VideoCodec::Lossless) => "lossless",
     };
-    println!("streaming here: quality {quality}, delay {}, codec {codec}", s.stream.in_flight);
+    let resolution = if s.stream.match_resolution { "match" } else { "keep" };
+    println!("streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}", s.stream.in_flight);
 }
 
-/// `stream` with one of `quality`, `delay` or `codec` changed.
+/// `stream` with one of `quality`, `delay`, `codec` or `resolution` changed.
 fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result<StreamSettings> {
     match (what, value) {
         ("quality", "best" | "max" | "lan") => stream.quality = StreamQuality::Max,
@@ -238,8 +240,10 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("codec", "h264") => stream.codec = Some(VideoCodec::H264),
         ("codec", "hevc") => stream.codec = Some(VideoCodec::Hevc),
         ("codec", "av1") => stream.codec = Some(VideoCodec::Av1),
+        ("resolution", "match" | "keep") => stream.match_resolution = value == "match",
         ("quality", _) => bail!("expected `quality best`, `balanced`, `saver` or `lossless`"),
         ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
+        ("resolution", _) => bail!("expected `resolution match` or `resolution keep`"),
         _ => bail!("expected `codec auto`, `codec h264`, `codec hevc` or `codec av1`"),
     }
     Ok(stream)

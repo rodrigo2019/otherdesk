@@ -179,6 +179,21 @@ What makes it sharp:
   Catmull-Rom filter, to exactly the size it shows at, instead of being
   left to Windows' bilinear stretch, which blurs text. It can't add detail
   the smaller screen doesn't have: text there is drawn with fewer pixels.
+- **The other computer's resolution matched to this screen.** While its
+  screen shows here, the other computer switches its monitor to the display
+  mode of its own that shows best on this one: the same size if it has it
+  (a 2880×1800 notebook watched on a 1920×1080 screen runs at 1920×1080),
+  otherwise the one with the most pixels that fit. Each pixel sent is then
+  one pixel here, with no black bars and nothing made smaller. It only
+  switches when that beats shrinking the picture, the change is never
+  saved, and its own mode comes back when the stream ends (or if Otherdesk
+  quits, or the computer restarts). **Resolution** in the same section
+  turns it off (CLI: `resolution match|keep`).
+- **HDR shown right.** A monitor in HDR is captured as Windows composes it,
+  in 16-bit floating point, and brought back to ordinary colors using the
+  SDR content brightness set in its display settings: windows look the
+  same as they do there, not washed out. Things brighter than that (HDR
+  video, games) are clipped to white.
 
 Measured on a 2880×1800 screen of text sent at 1728×1080 (Snapdragon X
 encoder, Microsoft's software decoder), against the screen shrunk exactly;
