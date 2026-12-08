@@ -20,12 +20,13 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
+use n0_future::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
@@ -50,6 +51,28 @@ pub(crate) enum Target {
     Main = 0,
     /// The screen host (the Windows service on the computer's console).
     Screen = 1,
+}
+
+/// The way a connection's data goes right now. iroh starts through the
+/// relay and moves to a direct path once hole punching finds one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Path {
+    /// Through the relay server.
+    Relay,
+    /// Straight to the other computer, at this address.
+    Direct(IpAddr),
+}
+
+/// Which bindings an endpoint gets: tests keep to this computer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Bind {
+    /// Every interface, IPv4 and IPv6.
+    Everywhere,
+    /// 127.0.0.1 only, and the relay.
+    Loopback,
+    /// The relay only: no direct path can be found.
+    #[cfg(test)]
+    RelayOnly,
 }
 
 /// How to reach a paired computer over the internet, as it told us.
@@ -95,6 +118,8 @@ pub(crate) struct Handlers {
     pub incoming: Box<dyn Fn(DeviceId, TcpStream) + Send + Sync>,
     /// Where the screen host listens on this computer.
     pub screen_port: u16,
+    /// The path a connection takes changed (see [`Internet::path`]).
+    pub path_changed: Box<dyn Fn() + Send + Sync>,
 }
 
 pub(crate) struct Internet {
@@ -118,9 +143,8 @@ pub(crate) fn secret_key(me: &Identity) -> SecretKey {
 }
 
 impl Internet {
-    /// Starts listening for paired computers on the internet. `local_only`
-    /// binds to 127.0.0.1 only (for tests).
-    pub fn start(me: &Identity, servers: Servers, local_only: bool, handlers: Handlers) -> io::Result<Arc<Internet>> {
+    /// Starts listening for paired computers on the internet.
+    pub fn start(me: &Identity, servers: Servers, bind: Bind, handlers: Handlers) -> io::Result<Arc<Internet>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("otherdesk-internet")
@@ -135,15 +159,20 @@ impl Internet {
             Servers::Relay(url) => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom([url.clone()])),
         };
         builder = builder.secret_key(secret_key(me)).alpns(vec![ALPN.to_vec()]).transport_config(transport);
-        if local_only {
-            builder = builder
-                .clear_ip_transports()
-                .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-                .map_err(io::Error::other)?;
+        match bind {
+            Bind::Everywhere => {}
+            Bind::Loopback => {
+                builder = builder
+                    .clear_ip_transports()
+                    .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                    .map_err(io::Error::other)?;
+            }
+            #[cfg(test)]
+            Bind::RelayOnly => builder = builder.clear_ip_transports(),
         }
         // Tests run a relay on this computer, with a certificate of its own.
         #[cfg(test)]
-        if local_only {
+        if bind != Bind::Everywhere {
             builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
         }
         let endpoint = rt.block_on(builder.bind()).map_err(io::Error::other)?;
@@ -191,6 +220,20 @@ impl Internet {
     /// Whether this computer is reachable: connected to its relay.
     pub fn online(&self) -> bool {
         self.endpoint.home_relay_status().get().iter().any(|r| r.is_connected())
+    }
+
+    /// The path the connection to the computer with iroh key `peer` takes
+    /// now, if connected.
+    pub fn path(&self, peer: &[u8; 32]) -> Option<Path> {
+        let key = EndpointId::from_bytes(peer).ok()?;
+        let conn = self.conns.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()?;
+        let paths = conn.paths();
+        let selected = paths.iter().find(|p| p.is_selected())?;
+        match selected.remote_addr() {
+            TransportAddr::Relay(_) => Some(Path::Relay),
+            TransportAddr::Ip(addr) => Some(Path::Direct(addr.ip())),
+            _ => None,
+        }
     }
 
     /// Opens a connection to computer `peer`'s Otherdesk or screen host,
@@ -255,6 +298,19 @@ fn adopt(
 ) {
     let key = conn.remote_id();
     conns.lock().unwrap_or_else(|e| e.into_inner()).insert(key, conn.clone());
+    let watched = conn.clone();
+    let told = handlers.clone();
+    tokio::spawn(async move {
+        let mut paths = watched.paths_stream();
+        let mut last = None;
+        while let Some(now) = paths.next().await {
+            let selected = now.iter().find(|p| p.is_selected()).map(|p| p.remote_addr().clone());
+            if selected != last {
+                last = selected;
+                (told.path_changed)();
+            }
+        }
+    });
     tokio::spawn(async move {
         while let Ok((send, mut recv)) = conn.accept_bi().await {
             let handlers = handlers.clone();

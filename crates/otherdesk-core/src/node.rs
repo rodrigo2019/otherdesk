@@ -20,7 +20,7 @@ use crate::clipboard::{Copied, Polled, SharedClipboard};
 use crate::discovery::{Discovery, Found, local_addresses};
 use crate::drives::{DriveState, Mount};
 use crate::identity::{DeviceId, Identity};
-use crate::internet::{Handlers, Internet, Peer, Servers, Target};
+use crate::internet::{Bind, Handlers, Internet, Path, Peer, Servers, Target};
 use crate::secure::{self, PairingCode, SecureReader, SecureWriter};
 use crate::settings::Settings;
 use crate::store::PairedStore;
@@ -175,8 +175,50 @@ pub struct Computer {
     pub drive: Option<DriveState>,
     /// It told this computer how to wake it up ([`Node::wake`]).
     pub can_wake: bool,
-    /// Connected over the internet rather than the local network.
-    pub over_internet: bool,
+    /// How it is connected, while it is: [`None`] when it isn't, or over
+    /// the internet before the path is known.
+    pub link: Option<Link>,
+}
+
+/// How a connected computer is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// On the local network.
+    Local,
+    /// Over the internet, straight to its IPv6 address.
+    Ipv6,
+    /// Over the internet, straight to its IPv4 address: through the NATs on
+    /// the way, by hole punching.
+    Ipv4,
+    /// Over the internet, through the relay: the NATs on the way (carrier-
+    /// grade NAT on both sides, say) let nothing straight through.
+    Relay,
+}
+
+impl Link {
+    /// Over the internet rather than the local network.
+    pub fn over_internet(self) -> bool {
+        self != Link::Local
+    }
+
+    fn of(path: Path) -> Link {
+        match path {
+            Path::Relay => Link::Relay,
+            Path::Direct(ip) => match ip.to_canonical() {
+                ip if is_local(ip) => Link::Local,
+                IpAddr::V4(_) => Link::Ipv4,
+                IpAddr::V6(_) => Link::Ipv6,
+            },
+        }
+    }
+}
+
+/// Whether `ip` is on a local network, not the internet.
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unique_local(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -221,7 +263,8 @@ pub(crate) struct Inner {
     pub(crate) stopped: AtomicBool,
     /// This is the screen host ([`Node::start_screen_host`]).
     screen_host: bool,
-    local_only: bool,
+    /// Where the internet endpoint binds.
+    internet_bind: Mutex<Bind>,
     /// Reaching paired computers over the internet, while turned on.
     internet: Mutex<Option<Arc<Internet>>>,
     /// Why the internet couldn't be turned on, if it couldn't.
@@ -345,7 +388,7 @@ impl Node {
             mounter: config.mounter,
             stopped: AtomicBool::new(false),
             screen_host,
-            local_only: config.local_only,
+            internet_bind: Mutex::new(if config.local_only { Bind::Loopback } else { Bind::Everywhere }),
             internet: Mutex::new(None),
             internet_error: Mutex::new(None),
         });
@@ -389,6 +432,7 @@ impl Node {
 
     pub fn snapshot(&self) -> Snapshot {
         let inner = &self.0;
+        let internet = inner.internet();
         let st = inner.state();
         let mut ids: HashSet<DeviceId> = st.found.keys().copied().collect();
         ids.extend(st.paired.iter().map(|(id, _)| id));
@@ -422,7 +466,13 @@ impl Node {
                     status,
                     drive: st.mounts.get(&id).map(|m| m.state.clone()),
                     can_wake: paired.is_some_and(|p| !p.macs.is_empty()),
-                    over_internet: session.is_some_and(|s| s.route == Route::Internet),
+                    link: session.filter(|s| s.phase == Phase::Connected).and_then(|s| match s.route {
+                        Route::Lan(_) => Some(Link::Local),
+                        Route::Internet => {
+                            let peer = paired.and_then(|p| p.internet.as_ref()).and_then(peer_of)?;
+                            internet.as_ref()?.path(&peer.key).map(Link::of)
+                        }
+                    }),
                 }
             })
             .collect();
@@ -826,6 +876,7 @@ fn start_internet(inner: &Arc<Inner>) {
     };
     let known = Arc::downgrade(inner);
     let runs = Arc::downgrade(inner);
+    let told = Arc::downgrade(inner);
     let handlers = Handlers {
         device_of: Box::new(move |key| {
             let inner = known.upgrade()?;
@@ -839,8 +890,14 @@ fn start_internet(inner: &Arc<Inner>) {
             }
         }),
         screen_port: crate::screen::screen_port(),
+        path_changed: Box::new(move || {
+            if let Some(inner) = told.upgrade() {
+                inner.changed();
+            }
+        }),
     };
-    match Internet::start(&inner.me, servers, inner.local_only, handlers) {
+    let bind = *lock(&inner.internet_bind);
+    match Internet::start(&inner.me, servers, bind, handlers) {
         Ok(internet) => *lock(&inner.internet) = Some(internet),
         Err(e) => {
             eprintln!("otherdesk: can't reach the internet: {e}");
@@ -1720,7 +1777,19 @@ pub(crate) mod tests {
     }
 
     fn over_internet(n: &Node, other: DeviceId) -> bool {
-        n.snapshot().computers.iter().any(|c| c.id == other && c.status == Status::Connected && c.over_internet)
+        n.0.state().sessions.get(&other).is_some_and(|s| s.phase == Phase::Connected && s.route == Route::Internet)
+    }
+
+    fn link_of(n: &Node, other: DeviceId) -> Option<Link> {
+        n.snapshot().computers.iter().find(|c| c.id == other).and_then(|c| c.link)
+    }
+
+    fn connect_over_internet(a: &Node, b: &Node) {
+        let start = Instant::now();
+        while !(over_internet(a, b.id()) && over_internet(b, a.id())) {
+            assert!(start.elapsed() < INTERNET_TIMEOUT * 2, "timed out waiting to connect over the internet");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Takes `n` off the local network `other` is on: it forgets where
@@ -1749,13 +1818,15 @@ pub(crate) mod tests {
         pair(&a, &b);
         wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
 
+        assert_eq!(link_of(&a, b.id()), Some(Link::Local));
         leave_the_network(&a, b.id());
         leave_the_network(&b, a.id());
-        let start = Instant::now();
-        while !(over_internet(&a, b.id()) && over_internet(&b, a.id())) {
-            assert!(start.elapsed() < INTERNET_TIMEOUT * 2, "timed out waiting to connect over the internet");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        connect_over_internet(&a, &b);
+        // Both on this computer: once hole punching finds the direct path,
+        // it is the local network's.
+        wait_for("the direct path", || {
+            link_of(&a, b.id()) == Some(Link::Local) && link_of(&b, a.id()) == Some(Link::Local)
+        });
 
         // The clipboard, and files fetched as they are pasted, go over it.
         clip_a.set(ClipData::Text("por cima da internet".into()));
@@ -1773,11 +1844,48 @@ pub(crate) mod tests {
         wait_for("B to notice", || status_of(&b, a.id()) == Some(Status::Paired));
         let a2 = node(ha.path(), "desk-a");
         assert_eq!(a2.settings().internet.as_deref(), Some(relay.url.as_str()));
-        let start = Instant::now();
-        while !(over_internet(&a2, b.id()) && over_internet(&b, a2.id())) {
-            assert!(start.elapsed() < INTERNET_TIMEOUT * 2, "timed out reconnecting over the internet");
-            std::thread::sleep(Duration::from_millis(50));
+        connect_over_internet(&a2, &b);
+    }
+
+    #[test]
+    fn where_nothing_gets_through_they_go_through_the_relay() {
+        let relay = relay();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+        for n in [&a, &b] {
+            *lock(&n.0.internet_bind) = Bind::RelayOnly;
+            turn_internet_on(n, &relay);
         }
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+
+        leave_the_network(&a, b.id());
+        leave_the_network(&b, a.id());
+        connect_over_internet(&a, &b);
+        wait_for("the relay path", || {
+            link_of(&a, b.id()) == Some(Link::Relay) && link_of(&b, a.id()) == Some(Link::Relay)
+        });
+        clip_a.set(ClipData::Text("pelo relay".into()));
+        wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("pelo relay".into())));
+    }
+
+    #[test]
+    fn links_say_how_far_the_other_computer_is() {
+        let direct = |ip: &str| Link::of(Path::Direct(ip.parse().unwrap()));
+        assert_eq!(Link::of(Path::Relay), Link::Relay);
+        assert_eq!(direct("192.168.100.20"), Link::Local);
+        assert_eq!(direct("10.0.0.7"), Link::Local);
+        assert_eq!(direct("169.254.3.4"), Link::Local);
+        assert_eq!(direct("fe80::1"), Link::Local);
+        assert_eq!(direct("fd12:3456::1"), Link::Local);
+        assert_eq!(direct("168.181.48.184"), Link::Ipv4);
+        // Carrier-grade NAT's shared addresses aren't a local network.
+        assert_eq!(direct("100.64.1.2"), Link::Ipv4);
+        assert_eq!(direct("::ffff:168.181.48.184"), Link::Ipv4);
+        assert_eq!(direct("2804:14c::1"), Link::Ipv6);
+        assert!(!Link::Local.over_internet() && Link::Relay.over_internet());
     }
 
     #[test]

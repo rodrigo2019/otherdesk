@@ -11,7 +11,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
-    Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Node, NodeConfig, Settings, Status,
+    Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Link, Node, NodeConfig, Settings, Status,
     StreamQuality, StreamSettings, VideoCodec, computer_name, default_home, human_bytes, service, system_screens,
     wake_paired,
 };
@@ -442,7 +442,7 @@ fn pick(node: &Node, n: &str) -> Result<DeviceId> {
 fn describe(c: &Computer) -> String {
     match c.status {
         Status::Found => format!("on the network ({})", addrs(c)),
-        Status::Connecting => "connectingâ€¦".into(),
+        Status::Connecting => "connecting…".into(),
         Status::Pairing { code, confirmed_here, confirmed_there } => format!(
             "pairing, code {code}{}",
             match (confirmed_here, confirmed_there) {
@@ -452,13 +452,21 @@ fn describe(c: &Computer) -> String {
                 (true, true) => "",
             }
         ),
-        Status::Connected if c.over_internet && c.drive.is_none() => "paired, connected over the internet".into(),
-        Status::Connected => match &c.drive {
-            None => "paired, connected".into(),
-            Some(DriveState::Opening) => "paired, connected, adding its files to Explorer…".into(),
-            Some(DriveState::Ready(path)) => format!("paired, connected, its files in {path}"),
-            Some(DriveState::Failed(why)) => format!("paired, connected, its files can't be shown: {why}"),
-        },
+        Status::Connected => {
+            let connected = match c.link {
+                None => "paired, connected",
+                Some(Link::Local) => "paired, connected on the local network",
+                Some(Link::Ipv6) => "paired, connected over the internet, direct over IPv6",
+                Some(Link::Ipv4) => "paired, connected over the internet, direct over IPv4",
+                Some(Link::Relay) => "paired, connected over the internet, through the relay",
+            };
+            match &c.drive {
+                None => connected.into(),
+                Some(DriveState::Opening) => format!("{connected}, adding its files to Explorer…"),
+                Some(DriveState::Ready(path)) => format!("{connected}, its files in {path}"),
+                Some(DriveState::Failed(why)) => format!("{connected}, its files can't be shown: {why}"),
+            }
+        }
         Status::Paired if c.can_wake => "paired, not connected (`wake N` wakes it)".into(),
         Status::Paired => "paired, not connected".into(),
     }

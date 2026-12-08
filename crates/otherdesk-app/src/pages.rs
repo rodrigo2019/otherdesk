@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 
 use otherdesk_core::{
-    Computer, DriveState, InternetStatus, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec,
+    Computer, DriveState, InternetStatus, Link, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec,
 };
 use otherdesk_update::Download;
 use rune::{Align, El, col, el, icon, row, text};
@@ -77,13 +77,17 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
     let id = c.id;
     let key = id.to_hex();
     let (state, words) = match c.status {
-        Status::Connected if c.over_internet => (Presence::Here, "Connected over the internet"),
         Status::Connected => (Presence::Here, "Connected"),
         _ if c.addresses.is_empty() => (Presence::Away, "Not on the network"),
         _ => (Presence::Away, "Not connected"),
     };
     let mut line =
         row().gap(7.0).center_y().child(presence(p, state)).child(text(words).font(ty::CAPTION).color(p.text2));
+    if let (Status::Connected, Some(link)) = (c.status, c.link) {
+        line = line
+            .child(text("·").font(ty::CAPTION).color(p.text3))
+            .child(text(link_words(link)).font(ty::CAPTION).color(p.text3));
+    }
     if net.watched_by.contains(&c.name) {
         line = line
             .child(text("·").font(ty::CAPTION).color(p.text3))
@@ -748,6 +752,16 @@ pub fn this_computer(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
 }
 
 /// Whether paired computers reach this one over the internet, in words.
+/// How a connected computer is reached, after "Connected".
+fn link_words(link: Link) -> &'static str {
+    match link {
+        Link::Local => "Local network",
+        Link::Ipv6 => "Internet, direct over IPv6",
+        Link::Ipv4 => "Internet, direct over IPv4",
+        Link::Relay => "Internet, through the relay",
+    }
+}
+
 fn internet_words(status: &InternetStatus, server: Option<&str>) -> String {
     let server = match server {
         Some("n0") => "number 0's test servers".to_owned(),
