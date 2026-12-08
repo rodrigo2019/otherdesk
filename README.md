@@ -180,14 +180,17 @@ What makes it sharp:
   left to Windows' bilinear stretch, which blurs text. It can't add detail
   the smaller screen doesn't have: text there is drawn with fewer pixels.
 - **The other computer's resolution matched to this screen.** While its
-  screen shows here, the other computer switches its monitor to the display
-  mode of its own that shows best on this one: the same size if it has it
-  (a 2880×1800 notebook watched on a 1920×1080 screen runs at 1920×1080),
-  otherwise the one with the most pixels that fit. Each pixel sent is then
-  one pixel here, with no black bars and nothing made smaller. It only
-  switches when that beats shrinking the picture, the change is never
-  saved, and its own mode comes back when the stream ends (or if Otherdesk
-  quits, or the computer restarts). **Resolution** in the same section
+  screen shows here, the other computer switches its monitor to a display
+  mode of its own with this screen's shape (16:9, 16:10…), or the nearest
+  it has, and of those the one nearest the size it had: a 1920×1080
+  monitor watched on a 16:10 screen runs at 1680×1050, a 2880×1800
+  notebook watched on a 16:9 one at 2560×1440. The picture then fills this
+  screen with no black bars, and the desktop keeps about its size, so the
+  scale set in Windows still suits it. It never goes more than 30% smaller
+  or bigger than the mode it had (with nothing of a better shape in that
+  range it stays as it is), the change is never saved, and its own mode
+  comes back when the stream ends (or if Otherdesk quits, or the computer
+  restarts). **Resolution** in the same section
   turns it off (CLI: `resolution match|keep`).
 - **HDR shown right.** A monitor in HDR is captured as Windows composes it,
   in 16-bit floating point, and brought back to ordinary colors using the
