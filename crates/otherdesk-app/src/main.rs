@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use otherdesk_core::{
     ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, InternetStatus, Link, Me,
-    Node, NodeConfig, PairingCode, Settings, Snapshot, Status,
+    Node, NodeConfig, PairingCode, Settings, Snapshot, Status, Wake,
 };
 use otherdesk_update::{Download, Release, State as UpdateState, Updates};
 use rune::{
@@ -388,7 +388,7 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
         id: DeviceId([byte; 32]),
         name: name.into(),
         addresses: if ip.is_empty() { vec![] } else { vec![format!("{ip}:47480").parse().unwrap()] },
-        can_wake: status == Status::Paired,
+        wake: if status == Status::Paired { Wake::Ready } else { Wake::Unknown },
         status,
         drive: None,
         link: (status == Status::Connected).then_some(Link::Local),
@@ -417,7 +417,7 @@ fn scene_computers(s: &mut Ui) {
                 drive: Some(DriveState::Ready("Z:".into())),
                 ..sample("LAPTOP", 0x51, "192.168.100.31", Status::Connected)
             },
-            sample("MEDIA-PC", 0x62, "", Status::Paired),
+            Computer { wake: Wake::Away, ..sample("MEDIA-PC", 0x62, "", Status::Paired) },
             Computer { link: Some(Link::Relay), ..sample("OFFICE", 0x95, "", Status::Connected) },
             sample("STUDIO", 0x73, "192.168.100.44", Status::Found),
             sample("WORKSTATION", 0x84, "192.168.100.52", Status::Connecting),

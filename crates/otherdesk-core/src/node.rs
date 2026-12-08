@@ -40,6 +40,10 @@ const CLIPBOARD_POLL: Duration = Duration::from_millis(250);
 /// How long a computer may take to answer over the internet: finding it
 /// through the relay and punching through NATs takes a few round trips.
 pub(crate) const INTERNET_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a computer may take to wake up before it is said not to.
+pub(crate) const WAKING_FOR: Duration = Duration::from_secs(150);
+/// How long "didn't wake up" is said afterwards.
+const NO_ANSWER_SHOWN: Duration = Duration::from_secs(600);
 
 pub struct NodeConfig {
     /// The name other computers show for this one.
@@ -173,11 +177,27 @@ pub struct Computer {
     pub status: Status,
     /// Its drives, shown here, when it lets this computer open them.
     pub drive: Option<DriveState>,
-    /// It told this computer how to wake it up ([`Node::wake`]).
-    pub can_wake: bool,
+    /// Whether it can be woken up from here ([`Node::wake`]).
+    pub wake: Wake,
     /// How it is connected, while it is: [`None`] when it isn't, or over
     /// the internet before the path is known.
     pub link: Option<Link>,
+}
+
+/// Whether a computer can be woken up from here, and how that went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    /// It never told this computer its network adapters' addresses.
+    Unknown,
+    /// This computer isn't on the network it was last on: the packets
+    /// that wake it can't reach it from here (not over the internet either).
+    Away,
+    /// It can be woken up from here.
+    Ready,
+    /// Packets were sent a moment ago; waiting for it to connect.
+    Waking,
+    /// Packets were sent, and it didn't connect within [`WAKING_FOR`].
+    NoAnswer,
 }
 
 /// How a connected computer is reached.
@@ -281,6 +301,9 @@ pub(crate) struct State {
     /// Where each paired computer listened when last connected, to dial it
     /// again even when discovery doesn't see it (yet).
     last_addr: HashMap<DeviceId, SocketAddr>,
+    /// When each computer being woken was first sent packets, until it
+    /// connects.
+    waking: HashMap<DeviceId, Instant>,
     last_clip: Option<ClipboardActivity>,
     /// Computers watching this one's screen: (connection serial, name).
     pub(crate) watchers: Vec<(u64, String)>,
@@ -373,6 +396,7 @@ impl Node {
                 sessions: HashMap::new(),
                 dialing: HashMap::new(),
                 last_addr: HashMap::new(),
+                waking: HashMap::new(),
                 last_clip: None,
                 watchers: Vec::new(),
                 desktops: Vec::new(),
@@ -433,6 +457,8 @@ impl Node {
     pub fn snapshot(&self) -> Snapshot {
         let inner = &self.0;
         let internet = inner.internet();
+        let networks = std::cell::OnceCell::new();
+        let here = |addrs: &[SocketAddr]| crate::wake::among(addrs, networks.get_or_init(crate::wake::networks));
         let st = inner.state();
         let mut ids: HashSet<DeviceId> = st.found.keys().copied().collect();
         ids.extend(st.paired.iter().map(|(id, _)| id));
@@ -465,7 +491,14 @@ impl Node {
                     addresses: found.map(|f| f.addrs.clone()).unwrap_or_default(),
                     status,
                     drive: st.mounts.get(&id).map(|m| m.state.clone()),
-                    can_wake: paired.is_some_and(|p| !p.macs.is_empty()),
+                    wake: match (paired, st.waking.get(&id).map(Instant::elapsed)) {
+                        (None, _) => Wake::Unknown,
+                        (Some(_), Some(t)) if t < WAKING_FOR => Wake::Waking,
+                        (Some(_), Some(t)) if t < WAKING_FOR + NO_ANSWER_SHOWN => Wake::NoAnswer,
+                        (Some(p), _) if p.macs.is_empty() => Wake::Unknown,
+                        (Some(p), _) if !here(&p.addrs) => Wake::Away,
+                        (Some(_), _) => Wake::Ready,
+                    },
                     link: session.filter(|s| s.phase == Phase::Connected).and_then(|s| match s.route {
                         Route::Lan(_) => Some(Link::Local),
                         Route::Internet => {
@@ -688,7 +721,7 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn wake(&self, id: DeviceId) -> Result<()> {
+    pub(crate) fn wake(self: &Arc<Self>, id: DeviceId) -> Result<()> {
         let (macs, addrs) = {
             let st = self.state();
             let paired = st.paired.get(&id).ok_or(Error::NotFound)?;
@@ -698,6 +731,33 @@ impl Inner {
             return Err(Error::CantWake);
         }
         crate::wake::send(&macs, &addrs)?;
+        let started = {
+            let mut st = self.state();
+            let connected = st.sessions.get(&id).is_some_and(|s| s.phase == Phase::Connected);
+            let since = st.waking.get(&id).copied();
+            match since {
+                _ if connected => false,
+                Some(since) if since.elapsed() < WAKING_FOR => false,
+                _ => {
+                    st.waking.insert(id, Instant::now());
+                    true
+                }
+            }
+        };
+        if started {
+            self.changed();
+            // Then says it didn't wake up, if it didn't.
+            let inner = Arc::downgrade(self);
+            std::thread::Builder::new()
+                .name("otherdesk-waking".into())
+                .spawn(move || {
+                    std::thread::sleep(WAKING_FOR);
+                    if let Some(inner) = inner.upgrade() {
+                        inner.changed();
+                    }
+                })
+                .ok();
+        }
         Ok(())
     }
 
@@ -839,6 +899,8 @@ fn complete_pairing(st: &mut State, id: DeviceId) {
 
 /// Keeps a paired computer, and where it listens on the local network.
 fn remember(st: &mut State, id: DeviceId, name: String, route: Route) {
+    // Connected: awake.
+    st.waking.remove(&id);
     let mut saved = st.paired.insert(id, name);
     if let Route::Lan(addr) = route {
         st.last_addr.insert(id, addr);
@@ -1751,6 +1813,44 @@ pub(crate) mod tests {
         b.shutdown();
         let b2 = node(hb.path(), "desk-b");
         assert_eq!(b2.settings().max_files_bytes, Some(1000));
+    }
+
+    #[test]
+    fn waking_a_computer_says_how_it_went() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        pair(&a, &b);
+        let wake_of = |id: DeviceId| a.snapshot().computers.iter().find(|c| c.id == id).map(|c| c.wake);
+        // A made-up adapter: the packets wake no one.
+        let macs = vec![[0x02, 0, 0, 0, 0, 0x01]];
+        a.0.state().paired.set_macs(&b.id(), macs.clone()).unwrap();
+        assert_eq!(wake_of(b.id()), Some(Wake::Ready));
+
+        b.shutdown();
+        wait_for("A to notice", || status_of(&a, b.id()) == Some(Status::Paired));
+        a.wake(b.id()).unwrap();
+        assert_eq!(wake_of(b.id()), Some(Wake::Waking));
+        a.0.state().waking.insert(b.id(), Instant::now().checked_sub(WAKING_FOR).unwrap());
+        assert_eq!(wake_of(b.id()), Some(Wake::NoAnswer));
+        a.wake(b.id()).unwrap();
+        assert_eq!(wake_of(b.id()), Some(Wake::Waking));
+
+        // Once it's back, there's nothing more to say.
+        let b2 = node(hb.path(), "desk-b");
+        b2.pair_address(addr(&a));
+        wait_for("B to be back", || status_of(&a, b.id()) == Some(Status::Connected));
+        assert!(a.0.state().waking.is_empty());
+
+        // Last seen on a network this computer isn't on: no packet reaches it.
+        let elsewhere = DeviceId([0x77; 32]);
+        {
+            let mut st = a.0.state();
+            st.paired.insert(elsewhere, "far-away".into()).unwrap();
+            st.paired.remember_addr(&elsewhere, "203.0.113.9:47480".parse().unwrap()).unwrap();
+            st.paired.set_macs(&elsewhere, macs).unwrap();
+        }
+        assert_eq!(wake_of(elsewhere), Some(Wake::Away));
     }
 
     /// A relay server on this computer, like the one on a VPS, for as long

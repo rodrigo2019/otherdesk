@@ -25,13 +25,13 @@ pub use clipboard::{Copied, human_bytes};
 pub use drives::DriveState;
 pub use identity::{DeviceId, computer_name, default_home};
 pub use node::{
-    ClipboardActivity, Computer, DesktopView, Event, InternetStatus, Link, Me, Node, NodeConfig, Snapshot, Status,
+    ClipboardActivity, Computer, DesktopView, Event, InternetStatus, Link, Me, Node, NodeConfig, Snapshot, Status, Wake,
 };
 pub use otherdesk_platform::{DesktopId, service, system_screens};
 pub use otherdesk_proto::{StreamQuality, VideoCodec};
 pub use secure::PairingCode;
 pub use settings::{Settings, StreamSettings};
-pub use wake::{format_mac, wake_paired};
+pub use wake::{Woken, format_mac, wake_paired};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

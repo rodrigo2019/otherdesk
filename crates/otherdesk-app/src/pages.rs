@@ -5,6 +5,7 @@ use std::net::IpAddr;
 
 use otherdesk_core::{
     Computer, DriveState, InternetStatus, Link, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec,
+    Wake,
 };
 use otherdesk_update::Download;
 use rune::{Align, El, col, el, icon, row, text};
@@ -83,10 +84,16 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
     };
     let mut line =
         row().gap(7.0).center_y().child(presence(p, state)).child(text(words).font(ty::CAPTION).color(p.text2));
-    if let (Status::Connected, Some(link)) = (c.status, c.link) {
-        line = line
-            .child(text("·").font(ty::CAPTION).color(p.text3))
-            .child(text(link_words(link)).font(ty::CAPTION).color(p.text3));
+    let after = match (c.status, c.link, c.wake) {
+        (Status::Connected, Some(link), _) => Some((link_words(link), p.text3)),
+        (Status::Connected, None, _) => None,
+        (_, _, Wake::Away) => Some(("Wakes up only from its own network", p.text3)),
+        (_, _, Wake::Waking) => Some(("Waking up…", p.text2)),
+        (_, _, Wake::NoAnswer) => Some(("Didn't wake up", p.amber)),
+        _ => None,
+    };
+    if let Some((words, color)) = after {
+        line = line.child(text("·").font(ty::CAPTION).color(p.text3)).child(text(words).font(ty::CAPTION).color(color));
     }
     if net.watched_by.contains(&c.name) {
         line = line
@@ -96,7 +103,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
     }
 
     let mut actions = row().gap(4.0).center_y();
-    if c.status != Status::Connected && c.can_wake {
+    if c.status != Status::Connected && matches!(c.wake, Wake::Ready | Wake::NoAnswer) {
         actions = actions.child(button(
             p,
             &format!("wake/{key}"),
