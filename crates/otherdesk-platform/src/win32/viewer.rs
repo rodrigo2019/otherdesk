@@ -383,7 +383,13 @@ unsafe fn run_loop() {
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
+            // Keys aren't made into characters here: `typed` does that, and
+            // keeps the accent typed before. Windows would keep one too, and
+            // the two together type "''" for an accent and lose it on the
+            // next letter. No window of this thread takes text anyway.
+            if !matches!(msg.message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
+                let _ = TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
     }
@@ -1299,6 +1305,75 @@ mod tests {
         assert_eq!(got, [InputEvent::Text("a".into())]);
     }
 
+    /// Like the test above, with an accent before the A: on a layout with
+    /// dead keys (US-International, ABNT2) the viewer must send "á".
+    /// `cargo test -p otherdesk-platform -- --ignored accents_pressed`.
+    #[test]
+    #[ignore]
+    fn accents_pressed_in_front_of_a_viewer_go_to_the_other_computer() {
+        let viewer = WindowViewer::open("Otherdesk accent test", None).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        viewer.set_input(Some(Arc::new(move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        })));
+        let hwnd = HWND(viewer.hwnd as *mut _);
+        to_front(hwnd);
+        let key = |scan: u16, flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wScan: scan, dwFlags: flags, ..Default::default() } },
+        };
+        // The accent key: apostrophe on US-International, tilde on ABNT2.
+        let accent = 0x28;
+        for (scan, up) in [(accent, false), (accent, true), (0x1E, false), (0x1E, true)] {
+            let flags = if up { KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP } else { KEYEVENTF_SCANCODE };
+            super::super::input::send(&[key(scan, flags)]).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let got: Vec<InputEvent> = (0..4).filter_map(|_| rx.recv_timeout(Duration::from_millis(500)).ok()).collect();
+        assert!(got.iter().any(|e| matches!(e, InputEvent::Text(t) if t == "á" || t == "ã")), "{got:?}");
+    }
+
+    /// Accents typed as keys that reach the window as messages (the hook
+    /// missed them) must come out right every time, not doubled every other
+    /// time: Windows must not keep an accent of its own besides the
+    /// viewer's. Loads US-International for the window's thread.
+    /// `cargo test -p otherdesk-platform -- --ignored accents_through`.
+    #[test]
+    #[ignore]
+    fn accents_through_the_window_come_out_once() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{KLF_ACTIVATE, LoadKeyboardLayoutW};
+        let viewer = WindowViewer::open("Otherdesk window accent test", None).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        viewer.set_input(Some(Arc::new(move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        })));
+        let hwnd = HWND(viewer.hwnd as *mut _);
+        to_front(hwnd);
+        // SAFETY: the layout for this thread; the window's follows it when
+        // input languages are shared by every program, as by default.
+        unsafe { LoadKeyboardLayoutW(w!("00020409"), KLF_ACTIVATE) }.unwrap();
+        let post = |(scan, vk): (u32, usize), up: bool| {
+            let lparam = 1 | (scan << 16) | if up { 0xC000_0000 } else { 0 };
+            let msg = if up { WM_KEYUP } else { WM_KEYDOWN };
+            // SAFETY: a message to our own window.
+            unsafe { PostMessageW(Some(hwnd), msg, WPARAM(vk), LPARAM(lparam as i32 as isize)) }.unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let (apostrophe, a, space) = ((0x28, 0xDE), (0x1E, 0x41), (0x39, 0x20));
+        for _ in 0..3 {
+            for key in [apostrophe, a, apostrophe, space] {
+                post(key, false);
+                post(key, true);
+            }
+        }
+        let got: Vec<InputEvent> = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(500)).ok()).collect();
+        let want: Vec<InputEvent> =
+            (0..3).flat_map(|_| [InputEvent::Text("á".into()), InputEvent::Text("'".into())]).collect();
+        assert_eq!(got, want);
+    }
+
     /// Opens a viewer, brings it to the front and presses, as a keyboard
     /// would, shortcuts Windows acts on itself: all of them must go to the
     /// other computer and none act here (no Start menu, Run box, Task
@@ -1400,6 +1475,59 @@ mod tests {
             // Keys that type nothing go as keys.
             (typing(0x1C, &[]), Typed::Nothing),
             (typing(0x3B, &[]), Typed::Nothing),
+        ];
+        // SAFETY: the layout loaded above.
+        unsafe {
+            let _ = UnloadKeyboardLayout(layout);
+        }
+        for (i, (got, want)) in results.into_iter().enumerate() {
+            assert_eq!(got, want, "step {i}");
+        }
+    }
+
+    /// Types on the US-International layout, loaded for the test and taken
+    /// away after: `cargo test -p otherdesk-platform -- --ignored international`.
+    #[test]
+    #[ignore]
+    fn us_international_accents_type() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{KLF_NOTELLSHELL, LoadKeyboardLayoutW, UnloadKeyboardLayout};
+        // SAFETY: loads a layout without making it current, and unloads it.
+        let layout = unsafe { LoadKeyboardLayoutW(w!("00020409"), KLF_NOTELLSHELL) }.unwrap();
+        let slot = Mutex::new(Slot::default());
+        let mut held = Held::default();
+        let mut typing = |scan: u32, keys: &[u32]| {
+            held = Held::default();
+            for &usage in keys {
+                held.track(&InputEvent::Key { usage, pressed: true });
+            }
+            typed(&slot, &held, scan, false, layout)
+        };
+        let text = |s: &str| Typed::Text(s.into());
+        let results = [
+            // Apostrophe, then a.
+            (typing(0x28, &[]), Typed::Dead),
+            (typing(0x1E, &[]), text("á")),
+            // Apostrophe, then c.
+            (typing(0x28, &[]), Typed::Dead),
+            (typing(0x2E, &[]), text("ç")),
+            // Apostrophe, then space: the apostrophe itself.
+            (typing(0x28, &[]), Typed::Dead),
+            (typing(0x39, &[]), text("'")),
+            // Tilde (Shift+`), then a.
+            (typing(0x29, &[usage::LEFT_SHIFT]), Typed::Dead),
+            (typing(0x1E, &[]), text("ã")),
+            // Circumflex (Shift+6), then e.
+            (typing(0x07, &[usage::LEFT_SHIFT]), Typed::Dead),
+            (typing(0x12, &[]), text("ê")),
+            // Quote (Shift+'), then u.
+            (typing(0x28, &[usage::LEFT_SHIFT]), Typed::Dead),
+            (typing(0x16, &[]), text("ü")),
+            // Apostrophe, then a key it doesn't go on.
+            (typing(0x28, &[]), Typed::Dead),
+            (typing(0x30, &[]), text("'b")),
+            // AltGr.
+            (typing(0x1E, &[usage::RIGHT_ALT]), text("á")),
+            (typing(0x2E, &[usage::RIGHT_ALT]), text("©")),
         ];
         // SAFETY: the layout loaded above.
         unsafe {
