@@ -70,20 +70,20 @@ It builds both setups, each for its own processor whatever this computer's is
 
 ### Releasing
 
-Raise `version` under `[workspace.package]` in the root `Cargo.toml`, commit,
-then tag that version and push the tag:
+Raise `version` under `[workspace.package]` in the root `Cargo.toml`, write its
+notes, commit to `main`, then, from a clean checkout of that commit:
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+.\scripts\release.ps1
 ```
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) checks that
-the tag matches `Cargo.toml`, builds both setups on Windows and publishes the
-release with `Otherdesk-<version>-x64-setup.exe`,
-`Otherdesk-<version>-arm64-setup.exe` and a `.sha256` for each; the app
-downloads the one for its processor. A tag with
-a suffix (`v0.2.0-rc1`) makes a pre-release, which the app doesn't offer.
+[`scripts/release.ps1`](scripts/release.ps1) runs on this computer, not in
+GitHub Actions: it checks the version's notes and the updater, builds both
+setups, tags the commit `v<version>`, pushes the tag and publishes the release
+with `Otherdesk-<version>-x64-setup.exe`, `Otherdesk-<version>-arm64-setup.exe`,
+a `.sha256` for each and the version's What's New as its notes (`gh`, signed in).
+The app downloads the setup for its processor. A version with a suffix
+(`0.2.0-rc1`) makes a pre-release, which the app doesn't offer.
 
 ## Versions
 
@@ -94,7 +94,7 @@ changed is in [CHANGELOG.md](CHANGELOG.md) for developers and in
 [docs/USER_CHANGELOG.md](docs/USER_CHANGELOG.md) for people using it, which
 the app shows as **What's new** once after an update and on GitHub as the
 release's notes. [.claude/skills/version-update](.claude/skills/version-update/SKILL.md)
-is how to make a version, up to the tag that publishes it.
+is how to make a version, up to publishing it.
 
 ## Try it
 

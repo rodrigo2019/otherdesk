@@ -101,18 +101,19 @@ not run.
 ## 7. Publish
 
 Ask the user first: a release is public, and every installed copy will download it within the
-hour. Then, from `main` at that commit:
+hour. Then, from a clean checkout of `main` at that commit:
 
 ```powershell
-git tag vX.Y.Z
-git push origin vX.Y.Z
+.\scripts\release.ps1
 ```
 
-`.github/workflows/release.yml` checks that the tag is `v` + the version in `Cargo.toml`, that
-the notes exist (`cargo test -p otherdesk-app whats_new`), builds both setups and publishes the
-release with `Otherdesk-X.Y.Z-x64-setup.exe`, `Otherdesk-X.Y.Z-arm64-setup.exe`, a `.sha256`
-for each, and the version's What's New as its notes. Follow it with
-`gh run watch` and check the release with `gh release view vX.Y.Z`.
+It runs here, not in GitHub Actions (there is no release workflow, on purpose: no Actions
+minutes). It checks that the version has notes (`cargo test -p otherdesk-app whats_new`) and runs
+the updater's tests, builds both setups (`scripts/installer.ps1`), tags the commit `vX.Y.Z` and
+pushes the tag, and publishes the release with `Otherdesk-X.Y.Z-x64-setup.exe`,
+`Otherdesk-X.Y.Z-arm64-setup.exe`, a `.sha256` for each, and the version's What's New as its
+notes. It refuses uncommitted changes, a tag on another commit and a release that already exists.
+Check it with `gh release view vX.Y.Z`.
 
 Installed copies find it through GitHub's latest release (`crates/otherdesk-update`), download
 the setup for their processor, check it and offer **Restart to update**; after the update the app
