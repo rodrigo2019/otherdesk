@@ -1,0 +1,373 @@
+//! The window around the pages: the titlebar, the sidebar that moves
+//! between them, and the sheet they're shown on.
+//!
+//! On Windows 11 the titlebar and the sidebar sit on Mica, the desktop's own
+//! material, and only the page is opaque. A computer asking to pair takes the
+//! sheet over, whatever page is open.
+
+use otherdesk_core::{Computer, PairingCode, Snapshot, Status};
+use rune::tok::motion;
+use rune::{Align, ChromeInsets, Color, Cx, El, ScrollSpec, Transition, col, el, icon, row, text};
+
+use crate::Ui;
+use crate::icons;
+use crate::pages;
+use crate::theme::{Palette, ty};
+use crate::widgets::{Kind, Presence, act, button, presence};
+
+/// The window draws its own titlebar instead of Windows' (see `main`), this
+/// many points tall, with the caption buttons Rune draws at its trailing end.
+pub const TITLEBAR_HEIGHT: f32 = 44.0;
+
+const SIDEBAR_W: f32 = 228.0;
+const SIDEBAR_COMPACT_W: f32 = 60.0;
+const NAV_H: f32 = 36.0;
+const NAV_GAP: f32 = 2.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Overview,
+    Screen,
+    Clipboard,
+    Files,
+    ThisComputer,
+}
+
+impl Page {
+    pub const ALL: [Page; 5] = [Page::Overview, Page::Screen, Page::Clipboard, Page::Files, Page::ThisComputer];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Page::Overview => "Overview",
+            Page::Screen => "Screen & streaming",
+            Page::Clipboard => "Clipboard",
+            Page::Files => "Files",
+            Page::ThisComputer => "This computer",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Page::Overview => "overview",
+            Page::Screen => "screen",
+            Page::Clipboard => "clipboard",
+            Page::Files => "files",
+            Page::ThisComputer => "this-computer",
+        }
+    }
+
+    fn icon(self) -> &'static rune::Icon {
+        match self {
+            Page::Overview => &icons::OVERVIEW,
+            Page::Screen => &icons::SCREEN,
+            Page::Clipboard => &icons::CLIPBOARD,
+            Page::Files => &icons::FILES,
+            Page::ThisComputer => &icons::THIS_COMPUTER,
+        }
+    }
+}
+
+pub fn view(s: &Ui, cx: &mut Cx<Ui>) -> El {
+    let p = Palette::new(cx.system_dark());
+    cx.caption_color(p.text);
+    let mica = cx.window_backdrop().is_active() && s.focused;
+    let (width, _) = cx.window_size();
+    let compact = width < 760.0;
+    let insets = cx.chrome_insets();
+
+    col()
+        .key("window")
+        .w_full()
+        .h_full()
+        .fill(if mica { Color::TRANSPARENT } else { p.window })
+        .child(titlebar(s, &p, insets, compact))
+        .child(row().key("body").w_full().grow(1.0).min_h(0.0).child(sidebar(s, &p, compact)).child(sheet(s, &p)))
+}
+
+/// Drags the window, double-click maximizes, right-click opens the window
+/// menu. Only the logo and the name: the page says where you are.
+fn titlebar(s: &Ui, p: &Palette, insets: ChromeInsets, compact: bool) -> El {
+    let mut bar = row()
+        .key("titlebar")
+        .w_full()
+        .h(TITLEBAR_HEIGHT)
+        .pl(insets.leading + if compact { 22.0 } else { 20.0 })
+        .pr(insets.trailing)
+        .gap(10.0)
+        .center_y()
+        .window_drag()
+        .child(el().key("logo").size(16.0, 16.0).pixels(&s.logo).a11y_hidden());
+    if !compact {
+        bar = bar.child(text("Otherdesk").key("title").font(ty::APP).color(p.text2));
+    }
+    bar
+}
+
+fn sidebar(s: &Ui, p: &Palette, compact: bool) -> El {
+    let w = if compact { SIDEBAR_COMPACT_W } else { SIDEBAR_W };
+    let pad = 10.0;
+    let current = Page::ALL.iter().position(|&pg| pg == s.page).unwrap_or(0);
+
+    // The selection is one shape that slides from page to page, drawn under
+    // the items rather than inside them.
+    let mut nav = col().key("nav").role("tablist").label("Pages").w_full().gap(NAV_GAP).motion(motion::SNAPPY).child(
+        el().key("selection")
+            .pin(Some(0.0), Some(current as f32 * (NAV_H + NAV_GAP)), Some(0.0), None)
+            .h(NAV_H)
+            .radius(7.0)
+            .continuous_corners()
+            .fill(p.selection)
+            .lead(motion::LEAD, motion::DEFAULT)
+            .a11y_hidden(),
+    );
+    for (i, &page) in Page::ALL.iter().enumerate() {
+        nav = nav.child(nav_item(s, p, page, i == current, compact));
+    }
+
+    let mut bar = col().key("sidebar").w(w).h_full().px(pad).pt(6.0).pb(14.0).gap(2.0).child(nav).child(el().grow(1.0));
+    if let Some(net) = &s.net
+        && !compact
+    {
+        bar = bar.child(
+            row()
+                .key("me")
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .help("This computer's name on the network")
+                .child(icon(&icons::THIS_COMPUTER, 14.0).color(p.text3).a11y_hidden())
+                .child(text(net.me.name.clone()).font(ty::CAPTION).color(p.text3).truncate()),
+        );
+    }
+    bar
+}
+
+fn nav_item(s: &Ui, p: &Palette, page: Page, selected: bool, compact: bool) -> El {
+    let ink = if selected { p.text } else { p.text2 };
+    let mut item = row()
+        .key(page.key())
+        .role("tab")
+        .label(page.name())
+        .checked(selected)
+        .focusable(true)
+        .w_full()
+        .h(NAV_H)
+        .px(if compact { 0.0 } else { 10.0 })
+        .gap(12.0)
+        .center_y()
+        .radius(7.0)
+        .continuous_corners()
+        .hover(if selected { Color::TRANSPARENT } else { p.hover })
+        .press(p.press)
+        .on_press_tx(move |s: &mut Ui, _| s.page = page)
+        .child(icon(page.icon(), 16.0).color(ink).a11y_hidden());
+    if compact {
+        item = item.center().help(page.name());
+    } else {
+        item = item.child(text(page.name()).grow(1.0).font(ty::NAV).color(ink).truncate().a11y_hidden());
+    }
+    // A mark beside a page that needs a look: someone is pairing, or another
+    // computer is watching this screen or has its files open.
+    let mark = match (&s.net, page) {
+        (Some(net), Page::Overview) if pairing(net).is_some() => Some(p.accent),
+        (Some(net), Page::Screen) if !net.watched_by.is_empty() => Some(p.amber),
+        (Some(net), Page::Files) if !net.browsed_by.is_empty() => Some(p.amber),
+        _ => None,
+    };
+    if let Some(color) = mark {
+        let dot = el().key("mark").size(6.0, 6.0).radius(3.0).fill(color).a11y_hidden();
+        item = if compact { item.child(dot.absolute(34.0, 9.0)) } else { item.child(dot) };
+    }
+    item
+}
+
+/// The opaque page set into the window, its top-leading corner rounded.
+fn sheet(s: &Ui, p: &Palette) -> El {
+    let body = match (&s.net, s.net.as_ref().and_then(pairing)) {
+        (_, Some((c, code, here, there))) => pairing_takeover(s, p, c, code, here, there),
+        (Some(net), None) => page(s, p, net),
+        (None, None) => starting(s, p),
+    };
+    col()
+        .key("sheet")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(p.sheet)
+        .corners([10.0, 0.0, 0.0, 0.0])
+        .border_sides([1.0, 0.0, 0.0, 1.0], p.sheet_edge)
+        .clip_rounded(10.0)
+        .child(col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+}
+
+fn pairing(net: &Snapshot) -> Option<(&Computer, PairingCode, bool, bool)> {
+    net.computers.iter().find_map(|c| match c.status {
+        Status::Pairing { code, confirmed_here, confirmed_there } => Some((c, code, confirmed_here, confirmed_there)),
+        _ => None,
+    })
+}
+
+fn error_line(p: &Palette, error: &str) -> El {
+    row()
+        .key("error")
+        .role("alert")
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .fill(p.coral.alpha(0.1))
+        .border(1.0, p.coral.alpha(0.25))
+        .child(icon(&icons::WARNING, 16.0).color(p.coral).a11y_hidden())
+        .child(text(error.to_owned()).grow(1.0).min_w(0.0).wrap().font(ty::BODY).color(p.text))
+}
+
+fn page(s: &Ui, p: &Palette, net: &Snapshot) -> El {
+    let (subtitle, sections) = match s.page {
+        Page::Overview => pages::overview(s, p, net),
+        Page::Screen => pages::screen(s, p, net),
+        Page::Clipboard => pages::clipboard(s, p, net),
+        Page::Files => pages::files(s, p, net),
+        Page::ThisComputer => pages::this_computer(s, p, net),
+    };
+
+    // The page's name stays at the top while the page scrolls under it.
+    let mut header = col()
+        .key("header")
+        .w_full()
+        .px(36.0)
+        .pt(26.0)
+        .pb(14.0)
+        .gap(4.0)
+        .sticky_top(0.0)
+        .paint_order(2)
+        .corners([10.0, 0.0, 0.0, 0.0])
+        .fill(p.sheet)
+        .border_sides([1.0, 0.0, 0.0, 1.0], p.sheet_edge)
+        .child(text(s.page.name()).role("heading").font(ty::TITLE).color(p.text));
+    if let Some(sub) = subtitle {
+        header = header.child(text(sub).w_full().wrap().font(ty::BODY).color(p.text2));
+    }
+
+    let mut content = col().key("sections").w_full().max_w(760.0).px(36.0).pt(10.0).pb(40.0).gap(30.0);
+    if let Some(error) = &s.error {
+        content = content.child(error_line(p, error));
+    }
+    for sec in sections {
+        content = content.child(sec);
+    }
+    col()
+        .key(format!("page/{}", s.page.key()))
+        .w_full()
+        .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
+        .child(header)
+        .child(content)
+}
+
+fn starting(s: &Ui, p: &Palette) -> El {
+    let mut c = col().key("starting").w_full().px(36.0).pt(26.0).gap(14.0);
+    if let Some(error) = &s.error {
+        c = c.child(error_line(p, error));
+    } else {
+        c = c.child(text("Starting…").font(ty::BODY).color(p.text2));
+    }
+    c
+}
+
+/// "Pair with X?": the code to compare, large, and where each computer is
+/// in confirming it.
+fn pairing_takeover(s: &Ui, p: &Palette, c: &Computer, code: PairingCode, here: bool, there: bool) -> El {
+    let id = c.id;
+    let key = id.to_hex();
+    let digits = code.to_string();
+    let spaced = if digits.len() == 6 { format!("{} {}", &digits[..3], &digits[3..]) } else { digits };
+
+    let message = if here {
+        format!("Waiting for {} to confirm…", c.name)
+    } else {
+        format!("Check that {} shows the same code, then confirm on both computers.", c.name)
+    };
+
+    let step = |who: String, done: bool| {
+        let mark = if done {
+            icon(&icons::CHECK, 14.0).color(p.peer_text)
+        } else {
+            el().size(14.0, 14.0).center().child(presence(p, Presence::Reaching))
+        };
+        row().gap(8.0).center_y().child(mark.a11y_hidden()).child(text(who).font(ty::CAPTION).color(if done {
+            p.text
+        } else {
+            p.text2
+        }))
+    };
+
+    let mut actions = row().key("actions").gap(8.0).center();
+    if !here {
+        actions = actions.child(button(
+            p,
+            &format!("confirm/{key}"),
+            "Codes match",
+            Kind::Primary,
+            act(move |s, _| {
+                s.with_node(|n| {
+                    n.confirm(id);
+                    Ok(())
+                })
+            }),
+        ));
+    }
+    actions = actions.child(button(
+        p,
+        &format!("reject/{key}"),
+        "Cancel",
+        Kind::Secondary,
+        act(move |s, _| {
+            s.with_node(|n| {
+                n.reject(id);
+                Ok(())
+            })
+        }),
+    ));
+
+    let mut col_ = col()
+        .key(format!("pairing/{key}"))
+        .role("dialog")
+        .label(format!("Pair with {}", c.name))
+        .w_full()
+        .pt(72.0)
+        .pb(40.0)
+        .px(36.0)
+        .center();
+    if let Some(error) = &s.error {
+        col_ = col_.child(error_line(p, error).max_w(440.0).mb(24.0));
+    }
+    col_.child(el().key("logo").size(40.0, 40.0).pixels(&s.logo).a11y_hidden())
+        .child(text(format!("Pair with {}?", c.name)).key("prompt").mt(20.0).font(ty::PROMPT).color(p.text))
+        .child(
+            text(message).key("message").mt(8.0).max_w(380.0).wrap().align(Align::Center).font(ty::BODY).color(p.text2),
+        )
+        .child(
+            row()
+                .key("code")
+                .mt(28.0)
+                .px(32.0)
+                .py(14.0)
+                .radius(14.0)
+                .continuous_corners()
+                .fill(p.group)
+                .border(1.0, p.group_border)
+                .role("text")
+                .label(format!("Code {spaced}"))
+                .child(text(spaced).font(ty::CODE).color(p.text).selectable(true)),
+        )
+        .child(
+            row()
+                .key("steps")
+                .mt(18.0)
+                .gap(20.0)
+                .child(step("This computer".into(), here))
+                .child(step(c.name.clone(), there)),
+        )
+        .child(actions.mt(28.0))
+}
