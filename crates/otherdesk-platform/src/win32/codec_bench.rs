@@ -15,13 +15,19 @@ use std::time::{Duration, Instant};
 use crate::screen::{Capture, Decoder, Encoder, Frame, video_size};
 
 fn load_png(path: &Path) -> Option<Frame> {
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+    // 8 bits per channel, palettes expanded.
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
+    let step = info.color_type.samples();
     let mut f = Frame::new(info.width, info.height);
-    for (o, i) in f.bgra.as_chunks_mut::<4>().0.iter_mut().zip(buf.as_chunks::<4>().0) {
-        *o = [i[2], i[1], i[0], 255];
+    for (o, i) in f.bgra.as_chunks_mut::<4>().0.iter_mut().zip(buf.chunks_exact(step)) {
+        *o = match step {
+            1 | 2 => [i[0], i[0], i[0], 255],
+            _ => [i[2], i[1], i[0], 255],
+        };
     }
     Some(f)
 }
@@ -399,6 +405,57 @@ fn video_quality() {
         let r = run(name, &screen, (w, h), 3, 60, &mut enc, &mut dec);
         println!("{r}");
         save_shots(&r, (w / 2 - 200, h / 3, 400, 220), 2);
+    }
+}
+
+/// A smaller screen watched on a bigger one, step by step, so each loss can
+/// be seen on its own: the picture in `OTHERDESK_SIM_IN` (say a Full HD
+/// screenshot) only enlarged, only compressed, and both, saved as PNGs in
+/// `OTHERDESK_SIM_OUT` at the size the watcher (`OTHERDESK_BENCH_WATCHER`,
+/// default 2880x1800) shows them. Run with `cargo test --release -p
+/// otherdesk-platform --lib -- --ignored --nocapture simulate_watching`.
+#[test]
+#[ignore]
+fn simulate_watching() {
+    use crate::screen::{Rate, VideoCodec, VideoFormat, VideoOptions, enlarge_to_fit, resize_with};
+    let (Some(input), Some(out)) = (std::env::var_os("OTHERDESK_SIM_IN"), std::env::var_os("OTHERDESK_SIM_OUT")) else {
+        println!("set OTHERDESK_SIM_IN and OTHERDESK_SIM_OUT");
+        return;
+    };
+    let out = Path::new(&out);
+    std::fs::create_dir_all(out).unwrap();
+    let screen = load_png(Path::new(&input)).expect("a PNG");
+    let watcher = std::env::var("OTHERDESK_BENCH_WATCHER")
+        .ok()
+        .and_then(|s| {
+            let (a, b) = s.split_once('x')?;
+            Some((a.parse().ok()?, b.parse().ok()?))
+        })
+        .unwrap_or((2880, 1800));
+    let (w, h) = video_size(screen.width, screen.height, Some(watcher));
+    let shown = enlarge_to_fit(screen.clone(), watcher);
+    println!("{}x{} sent as {w}x{h}, shown as {}x{}", screen.width, screen.height, shown.width, shown.height);
+    let bilinear = |t: f64| (1.0 - t.abs()).max(0.0);
+    let save = |name: &str, f: &Frame| save_png(&out.join(format!("{name}.png")), f);
+    save("A-original", &screen);
+    save("B-only-enlarged-bilinear-old", &resize_with(&screen, shown.width, shown.height, 1, bilinear));
+    save("C-only-enlarged-catmull-rom-now", &shown);
+
+    let want = reference(&screen, w, h);
+    let h264 = VideoFormat { codec: VideoCodec::H264, full_chroma: true };
+    for (name, qp, still_qp) in [("best", 18, 4), ("balanced", 24, 10), ("saver", 30, 16)] {
+        let options = VideoOptions { format: h264, rate: Rate::Quality { qp }, still_qp };
+        let mut enc = super::codec::MfVideoEncoder::new(w, h, &options).unwrap();
+        let mut dec = super::codec::MfVideoDecoder::new(h264).unwrap();
+        let r = run(name, &screen, (w, h), 3, 60, &mut enc, &mut dec);
+        println!("{r}");
+        // Shots: ideal, keyframe, still (sharpened), scrolling.
+        for (shot, when) in [(&r.shots[2], "still"), (&r.shots[3], "scrolling")] {
+            let p = psnr(&want, shot);
+            println!("  {name} {when}: {:.1}/{:.1} dB against the original", p.0, p.1);
+            save(&format!("D-{name}-{when}-only-compressed"), shot);
+            save(&format!("E-{name}-{when}-compressed-and-enlarged"), &enlarge_to_fit(shot.clone(), watcher));
+        }
     }
 }
 
