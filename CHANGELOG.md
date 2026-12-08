@@ -9,6 +9,8 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
 ### Added
 
 - Paired computers reach each other over the internet, peer to peer with [iroh](https://iroh.computer) (QUIC, hole punching, a relay when that fails), with Otherdesk's own encryption on top. Pairing still happens on the local network; afterwards each tells the other how to reach it, and they reconnect over the internet when the network doesn't find them. Clipboard, files, drives and screens all work this way. Set the relay with `otherdesk internet URL` (or `n0` for n0's public servers, `off` to stop); `internet` in settings.json keeps it. Protocol 15.
@@ -35,5 +37,6 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/rodrigo2019/otherdesk/releases/tag/v0.1.0
