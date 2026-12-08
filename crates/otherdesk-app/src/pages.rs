@@ -1,0 +1,671 @@
+//! The five pages. Each gives the line under its name, if any, and its
+//! sections from top to bottom.
+
+use std::net::IpAddr;
+
+use otherdesk_core::{Computer, DriveState, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec};
+use rune::{Align, El, col, el, icon, row, text};
+
+use crate::Ui;
+use crate::icons;
+use crate::theme::{Palette, ty};
+use crate::widgets::{
+    Act, Kind, Presence, act, button, button_with, caption, choice_row, computer_tile, group, heading, item, live_line,
+    presence, section, segmented, switch_row, title,
+};
+
+type Page = (Option<String>, Vec<El>);
+
+fn note(p: &Palette, key: &str, words: &str) -> El {
+    item(key, None, caption(p, words), None, None)
+}
+
+// Overview
+
+pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+    let mut sections = Vec::new();
+    let paired: Vec<&Computer> = net.computers.iter().filter(|c| c.status.is_paired()).collect();
+
+    if !net.desktops.is_empty() {
+        sections.push(section(
+            "desktops",
+            Some(heading(p, "desktops", "Desktops", Some("Switch between them with Ctrl+Win+← and →."))),
+            desktop_strip(p, net, &paired),
+        ));
+    }
+
+    let rows: Vec<El> = paired.iter().map(|c| paired_row(p, net, c)).collect();
+    sections.push(section(
+        "paired",
+        Some(heading(p, "paired", "Paired computers", None)),
+        if rows.is_empty() {
+            group(p, "paired", vec![note(p, "none", "None yet. Pair with a computer on this network below.")])
+        } else {
+            group(p, "paired", rows)
+        },
+    ));
+
+    let nearby: Vec<El> = net
+        .computers
+        .iter()
+        .filter(|c| matches!(c.status, Status::Found | Status::Connecting))
+        .map(|c| nearby_row(p, c))
+        .collect();
+    sections.push(section(
+        "nearby",
+        Some(heading(p, "nearby", "On this network", None)),
+        if nearby.is_empty() { group(p, "nearby", vec![searching(p)]) } else { group(p, "nearby", nearby) },
+    ));
+
+    (Some("Turn a virtual desktop into another computer.".into()), sections)
+}
+
+fn searching(p: &Palette) -> El {
+    item(
+        "searching",
+        Some(el().size(32.0, 32.0).center().child(icon(&icons::WIFI, 18.0).color(p.text3)).a11y_hidden()),
+        caption(p, "Looking for other computers running Otherdesk…"),
+        None,
+        None,
+    )
+}
+
+fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
+    let id = c.id;
+    let key = id.to_hex();
+    let (state, words) = match c.status {
+        Status::Connected => (Presence::Here, "Connected"),
+        _ if c.addresses.is_empty() => (Presence::Away, "Not on the network"),
+        _ => (Presence::Away, "Not connected"),
+    };
+    let mut line =
+        row().gap(7.0).center_y().child(presence(p, state)).child(text(words).font(ty::CAPTION).color(p.text2));
+    if net.watched_by.contains(&c.name) {
+        line = line
+            .child(text("·").font(ty::CAPTION).color(p.text3))
+            .child(icon(&icons::EYE, 13.0).color(p.amber).a11y_hidden())
+            .child(text("Sees this screen").font(ty::CAPTION).color(p.amber));
+    }
+
+    let mut actions = row().gap(4.0).center_y();
+    if let Some(DriveState::Ready(path)) = &c.drive {
+        actions = actions.child(button_with(
+            p,
+            &format!("drive/open/{key}"),
+            &format!("Open {path}"),
+            Some(&icons::FOLDER_OPEN),
+            Kind::Secondary,
+            act(move |s, _| s.with_node(|n| n.show_drive(id))),
+        ));
+    }
+    actions = actions.child(button(
+        p,
+        &format!("unpair/{key}"),
+        "Unpair",
+        Kind::Quiet,
+        act(move |s, _| s.with_node(|n| n.unpair(id))),
+    ));
+
+    item(
+        &format!("computer/{key}"),
+        Some(computer_tile(p, c.status == Status::Connected)),
+        text(c.name.clone()).font(ty::STRONG).color(p.text).truncate(),
+        Some(line),
+        Some(actions),
+    )
+}
+
+fn nearby_row(p: &Palette, c: &Computer) -> El {
+    let id = c.id;
+    let key = id.to_hex();
+    let (line, action) = if c.status == Status::Connecting {
+        (
+            row()
+                .gap(7.0)
+                .center_y()
+                .child(presence(p, Presence::Reaching))
+                .child(text("Connecting…").font(ty::CAPTION).color(p.text2)),
+            None,
+        )
+    } else {
+        let addr = c.addresses.first().map(|a| a.ip().to_string()).unwrap_or_default();
+        (
+            row().child(text(addr).font(ty::CAPTION).color(p.text2)),
+            Some(button(
+                p,
+                &format!("pair/{key}"),
+                "Pair",
+                Kind::Primary,
+                act(move |s, _| s.with_node(|n| n.pair(id))),
+            )),
+        )
+    };
+    item(
+        &format!("computer/{key}"),
+        Some(computer_tile(p, false)),
+        text(c.name.clone()).font(ty::STRONG).color(p.text).truncate(),
+        Some(line),
+        action,
+    )
+}
+
+/// This computer's virtual desktops as small screens, side by side. One that
+/// shows another computer wears its colour; the one you're on is ringed. A
+/// paired computer with no desktop yet gets an empty outline to make one.
+fn desktop_strip(p: &Palette, net: &Snapshot, paired: &[&Computer]) -> El {
+    let (w, h) = (148.0, 92.0);
+    let mut strip = row().key("strip").role("list").label("Desktops").w_full().gap(16.0).wrap();
+    for d in &net.desktops {
+        let shows = d.computer.and_then(|id| net.computers.iter().find(|c| c.id == id));
+        let mut screen = col().key("screen").size(w, h).radius(9.0).continuous_corners().center().gap(4.0);
+        screen = match shows {
+            Some(c) => {
+                let live = c.status == Status::Connected;
+                screen
+                    .gradient(
+                        p.peer.alpha(if live { 0.26 } else { 0.14 }),
+                        p.peer.alpha(if live { 0.12 } else { 0.06 }),
+                    )
+                    .border(1.0, p.peer.alpha(if live { 0.45 } else { 0.25 }))
+                    .child(icon(&icons::LINK, 16.0).color(p.peer_text).a11y_hidden())
+                    .child(text(c.name.clone()).font(ty::STRONG).color(p.peer_text).truncate())
+            }
+            None => screen.fill(p.desk).border(1.0, p.desk_border),
+        };
+        // A taskbar along the bottom edge, so the shape reads as a screen.
+        screen = screen.child(
+            el().key("taskbar")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(8.0)
+                .corners([0.0, 0.0, 9.0, 9.0])
+                .fill(if shows.is_some() { p.peer.alpha(0.12) } else { p.hair })
+                .a11y_hidden(),
+        );
+        if d.current {
+            screen = screen.outline(2.0, 2.0, p.accent);
+        }
+        let label = match (shows, d.current) {
+            (_, true) => format!("{} · You're here", d.name),
+            (Some(_), false) => d.name.clone(),
+            (None, false) => d.name.clone(),
+        };
+        strip = strip.child(
+            col()
+                .key(format!("desktop/{}", d.id.0))
+                .role("listitem")
+                .label(match shows {
+                    Some(c) => format!("{}, shows {}", d.name, c.name),
+                    None => d.name.clone(),
+                })
+                .w(w)
+                .gap(8.0)
+                .child(screen)
+                .child(text(label).font(ty::CAPTION).color(if d.current { p.text } else { p.text2 }).truncate()),
+        );
+    }
+    if net.can_make_desktops {
+        for c in paired.iter().filter(|c| !net.desktops.iter().any(|d| d.computer == Some(c.id))) {
+            let computer = c.id;
+            strip = strip.child(
+                col()
+                    .key(format!("desktop/make/{}", computer.to_hex()))
+                    .role("button")
+                    .label(format!("Give {} a desktop", c.name))
+                    .focusable(true)
+                    .w(w)
+                    .gap(8.0)
+                    .on_press_tx(move |s: &mut Ui, _| s.with_node(|n| n.make_desktop(computer).map(|_| ())))
+                    .child(
+                        el().key("screen")
+                            .size(w, h)
+                            .radius(9.0)
+                            .continuous_corners()
+                            .border(1.0, p.text3.alpha(0.7))
+                            .border_dash(4.0, 3.0)
+                            .hover(p.hover)
+                            .press(p.press)
+                            .center()
+                            .child(icon(&icons::PLUS, 18.0).color(p.text2).a11y_hidden()),
+                    )
+                    .child(text(format!("Give {} a desktop", c.name)).font(ty::CAPTION).color(p.text2).truncate()),
+            );
+        }
+    }
+    strip
+}
+
+// Screen & streaming
+
+pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
+    let mut sections = Vec::new();
+    let shared = net.settings.share_screen;
+    let mut rows = vec![switch_row(
+        p,
+        "screen/share",
+        "Let paired computers see this screen",
+        None,
+        shared,
+        act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))),
+    )];
+    if !net.watched_by.is_empty() {
+        rows.push(live_line(p, "screen/watched", &icons::EYE, format!("Seen now by {}", net.watched_by.join(", "))));
+    }
+    sections.push(section("share", None, group(p, "share", rows)));
+    sections.push(desktops_section(p, net));
+    sections.push(stream_section(s, p, &net.settings.stream));
+    (None, sections)
+}
+
+/// Which virtual desktop shows which computer.
+fn desktops_section(p: &Palette, net: &Snapshot) -> El {
+    let paired: Vec<&Computer> = net.computers.iter().filter(|c| c.status.is_paired()).collect();
+    if net.desktops.is_empty() {
+        return section(
+            "desktops",
+            Some(heading(p, "desktops", "Desktops", None)),
+            group(p, "desktops", vec![note(p, "none", "Virtual desktops aren't available on this computer.")]),
+        );
+    }
+    if net.can_make_desktops {
+        let about = "Give a paired computer a desktop of its own, then switch to it with Ctrl+Win+→ to see its screen.";
+        let rows: Vec<El> = paired
+            .iter()
+            .map(|c| {
+                let computer = c.id;
+                let key = computer.to_hex();
+                let (detail, action) = match net.desktops.iter().find(|d| d.computer == Some(computer)) {
+                    Some(d) => {
+                        let id = d.id.clone();
+                        let detail = if d.current {
+                            "Its desktop is showing".to_owned()
+                        } else {
+                            format!("On desktop \"{}\"", d.name)
+                        };
+                        (
+                            detail,
+                            button(
+                                p,
+                                &format!("desktop/remove/{key}"),
+                                "Remove desktop",
+                                Kind::Quiet,
+                                act(move |s, _| s.with_node(|n| n.remove_desktop(&id))),
+                            ),
+                        )
+                    }
+                    None => (
+                        "No desktop yet".to_owned(),
+                        button(
+                            p,
+                            &format!("desktop/make/{key}"),
+                            "Make a desktop",
+                            Kind::Secondary,
+                            act(move |s, _| s.with_node(|n| n.make_desktop(computer).map(|_| ()))),
+                        ),
+                    ),
+                };
+                item(
+                    &format!("computer/{key}"),
+                    Some(computer_tile(p, c.status == Status::Connected)),
+                    title(p, c.name.clone()),
+                    Some(caption(p, detail)),
+                    Some(action),
+                )
+            })
+            .collect();
+        let body = if rows.is_empty() {
+            group(p, "desktops", vec![note(p, "none", "Pair with a computer to give it a desktop here.")])
+        } else {
+            group(p, "desktops", rows)
+        };
+        return section("desktops", Some(heading(p, "desktops", "Desktops", Some(about))), body);
+    }
+
+    // This Windows doesn't let us make desktops: people make them and pick
+    // which computer each shows.
+    let about = "Pick a desktop to show another computer's screen. Make a new desktop with Ctrl+Win+D and name it in Task View (Win+Tab).";
+    let rows: Vec<El> = net
+        .desktops
+        .iter()
+        .map(|d| {
+            let mut options: Vec<(String, bool, Act)> = Vec::new();
+            let id = d.id.clone();
+            options.push(("Normal".into(), d.computer.is_none(), {
+                let id = id.clone();
+                act(move |s, _| s.with_node(|n| n.set_desktop(&id, None)))
+            }));
+            for c in &paired {
+                let (id, computer) = (id.clone(), c.id);
+                options.push((
+                    c.name.clone(),
+                    d.computer == Some(computer),
+                    act(move |s, _| s.with_node(|n| n.set_desktop(&id, Some(computer)))),
+                ));
+            }
+            let name = if d.current { format!("{} · You're here", d.name) } else { d.name.clone() };
+            choice_row(p, &format!("desktop/{}", d.id.0), &name, segmented(p, "shows", &name, 112.0, options), None)
+        })
+        .collect();
+    section("desktops", Some(heading(p, "desktops", "Desktops", Some(about))), group(p, "desktops", rows))
+}
+
+/// How the screens of other computers are streamed to this one: asked of
+/// the other computer each time a stream starts, so a change shows at once.
+fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
+    let stream = *stream;
+    let pick = move |label: &str, chosen: StreamSettings| -> (String, bool, Act) {
+        (
+            label.to_owned(),
+            stream == chosen,
+            act(move |s, _| s.with_node(|n| n.set_settings(Settings { stream: chosen, ..n.settings() }))),
+        )
+    };
+
+    let quality = [
+        ("Best (LAN)", StreamQuality::Max),
+        ("Balanced", StreamQuality::Balanced),
+        ("Data saver", StreamQuality::Saver),
+        ("Lossless", StreamQuality::Lossless),
+    ]
+    .into_iter()
+    .map(|(label, quality)| pick(label, StreamSettings { quality, ..stream }))
+    .collect();
+    let about = match stream.quality {
+        StreamQuality::Max => {
+            "As sharp as this screen, every pixel's own color, 60 pictures a second. For a wired network: about 50 Mbit/s while text scrolls."
+        }
+        StreamQuality::Balanced => "Sharp text with less data: about 20 Mbit/s while text scrolls.",
+        StreamQuality::Saver => {
+            "For a slow or far network (a VPN, the internet): 30 pictures a second, a few Mbit/s. Text sharpens when the screen stops changing."
+        }
+        StreamQuality::Lossless => {
+            "Every pixel exactly as on the other screen, moving or still: no video at all. Only for a wired gigabit network, up to about 300 Mbit/s while the whole screen scrolls."
+        }
+    };
+    let mut rows =
+        vec![choice_row(p, "quality", "Quality", segmented(p, "quality", "Quality", 100.0, quality), Some(about))];
+
+    let open = s.advanced;
+    rows.push(
+        item(
+            "advanced",
+            None,
+            title(p, "Advanced"),
+            Some(caption(p, if stream.quality == StreamQuality::Lossless { "Delay" } else { "Delay and codec" })),
+            Some(
+                icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 16.0)
+                    .color(p.text2)
+                    .a11y_hidden(),
+            ),
+        )
+        .role("button")
+        .label("Advanced")
+        .expanded(open)
+        .focusable(true)
+        .hover(p.hover)
+        .press(p.press)
+        .on_press_tx(|s: &mut Ui, _| s.advanced = !s.advanced),
+    );
+    if open {
+        let latency = [("Lowest", 1), ("Normal", 2), ("Smoothest", 3)]
+            .into_iter()
+            .map(|(label, in_flight)| pick(label, StreamSettings { in_flight, ..stream }))
+            .collect();
+        let about = match stream.in_flight {
+            1 => "Each picture shows as soon as possible; motion may stutter if the network or decoder lags.",
+            2 => "One picture can wait while the next is sent.",
+            _ => "Two pictures can wait: smoothest motion, a little more delay.",
+        };
+        rows.push(choice_row(p, "latency", "Delay", segmented(p, "latency", "Delay", 100.0, latency), Some(about)));
+
+        // Lossless pictures aren't video: no codec to pick.
+        if stream.quality != StreamQuality::Lossless {
+            let codec = [
+                ("Automatic", None),
+                ("H.264", Some(VideoCodec::H264)),
+                ("HEVC", Some(VideoCodec::Hevc)),
+                ("AV1", Some(VideoCodec::Av1)),
+            ]
+            .into_iter()
+            .map(|(label, codec)| pick(label, StreamSettings { codec, ..stream }))
+            .collect();
+            let about = match stream.codec {
+                None | Some(VideoCodec::H264) => "H.264 works everywhere and its decoder shows each picture at once.",
+                Some(VideoCodec::Hevc) => "HEVC needs less data, but its decoder holds each picture back by one.",
+                Some(VideoCodec::Av1) => {
+                    "AV1 needs the least data, but encodes slower. H.264 is used where it's missing."
+                }
+                Some(VideoCodec::Lossless) => "",
+            };
+            rows.push(choice_row(p, "codec", "Codec", segmented(p, "codec", "Codec", 100.0, codec), Some(about)));
+        }
+    }
+    section("stream", Some(heading(p, "stream", "Streaming other screens here", None)), group(p, "stream", rows))
+}
+
+// Clipboard
+
+pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+    if !net.me.clipboard {
+        return (None, vec![group(p, "clipboard", vec![note(p, "off", "This computer's clipboard can't be shared.")])]);
+    }
+    let settings = &net.settings;
+    let how = if settings.share_files {
+        "Copy text, an image, files or folders here and paste them on any paired computer that's connected."
+    } else {
+        "Copy text or an image here and paste it on any paired computer that's connected."
+    };
+    let mut sections = Vec::new();
+
+    if let Some(last) = &net.clipboard {
+        let (mut what, refused) = match (&last.from, &last.refused) {
+            (Some(from), None) => (format!("{} from {from}", last.what), false),
+            (None, None) => (format!("{} sent to {}", last.what, last.to.join(", ")), false),
+            (Some(from), Some(why)) => (format!("{} from {from} wasn't pasted: {why}", last.what), true),
+            (None, Some(why)) => (format!("{} wasn't sent: {why}", last.what), true),
+        };
+        // "a 1920×1080 image from LAPTOP" starts the line, so it starts with a capital.
+        if let Some(first) = what.get(..1) {
+            what = first.to_uppercase() + &what[1..];
+        }
+        let tile = el()
+            .size(32.0, 32.0)
+            .radius(8.0)
+            .continuous_corners()
+            .fill(if refused { p.coral.alpha(0.12) } else { p.hover })
+            .center()
+            .a11y_hidden()
+            .child(icon(&icons::CLIPBOARD, 17.0).color(if refused { p.coral } else { p.text2 }));
+        sections.push(section(
+            "last",
+            Some(heading(p, "last", "Last copy", None)),
+            group(
+                p,
+                "last",
+                vec![item(
+                    "clipboard/last",
+                    Some(tile),
+                    text(what).w_full().wrap().font(ty::BODY).color(p.text),
+                    None,
+                    None,
+                )],
+            ),
+        ));
+    }
+
+    let files_on = settings.share_files;
+    let mut rows = vec![switch_row(
+        p,
+        "files",
+        "Share files and folders",
+        None,
+        files_on,
+        act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_files: !files_on, ..n.settings() }))),
+    )];
+    if files_on {
+        const LIMITS: [(&str, Option<u64>); 4] =
+            [("No limit", None), ("100 MB", Some(100 << 20)), ("1 GB", Some(1 << 30)), ("10 GB", Some(10 << 30))];
+        let options = LIMITS
+            .iter()
+            .map(|&(label, max)| -> (String, bool, Act) {
+                (
+                    label.to_owned(),
+                    settings.max_files_bytes == max,
+                    act(move |s, _| s.with_node(|n| n.set_settings(Settings { max_files_bytes: max, ..n.settings() }))),
+                )
+            })
+            .collect();
+        rows.push(choice_row(
+            p,
+            "limit",
+            "Largest copy of files to send or accept",
+            segmented(p, "limit", "Largest copy of files", 88.0, options),
+            None,
+        ));
+    }
+    sections.push(section("files", Some(heading(p, "files", "Files and folders", None)), group(p, "files", rows)));
+    (Some(how.into()), sections)
+}
+
+// Files
+
+pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+    let mut sections = Vec::new();
+    let shared = net.settings.share_drives;
+    let warning = shared.then(|| {
+        row().w_full().gap(6.0).child(icon(&icons::SHIELD, 13.0).color(p.text2).mt(2.0).a11y_hidden()).child(
+            caption(p, "They can open, change and delete anything you can on this computer.").grow(1.0).min_w(0.0),
+        )
+    });
+    let mut rows = vec![switch_row(
+        p,
+        "drives/share",
+        "Let paired computers open this computer's files",
+        warning,
+        shared,
+        act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_drives: !shared, ..n.settings() }))),
+    )];
+    if !net.browsed_by.is_empty() {
+        rows.push(live_line(
+            p,
+            "drives/open",
+            &icons::FOLDER_OPEN,
+            format!("Open now on {}", net.browsed_by.join(", ")),
+        ));
+    }
+    sections.push(section("share", None, group(p, "share", rows)));
+
+    let theirs = if !net.can_show_drives {
+        group(p, "theirs", vec![note(p, "none", "Other computers' files can't be shown on this one.")])
+    } else {
+        let rows: Vec<El> = net
+            .computers
+            .iter()
+            .filter(|c| c.status == Status::Connected)
+            .map(|c| {
+                let computer = c.id;
+                let key = computer.to_hex();
+                let (detail, action) = match &c.drive {
+                    None => ("Doesn't share its files".to_owned(), None),
+                    Some(DriveState::Opening) => ("Adding it to This PC…".to_owned(), None),
+                    Some(DriveState::Ready(path)) => (
+                        format!("In This PC as {path}"),
+                        Some(button_with(
+                            p,
+                            &format!("drive/open/{key}"),
+                            "Open",
+                            Some(&icons::FOLDER_OPEN),
+                            Kind::Secondary,
+                            act(move |s, _| s.with_node(|n| n.show_drive(computer))),
+                        )),
+                    ),
+                    Some(DriveState::Failed(why)) => {
+                        let hint =
+                            if why.contains("WinFsp") { ": install it from winfsp.dev, then try again" } else { "" };
+                        (
+                            format!("Can't show its files: {why}{hint}"),
+                            Some(button(
+                                p,
+                                &format!("drive/retry/{key}"),
+                                "Try again",
+                                Kind::Secondary,
+                                act(move |s, _| s.with_node(|n| n.show_drive(computer))),
+                            )),
+                        )
+                    }
+                };
+                let failed = matches!(c.drive, Some(DriveState::Failed(_)));
+                let detail =
+                    text(detail).w_full().wrap().font(ty::CAPTION).color(if failed { p.coral } else { p.text2 });
+                let drive = el()
+                    .size(32.0, 32.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .fill(if c.drive.is_some() { p.peer.alpha(0.16) } else { p.hover })
+                    .center()
+                    .a11y_hidden()
+                    .child(icon(&icons::FILES, 18.0).color(if c.drive.is_some() { p.peer_text } else { p.text2 }));
+                item(&format!("drive/{key}"), Some(drive), title(p, c.name.clone()), Some(detail), action)
+            })
+            .collect();
+        if rows.is_empty() {
+            group(p, "theirs", vec![note(p, "none", "No paired computer is connected.")])
+        } else {
+            group(p, "theirs", rows)
+        }
+    };
+    sections.push(section(
+        "theirs",
+        Some(heading(
+            p,
+            "theirs",
+            "Other computers' files",
+            Some("A connected computer that shares its files shows up in This PC as a drive."),
+        )),
+        theirs,
+    ));
+    (None, sections)
+}
+
+// This computer
+
+pub fn this_computer(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+    let me = &net.me;
+    // IPv4 is what people recognise; show IPv6 only when there's nothing else.
+    let v4: Vec<String> = me.addresses.iter().filter(|a| a.is_ipv4()).map(IpAddr::to_string).collect();
+    let addresses = if v4.is_empty() {
+        me.addresses.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ")
+    } else {
+        v4.join(", ")
+    };
+    let field = |key: &str, label: &str, value: String, mono: bool| {
+        row()
+            .key(format!("field/{key}"))
+            .w_full()
+            .min_h(48.0)
+            .px(16.0)
+            .py(10.0)
+            .gap(16.0)
+            .center_y()
+            .child(text(label.to_owned()).w(120.0).font(ty::BODY).color(p.text2))
+            .child(
+                text(value)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .align(Align::End)
+                    .font(if mono { ty::MONO } else { ty::BODY })
+                    .color(p.text)
+                    .selectable(true),
+            )
+    };
+    let fields = vec![
+        field("name", "Name", me.name.clone(), false),
+        field("id", "ID", me.id.short(), true),
+        field("addresses", "Addresses", addresses, true),
+        field("port", "Port", me.port.to_string(), true),
+    ];
+    (
+        Some("How other computers running Otherdesk see this one.".into()),
+        vec![section("me", None, group(p, "me", fields))],
+    )
+}
