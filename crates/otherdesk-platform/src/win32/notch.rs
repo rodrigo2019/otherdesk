@@ -4,7 +4,9 @@
 //! gets, but never past it: dive in closer and the tide draws back ahead
 //! of the pointer. When the pointer rests on it, it grows into a frosted
 //! panel with a live thumbnail of each of the other computer's monitors,
-//! and clicking one shows it. It is drawn here, in software, into a window
+//! and clicking one shows it; under them, buttons for the shortcuts
+//! Windows keeps to itself (Task Manager, Lock), which no key pressed
+//! here can send. It is drawn here, in software, into a window
 //! with per-pixel alpha (rounded corners, a soft shadow, springs and eased
 //! animation, crisp at any scale), and never takes the keyboard from the
 //! viewer.
@@ -42,6 +44,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::Result;
 use crate::clipboard::os_error;
+use crate::input::Shortcut;
 use crate::screen::{Frame, Monitor};
 
 const CLASS: PCWSTR = w!("OtherdeskViewerNotch");
@@ -105,6 +108,16 @@ const CARD_MAX_W: f32 = 200.0;
 const LABEL_H: f32 = 28.0;
 const THUMB_RADIUS: f32 = 7.0;
 const PANEL_RADIUS: f32 = 16.0;
+/// The shortcut buttons: their height, the room inside them, between
+/// their name and keys and between keys, above them under the monitors,
+/// and below them.
+const KEY_H: f32 = 30.0;
+const KEY_PAD_X: f32 = 10.0;
+const KEY_NAME_GAP: f32 = 12.0;
+const KEYCAP_GAP: f32 = 3.0;
+const KEY_RADIUS: f32 = 8.0;
+const KEYS_TOP: f32 = 4.0;
+const KEYS_BOTTOM: f32 = 10.0;
 /// The concave curves joining the panel to the screen's edge.
 const EAR: f32 = 10.0;
 const SHADOW_BLUR: f32 = 30.0;
@@ -143,6 +156,8 @@ pub(crate) struct Hooks {
     pub pick: Box<dyn Fn(usize)>,
     /// Send thumbnails fitting this size, or stop with `None`.
     pub thumbnails: Box<Ask>,
+    /// Do a shortcut on the other computer.
+    pub shortcut: Box<dyn Fn(Shortcut)>,
 }
 
 thread_local! {
@@ -195,9 +210,15 @@ impl Notch {
     }
 
     /// The other computer's monitors and which one shows; `wanted` false
-    /// hides the notch (one monitor, or no one to tell the choice to).
+    /// leaves them out (one monitor, or no one to tell the choice to).
     pub fn set_monitors(&self, monitors: Vec<Monitor>, showing: usize, wanted: bool) {
         with(|s| s.set_monitors(monitors, showing, wanted));
+    }
+
+    /// Whether the other computer takes our keys, so shortcuts can go.
+    /// With neither monitors to pick nor shortcuts, the notch hides.
+    pub fn set_keys(&self, on: bool) {
+        with(|s| s.set_keys(on));
     }
 
     /// A new thumbnail of monitor `monitor`.
@@ -453,7 +474,22 @@ impl Card {
     }
 }
 
-/// Where everything goes, for the monitors and scale at hand.
+/// A shortcut's button, in window pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Button {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Button {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// Where everything goes, for the monitors, shortcuts and scale at hand.
 #[derive(Clone, Debug, PartialEq)]
 struct Layout {
     scale: f32,
@@ -464,11 +500,14 @@ struct Layout {
     panel_w: f32,
     panel_h: f32,
     cards: Vec<Card>,
+    /// The shortcuts' buttons, in a row under the cards.
+    keys: Vec<Button>,
 }
 
 impl Layout {
-    /// For `monitors` at `scale` (1 at 100%), no wider than `room`.
-    fn new(monitors: &[Monitor], scale: f32, room: f32) -> Layout {
+    /// For `monitors` and shortcut buttons `keys` wide (in pixels) at
+    /// `scale` (1 at 100%), no wider than `room`.
+    fn new(monitors: &[Monitor], keys: &[f32], scale: f32, room: f32) -> Layout {
         let widths: Vec<f32> = monitors
             .iter()
             .map(|m| {
@@ -484,22 +523,45 @@ impl Layout {
         let thumb_h = (THUMB_H * fit * scale).round();
         let (pad, gap) = ((PAD_X * scale).round(), (GAP * scale).round());
         let cards_w: Vec<f32> = widths.iter().map(|w| (w * fit * scale).round()).collect();
-        let panel_w = 2.0 * pad + cards_w.iter().sum::<f32>() + gap * (n - 1.0).max(0.0);
-        let panel_h = (PAD_TOP * scale).round() + thumb_h + (LABEL_H * scale).round() + (PAD_BOTTOM * scale).round();
+        let row = |widths: &[f32]| widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0).max(0.0);
+        let (cards_row, keys_row) = (row(&cards_w), row(keys));
+        let panel_w = 2.0 * pad + cards_row.max(keys_row);
+        // Down the panel: the cards, their labels, then the shortcuts.
+        let mut y = (PAD_TOP * scale).round();
+        let cards_y = y;
+        if !cards_w.is_empty() {
+            y += thumb_h + (LABEL_H * scale).round();
+        }
+        let keys_y = if cards_w.is_empty() { y } else { y + (KEYS_TOP * scale).round() };
+        let key_h = (KEY_H * scale).round();
+        let panel_h = if keys.is_empty() {
+            y + (PAD_BOTTOM * scale).round()
+        } else {
+            keys_y + key_h + (KEYS_BOTTOM * scale).round()
+        };
         let width = (panel_w + 2.0 * (MARGIN * scale).round()).max(HOT_W * scale).ceil() as i32 & !1;
         let height = (panel_h + (MARGIN * scale + SHADOW_Y * scale).round()).ceil() as i32;
         let middle = width as f32 / 2.0;
-        let mut x = (middle - panel_w / 2.0).round() + pad;
-        let y = (PAD_TOP * scale).round();
-        let cards = cards_w
-            .iter()
-            .map(|&w| {
-                let card = Card { x, y, w, h: thumb_h };
-                x += w + gap;
-                card
-            })
+        // Each row in the middle.
+        let lay = |widths: &[f32], row: f32| {
+            let mut x = (middle - row / 2.0).round();
+            widths
+                .iter()
+                .map(|&w| {
+                    let at = x;
+                    x += w + gap;
+                    at
+                })
+                .collect::<Vec<f32>>()
+        };
+        let cards = lay(&cards_w, cards_row)
+            .into_iter()
+            .zip(&cards_w)
+            .map(|(x, &w)| Card { x, y: cards_y, w, h: thumb_h })
             .collect();
-        Layout { scale, width, height, middle, panel_w, panel_h, cards }
+        let keys =
+            lay(keys, keys_row).into_iter().zip(keys).map(|(x, &w)| Button { x, y: keys_y, w, h: key_h }).collect();
+        Layout { scale, width, height, middle, panel_w, panel_h, cards, keys }
     }
 
     /// The biggest thumbnail any card shows, in pixels.
@@ -534,12 +596,32 @@ struct Labels {
     main: Option<Text>,
 }
 
+/// A shortcut button's name and keys, made for one scale.
+struct KeyLabel {
+    name: Text,
+    caps: Vec<Text>,
+}
+
+impl KeyLabel {
+    /// How wide its button is, in pixels at `scale`.
+    fn width(&self, scale: f32) -> f32 {
+        let caps: i32 = self.caps.iter().map(|c| c.width).sum();
+        let gaps = (KEYCAP_GAP * scale).round() * (self.caps.len() as f32 - 1.0).max(0.0);
+        (2.0 * KEY_PAD_X * scale).round() + self.name.width as f32 + (KEY_NAME_GAP * scale).round() + caps as f32 + gaps
+    }
+}
+
 struct State {
     hwnd: HWND,
     owner: HWND,
     hooks: Hooks,
     monitors: Vec<Monitor>,
     showing: usize,
+    /// There are monitors to pick from, and someone to tell the choice to.
+    picking: bool,
+    /// The other computer takes our keys: shortcuts can go.
+    keys_on: bool,
+    /// Either: the notch shows.
     wanted: bool,
     shown: bool,
     layout: Layout,
@@ -550,6 +632,8 @@ struct State {
     /// Whether it is opening (or open) rather than closing (or closed).
     opening: bool,
     asking: bool,
+    /// What the pointer is on, and what it pressed: cards first, then the
+    /// shortcuts' buttons, counted on from the cards.
     hover: Option<usize>,
     hovers: Vec<Tween>,
     pressed: Option<usize>,
@@ -557,6 +641,7 @@ struct State {
     ring: Tween,
     thumbs: Vec<Option<Thumb>>,
     labels: Option<(f32, Vec<Labels>)>,
+    key_labels: Option<(f32, Vec<KeyLabel>)>,
     tracking: bool,
     animating: bool,
     accent: [f32; 3],
@@ -583,9 +668,11 @@ impl State {
             hooks,
             monitors: Vec::new(),
             showing: 0,
+            picking: false,
+            keys_on: false,
             wanted: false,
             shown: false,
-            layout: Layout::new(&[], 1.0, f32::MAX),
+            layout: Layout::new(&[], &[], 1.0, f32::MAX),
             at: POINT::default(),
             open: Tween::still(0.0),
             opening: false,
@@ -596,6 +683,7 @@ impl State {
             ring: Tween::still(0.0),
             thumbs: Vec::new(),
             labels: None,
+            key_labels: None,
             tracking: false,
             animating: false,
             accent: accent_color(),
@@ -616,7 +704,8 @@ impl State {
         let now = Instant::now();
         if monitors != self.monitors {
             self.thumbs = (0..monitors.len()).map(|_| None).collect();
-            self.hovers = vec![Tween::still(0.0); monitors.len()];
+            // Made again for the new cards when laid out.
+            self.hovers.clear();
             self.labels = None;
             self.hover = None;
             self.pressed = None;
@@ -626,14 +715,30 @@ impl State {
             self.ring.retarget(showing as f32, GLIDE, Curve::Arrive, now);
         }
         self.showing = showing;
-        self.wanted = wanted && self.monitors.len() >= 2;
+        self.picking = wanted && self.monitors.len() >= 2;
+        self.refresh(true);
+    }
+
+    fn set_keys(&mut self, on: bool) {
+        if on != self.keys_on {
+            self.keys_on = on;
+            self.refresh(false);
+        }
+    }
+
+    /// Shows or hides the notch and lays it out for what it offers now;
+    /// `restart` asks a new stream for thumbnails again.
+    fn refresh(&mut self, restart: bool) {
+        self.wanted = self.picking || self.keys_on;
         if !self.wanted {
             self.close_now();
         }
         self.relayout();
-        // Thumbnails stop when the stream does; ask the new one.
         if self.opening && self.wanted {
-            self.asking = false;
+            // Thumbnails stop when the stream does; ask the new one.
+            if restart && self.picking {
+                self.asking = false;
+            }
             self.ask(true);
         }
     }
@@ -655,7 +760,15 @@ impl State {
             (r, GetDpiForWindow(self.owner).max(96))
         };
         let scale = dpi as f32 / 96.0;
-        let layout = Layout::new(&self.monitors, scale, (r.right - r.left) as f32);
+        let keys = if self.keys_on { self.key_widths(scale) } else { Vec::new() };
+        let cards: &[Monitor] = if self.picking { &self.monitors } else { &[] };
+        let layout = Layout::new(cards, &keys, scale, (r.right - r.left) as f32);
+        let spots = layout.cards.len() + layout.keys.len();
+        if self.hovers.len() != spots {
+            self.hovers = vec![Tween::still(0.0); spots];
+            self.hover = None;
+            self.pressed = None;
+        }
         if layout != self.layout {
             if layout.scale != self.layout.scale {
                 self.labels = None;
@@ -813,11 +926,16 @@ impl State {
         moving
     }
 
-    fn card_at(&self, x: f32, y: f32) -> Option<usize> {
+    /// The card, or after the cards the shortcut, at `x`, `y`.
+    fn spot_at(&self, x: f32, y: f32) -> Option<usize> {
         if self.openness(Instant::now()) < 0.9 {
             return None;
         }
-        self.layout.cards.iter().position(|c| c.contains(x, y, self.layout.scale))
+        let l = &self.layout;
+        l.cards
+            .iter()
+            .position(|c| c.contains(x, y, l.scale))
+            .or_else(|| l.keys.iter().position(|b| b.contains(x, y)).map(|k| l.cards.len() + k))
     }
 
     fn pointer_moved(&mut self, x: f32, y: f32) {
@@ -838,7 +956,7 @@ impl State {
                 SetTimer(Some(self.hwnd), TIMER_OPEN, DWELL.as_millis() as u32, None);
             }
         }
-        let hover = self.card_at(x, y);
+        let hover = self.spot_at(x, y);
         if hover != self.hover {
             self.hover = hover;
             self.hovers_follow();
@@ -866,7 +984,7 @@ impl State {
     }
 
     fn pressed(&mut self, x: f32, y: f32) {
-        self.pressed = self.card_at(x, y);
+        self.pressed = self.spot_at(x, y);
         if self.pressed.is_some() {
             // SAFETY: our own window: the button's release comes here.
             unsafe {
@@ -882,11 +1000,18 @@ impl State {
         unsafe {
             let _ = ReleaseCapture();
         }
-        if self.card_at(x, y) == Some(i) && i != self.showing {
-            (self.hooks.pick)(i);
-            // The ring glides there now; the other side confirms.
-            self.showing = i;
-            self.ring.retarget(i as f32, GLIDE, Curve::Arrive, Instant::now());
+        let cards = self.layout.cards.len();
+        if self.spot_at(x, y) == Some(i) {
+            if i >= cards {
+                if let Some(&shortcut) = Shortcut::ALL.get(i - cards) {
+                    (self.hooks.shortcut)(shortcut);
+                }
+            } else if i != self.showing {
+                (self.hooks.pick)(i);
+                // The ring glides there now; the other side confirms.
+                self.showing = i;
+                self.ring.retarget(i as f32, GLIDE, Curve::Arrive, Instant::now());
+            }
         }
         self.redraw();
     }
@@ -946,6 +1071,8 @@ impl State {
     }
 
     fn ask(&mut self, on: bool) {
+        // Thumbnails only for cards.
+        let on = on && self.picking;
         if on != self.asking {
             self.asking = on;
             (self.hooks.thumbnails)(on.then(|| self.layout.thumbnail_size()));
@@ -1019,6 +1146,22 @@ impl State {
         self.labels = Some((scale, labels));
     }
 
+    /// The shortcuts' buttons' widths at `scale`, their labels made for it.
+    fn key_widths(&mut self, scale: f32) -> Vec<f32> {
+        if self.key_labels.as_ref().is_none_or(|(s, _)| *s != scale) {
+            let fonts = Fonts::new(scale);
+            let labels = Shortcut::ALL
+                .iter()
+                .map(|k| KeyLabel {
+                    name: fonts.text(k.name(), true),
+                    caps: k.keys().iter().map(|key| fonts.tag(key)).collect(),
+                })
+                .collect();
+            self.key_labels = Some((scale, labels));
+        }
+        self.key_labels.as_ref().map_or_else(Vec::new, |(_, l)| l.iter().map(|k| k.width(scale)).collect())
+    }
+
     /// Paints the notch into `px` (premultiplied BGRA, the window's size):
     /// true while something still moves.
     fn paint(&mut self, px: &mut [u8], now: Instant) -> bool {
@@ -1028,7 +1171,7 @@ impl State {
         let p = self.openness(now);
         // Without Windows' animations, it only fades.
         let fade = if self.animations { 1.0 } else { p };
-        let mut moving = !self.open.done(now);
+        let mut moving = !self.open.done(now) || self.hovers.iter().any(|t| !t.done(now));
         moving |= self.step_tide(now);
         let shape = self.shape(p);
         let mut canvas = Canvas { px, width: l.width, height: l.height };
@@ -1053,31 +1196,80 @@ impl State {
             }
         }
 
-        if p > 0.25 && !self.monitors.is_empty() {
+        if p > 0.25 && !l.cards.is_empty() {
             moving |= self.paint_cards(&mut canvas, &shape, p, fade, now);
         }
+        if p > 0.25 && !l.keys.is_empty() {
+            self.paint_keys(&mut canvas, &shape, p, fade, now);
+        }
         moving
+    }
+
+    /// How far the content of spot `i` (cards, then shortcuts) has come
+    /// in at openness `p`, `fade` at most: each a little after the last.
+    fn content(&self, i: usize, p: f32, fade: f32) -> f32 {
+        let start = 0.3 + 0.05 * i as f32;
+        let t = ((p - start) / 0.55).clamp(0.0, 1.0);
+        let t = if self.animations { Curve::Arrive.at(t) } else { 1.0 };
+        t * fade
+    }
+
+    /// How far content `c` in, `fade` at most, still sits above its place.
+    fn settle(&self, c: f32, fade: f32) -> f32 {
+        if self.animations { -((1.0 - c / fade.max(0.001)) * SETTLE * self.layout.scale).round() } else { 0.0 }
+    }
+
+    /// The shortcuts' buttons: each its name, and its keys as keycaps.
+    fn paint_keys(&mut self, canvas: &mut Canvas, shape: &Shape, p: f32, fade: f32, now: Instant) {
+        let l = self.layout.clone();
+        let s = l.scale;
+        let Some((_, labels)) = self.key_labels.take() else { return };
+        for (k, (b, lab)) in l.keys.iter().zip(&labels).enumerate() {
+            let i = l.cards.len() + k;
+            let c = self.content(i, p, fade);
+            if c <= 0.0 {
+                continue;
+            }
+            let b = Button { y: b.y + self.settle(c, fade), ..*b };
+            let hover = self.hovers.get(i).map_or(0.0, |t| t.value(now));
+            let pressed = self.pressed == Some(i) && self.hover == Some(i);
+            let r = KEY_RADIUS * s;
+            let fill = if pressed { 0.03 } else { 0.06 + 0.06 * hover };
+            canvas.fill_box(shape, b.x, b.y, b.w, b.h, r, WHITE, fill * c);
+            canvas.stroke_box(shape, b.x, b.y, b.w, b.h, r, 1.0, WHITE, (0.10 + 0.20 * hover) * c, true);
+            let middle = |t: &Text| (b.y + (b.h - t.height as f32) / 2.0).round();
+            let right = b.x + b.w;
+            let ink = if pressed { INK_SOFT } else { INK };
+            canvas.text(shape, &lab.name, b.x + (KEY_PAD_X * s).round(), middle(&lab.name), ink, c, right);
+            let gap = (KEYCAP_GAP * s).round();
+            let caps = lab.caps.iter().map(|t| t.width as f32).sum::<f32>() + gap * (lab.caps.len() as f32 - 1.0);
+            let mut x = (right - (KEY_PAD_X * s).round() - caps).round();
+            for cap in &lab.caps {
+                let y = middle(cap);
+                let (w, h) = (cap.width as f32, cap.height as f32);
+                canvas.fill_box(shape, x, y, w, h, 4.0 * s, WHITE, 0.06 * c);
+                canvas.stroke_box(shape, x, y, w, h, 4.0 * s, 1.0, WHITE, 0.16 * c, true);
+                canvas.text(shape, cap, x, y, INK_SOFT, c, right);
+                x += w + gap;
+            }
+        }
+        self.key_labels = Some((s, labels));
     }
 
     fn paint_cards(&mut self, canvas: &mut Canvas, shape: &Shape, p: f32, fade: f32, now: Instant) -> bool {
         let l = self.layout.clone();
         let s = l.scale;
-        let mut moving = !self.ring.done(now) || self.hovers.iter().any(|t| !t.done(now));
-        let animations = self.animations;
-        let content = |i: usize| {
-            let start = 0.3 + 0.05 * i as f32;
-            let t = ((p - start) / 0.55).clamp(0.0, 1.0);
-            let t = if animations { Curve::Arrive.at(t) } else { 1.0 };
-            t * fade
-        };
+        let mut moving = !self.ring.done(now);
+        let content = |i: usize| self.content(i, p, fade);
+        let content: Vec<f32> = (0..l.cards.len()).map(content).collect();
+        let content = |i: usize| content.get(i).copied().unwrap_or(0.0);
         let labels = self.labels.take();
         for (i, card) in l.cards.iter().enumerate() {
             let c = content(i);
             if c <= 0.0 {
                 continue;
             }
-            let dy = if self.animations { -((1.0 - c / fade.max(0.001)) * SETTLE * s).round() } else { 0.0 };
-            let card = Card { y: card.y + dy, ..*card };
+            let card = Card { y: card.y + self.settle(c, fade), ..*card };
             let hover = self.hovers.get(i).map_or(0.0, |t| t.value(now));
             let lit = if i == self.showing { 1.0 } else { hover };
             let pressed = self.pressed == Some(i) && self.hover == Some(i);
@@ -1144,8 +1336,7 @@ impl State {
             let x = ca.x + (cb.x - ca.x) * t - gap;
             let w = ca.w + (cb.w - ca.w) * t + 2.0 * gap;
             let c = content(self.showing);
-            let dy = if self.animations { -((1.0 - c / fade.max(0.001)) * SETTLE * s).round() } else { 0.0 };
-            let y = ca.y + dy - gap;
+            let y = ca.y + self.settle(c, fade) - gap;
             let h = ca.h + 2.0 * gap;
             canvas.stroke_box(shape, x, y, w, h, (THUMB_RADIUS + 3.0) * s, 2.0 * s, self.accent, c, false);
         }
@@ -1315,6 +1506,26 @@ impl Canvas<'_> {
         for y in ys {
             for x in xs.clone() {
                 self.blend(x, y, color, alpha);
+            }
+        }
+    }
+
+    /// A rounded box filled with `color` at `alpha`, inside the panel.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_box(&mut self, shape: &Shape, x0: f32, y0: f32, w: f32, h: f32, r: f32, color: [f32; 3], alpha: f32) {
+        if alpha <= 0.0 {
+            return;
+        }
+        let (hw, hh) = (w / 2.0, h / 2.0);
+        let (cx, cy) = (x0 + hw, y0 + hh);
+        let (xs, ys) = self.span(x0, y0, x0 + w, y0 + h);
+        for y in ys {
+            for x in xs.clone() {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let cov = (0.5 - rounded_rect(fx - cx, fy - cy, hw, hh, r)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(x, y, color, alpha * cov * shape.coverage(fx, fy));
+                }
             }
         }
     }
@@ -1786,7 +1997,7 @@ mod tests {
 
     #[test]
     fn cards_take_their_monitors_shape_and_fit_the_screen() {
-        let l = Layout::new(&monitors(), 1.0, 1920.0);
+        let l = Layout::new(&monitors(), &[], 1.0, 1920.0);
         assert_eq!(l.cards.len(), 2);
         assert_eq!((l.cards[0].w, l.cards[0].h), (147.0, 92.0));
         assert_eq!(l.cards[1].w, 164.0);
@@ -1795,12 +2006,31 @@ mod tests {
         // Centred in the window.
         assert!((l.cards[0].x - (l.middle - l.panel_w / 2.0 + PAD_X)).abs() <= 1.0);
         // At 150% everything is half again as big.
-        let big = Layout::new(&monitors(), 1.5, 2880.0);
+        let big = Layout::new(&monitors(), &[], 1.5, 2880.0);
         assert_eq!(big.cards[0].h, 138.0);
         assert_eq!(big.thumbnail_size(), (245, 138));
         // Eight monitors on a small screen still fit.
-        let many = Layout::new(&[monitors()[1]; 8], 1.0, 1024.0);
+        let many = Layout::new(&[monitors()[1]; 8], &[], 1.0, 1024.0);
         assert!(many.width <= 1024, "{}", many.width);
+    }
+
+    #[test]
+    fn shortcuts_sit_in_a_row_under_the_cards_or_alone() {
+        let l = Layout::new(&monitors(), &[150.0, 90.0], 1.0, 1920.0);
+        let (card, a, b) = (l.cards[0], l.keys[0], l.keys[1]);
+        assert!(a.y >= card.y + card.h + LABEL_H, "{a:?} over {card:?}");
+        assert_eq!((a.y, a.h, b.x - (a.x + a.w)), (b.y, KEY_H, GAP));
+        assert_eq!(l.panel_h, a.y + KEY_H + KEYS_BOTTOM);
+        // Both rows in the middle of the panel.
+        assert!(((a.x + b.x + b.w) / 2.0 - l.middle).abs() <= 1.0);
+        // A row wider than the cards widens the panel.
+        let wide = Layout::new(&monitors(), &[400.0, 300.0], 1.0, 1920.0);
+        assert_eq!(wide.panel_w, 400.0 + 300.0 + GAP + 2.0 * PAD_X);
+        // With one monitor, only the shortcuts.
+        let alone = Layout::new(&[], &[150.0, 90.0], 1.0, 1920.0);
+        assert!(alone.cards.is_empty());
+        assert_eq!(alone.keys[0].y, PAD_TOP);
+        assert_eq!(alone.panel_h, PAD_TOP + KEY_H + KEYS_BOTTOM);
     }
 
     #[test]
@@ -1878,16 +2108,20 @@ mod tests {
     #[test]
     #[ignore]
     fn notch_pictures() {
-        let hooks = Hooks { pick: Box::new(|_| {}), thumbnails: Box::new(|_| {}) };
+        let hooks = Hooks { pick: Box::new(|_| {}), thumbnails: Box::new(|_| {}), shortcut: Box::new(|_| {}) };
         let mut s = State::new(HWND::default(), HWND::default(), hooks);
         s.monitors = monitors();
         s.thumbs = vec![None, None];
-        s.hovers = vec![Tween::still(0.0), Tween::still(1.0)];
+        // The second monitor and the Lock button under the pointer.
+        s.hovers = vec![Tween::still(0.0), Tween::still(1.0), Tween::still(0.0), Tween::still(1.0)];
         s.hover = Some(1);
+        s.picking = true;
+        s.keys_on = true;
         s.wanted = true;
         s.animations = true;
         for scale in [1.0, 1.5] {
-            s.layout = Layout::new(&s.monitors, scale, 3000.0);
+            let keys = s.key_widths(scale);
+            s.layout = Layout::new(&s.monitors, &keys, scale, 3000.0);
             s.labels = None;
             s.ensure_labels();
             for (i, m) in s.monitors.clone().iter().enumerate() {

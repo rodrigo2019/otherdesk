@@ -76,6 +76,8 @@ const WM_QUIT_VIEWER: u32 = WM_APP + 2;
 const WM_POINTER_SHAPE: u32 = WM_APP + 3;
 const WM_MONITORS: u32 = WM_APP + 4;
 const WM_THUMBNAILS: u32 = WM_APP + 5;
+/// Input started or stopped going to the other computer.
+const WM_INPUT_CHANGED: u32 = WM_APP + 6;
 const FRAME_CLASS: PCWSTR = w!("OtherdeskViewer");
 const PICTURE_CLASS: PCWSTR = w!("OtherdeskViewerPicture");
 
@@ -164,7 +166,11 @@ impl Viewer for WindowViewer {
     }
 
     fn set_input(&self, sink: Option<InputSink>) {
-        self.slot().input = sink;
+        let on = sink.is_some();
+        let was = std::mem::replace(&mut self.slot().input, sink).is_some();
+        if on != was {
+            self.post(WM_INPUT_CHANGED);
+        }
     }
 
     fn pointer(&self, shape: Option<PointerShape>) {
@@ -277,7 +283,7 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
             None,
         )
         .map_err(fail)?;
-        let (pick_slot, ask_slot) = (slot.clone(), slot.clone());
+        let (pick_slot, ask_slot, key_slot) = (slot.clone(), slot.clone(), slot.clone());
         let notch = Notch::create(
             hwnd,
             instance,
@@ -291,6 +297,10 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                     if let Some(ask) = lock(&ask_slot).thumbnails.clone() {
                         ask(size);
                     }
+                }),
+                shortcut: Box::new(move |shortcut| {
+                    trace(format!("shortcut {shortcut:?} from the notch"));
+                    send_input(&key_slot, InputEvent::Shortcut(shortcut));
                 }),
             },
         )?;
@@ -473,6 +483,11 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 if let Some((list, showing)) = given {
                     w.notch.set_monitors(list, showing, wanted);
                 }
+                Some(LRESULT(0))
+            }
+            WM_INPUT_CHANGED => {
+                let on = lock(&w.slot).input.is_some();
+                w.notch.set_keys(on);
                 Some(LRESULT(0))
             }
             WM_THUMBNAILS => {

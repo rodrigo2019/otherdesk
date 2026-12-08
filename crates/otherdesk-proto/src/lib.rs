@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -681,6 +681,40 @@ pub enum InputEvent {
     /// typed whatever layout the receiver uses. Keys that type nothing, and
     /// shortcuts, still go as [`InputEvent::Key`].
     Text(String),
+    /// A shortcut the sender's own OS keeps to itself, so its keys never
+    /// reach Otherdesk: the receiver does what it does.
+    Shortcut(Shortcut),
+}
+
+/// Shortcuts that can't travel as keys: Windows acts on them before any
+/// program sees them, and ignores them when a program presses them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shortcut {
+    /// Ctrl+Shift+Esc: Task Manager.
+    TaskManager,
+    /// Win+L: lock the computer.
+    Lock,
+}
+
+impl Shortcut {
+    /// Every shortcut, in the order they are offered.
+    pub const ALL: [Shortcut; 2] = [Shortcut::TaskManager, Shortcut::Lock];
+
+    /// What it does, for a button.
+    pub fn name(self) -> &'static str {
+        match self {
+            Shortcut::TaskManager => "Task Manager",
+            Shortcut::Lock => "Lock",
+        }
+    }
+
+    /// Its keys, as Windows writes them.
+    pub fn keys(self) -> &'static [&'static str] {
+        match self {
+            Shortcut::TaskManager => &["Ctrl", "Shift", "Esc"],
+            Shortcut::Lock => &["Win", "L"],
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -755,6 +789,7 @@ mod tests {
             Message::Input(InputEvent::MouseTo { x: 0, y: 65535 }),
             Message::Input(InputEvent::Key { usage: 0x04, pressed: true }),
             Message::Input(InputEvent::Text("Ã§~Ã£".into())),
+            Message::Input(InputEvent::Shortcut(Shortcut::Lock)),
             Message::Focus(true),
             Message::Watch {
                 width: 1920,
