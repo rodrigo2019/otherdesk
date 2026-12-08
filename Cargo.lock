@@ -4115,6 +4115,7 @@ dependencies = [
  "anyhow",
  "clap",
  "otherdesk-core",
+ "otherdesk-update",
  "winresource",
 ]
 

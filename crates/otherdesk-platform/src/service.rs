@@ -80,6 +80,18 @@ pub fn start(exe: &Path, args: &str) -> Result<()> {
     }
 }
 
+/// Starts `exe` with `args` as the person signed in on the computer's own
+/// screen, in their session: only the service (SYSTEM) may.
+pub fn start_for_signed_in_user(exe: &Path, args: &str) -> Result<()> {
+    #[cfg(windows)]
+    return crate::win32::service::start_for_signed_in_user(exe, args);
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, args);
+        Err(PlatformError::Unsupported)
+    }
+}
+
 /// Where setup installs Otherdesk (`%ProgramFiles%\Otherdesk`), the folder
 /// the service runs from.
 pub fn installed_dir() -> Option<PathBuf> {

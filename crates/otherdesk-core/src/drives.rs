@@ -777,6 +777,7 @@ mod tests {
             screens: None,
             desktops: None,
             mounter: mounter.map(|m| m as Arc<dyn DriveMounter>),
+            updater: None,
         };
         Node::start(config, |_| {}).unwrap()
     }
@@ -962,6 +963,7 @@ mod tests {
             screens: None,
             desktops: None,
             mounter,
+            updater: None,
         };
         let a = Node::start(config(ha.path(), "LOOKS", Some(mounter)), |_| {}).unwrap();
         let b = Node::start(config(hb.path(), "SHARES", None), |_| {}).unwrap();

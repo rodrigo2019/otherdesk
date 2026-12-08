@@ -26,8 +26,9 @@ use windows::Win32::Security::{
     DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TOKEN_ALL_ACCESS, TokenPrimary, TokenSessionId,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART,
@@ -421,6 +422,52 @@ pub(crate) fn start(exe: &Path, args: &str) -> Result<()> {
                 os(&format!("starting {}", exe.display()), e)
             }
         })
+    }
+}
+
+/// Starts `exe` with `args` as the person signed in on the computer's
+/// screen, in their session, with their environment: for the service and
+/// its screen host (SYSTEM), which alone may. Fails when nobody is.
+pub(crate) fn start_for_signed_in_user(exe: &Path, args: &str) -> Result<()> {
+    let mut line = wide(&format!("\"{}\" {args}", exe.display()));
+    let mut desktop = wide("winsta0\\default");
+    // SAFETY: a token and an environment block owned here, freed before
+    // returning; strings that outlive the calls.
+    unsafe {
+        let session = WTSGetActiveConsoleSessionId();
+        if session == u32::MAX {
+            return Err(PlatformError::Os("nobody is on the computer's screen".into()));
+        }
+        let mut token = HANDLE::default();
+        WTSQueryUserToken(session, &mut token).map_err(|e| os("finding who is signed in", e))?;
+        let token = Owned(token);
+        let mut environment: *mut core::ffi::c_void = std::ptr::null_mut();
+        CreateEnvironmentBlock(&mut environment, Some(token.0), false)
+            .map_err(|e| os("reading their environment", e))?;
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        let started = CreateProcessAsUserW(
+            Some(token.0),
+            PCWSTR::null(),
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_UNICODE_ENVIRONMENT,
+            Some(environment.cast_const()),
+            PCWSTR::null(),
+            &startup,
+            &mut process,
+        );
+        let _ = DestroyEnvironmentBlock(environment);
+        started.map_err(|e| os(&format!("starting {}", exe.display()), e))?;
+        drop(Owned(process.hThread));
+        drop(Owned(process.hProcess));
+        Ok(())
     }
 }
 

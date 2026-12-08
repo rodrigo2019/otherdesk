@@ -4,13 +4,14 @@
 use std::net::IpAddr;
 
 use otherdesk_core::{
-    Computer, DriveState, InternetStatus, Link, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec,
-    Wake,
+    Computer, DriveState, InternetStatus, Link, PROTOCOL_VERSION, RemoteUpdate, Settings, Snapshot, Status,
+    StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake,
 };
-use otherdesk_update::Download;
-use rune::{Align, El, col, el, icon, row, text};
+use otherdesk_update::{Download, is_newer};
+use rune::{Align, Color, El, col, el, icon, row, text};
 
 use crate::icons;
+use crate::shell::Page as Tab;
 use crate::theme::{Palette, ty};
 use crate::widgets::{
     Act, Kind, Presence, act, button, button_with, caption, choice_row, computer_tile, group, heading, item, live_line,
@@ -101,6 +102,12 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
             .child(icon(&icons::EYE, 13.0).color(p.amber).a11y_hidden())
             .child(text("Sees this screen").font(ty::CAPTION).color(p.amber));
     }
+    // Its version, when that matters, on a line of its own: what it says can be long.
+    let versions = versions(c);
+    let line = match versions.line(p) {
+        Some((words, color)) => col().gap(2.0).child(line).child(text(words).font(ty::CAPTION).color(color).truncate()),
+        None => line,
+    };
 
     let mut actions = row().gap(4.0).center_y();
     if c.status != Status::Connected && matches!(c.wake, Wake::Ready | Wake::NoAnswer) {
@@ -111,6 +118,32 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
             Kind::Secondary,
             act(move |s, _| s.with_node(|n| n.wake(id))),
         ));
+    }
+    match versions.offer {
+        Offer::Nothing => {}
+        Offer::UpdateIt(kind) => {
+            actions = actions.child(button(
+                p,
+                &format!("update/{key}"),
+                "Update it",
+                kind,
+                act(move |s, _| s.update_remote(id)),
+            ));
+        }
+        Offer::UpdateThisOne => {
+            actions = actions.child(button(
+                p,
+                &format!("update-here/{key}"),
+                "Update this one",
+                Kind::Primary,
+                act(|s, _| {
+                    s.page = Tab::ThisComputer;
+                    if let Some(updates) = &s.updates {
+                        updates.check_now();
+                    }
+                }),
+            ));
+        }
     }
     if let Some(DriveState::Ready(path)) = &c.drive {
         actions = actions.child(button_with(
@@ -137,6 +170,101 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
         Some(line),
         Some(actions),
     )
+}
+
+/// What a paired computer's Otherdesk is to this one's, and what to do.
+struct Versions {
+    /// What to say, if anything.
+    words: Option<String>,
+    /// Whether that is a problem, or only news.
+    warn: bool,
+    offer: Offer,
+}
+
+enum Offer {
+    Nothing,
+    /// Ask it to update, with a button of this kind.
+    UpdateIt(Kind),
+    /// It is the newer one: update this computer.
+    UpdateThisOne,
+}
+
+impl Versions {
+    fn line(&self, p: &Palette) -> Option<(String, Color)> {
+        self.words.clone().map(|w| (w, if self.warn { p.amber } else { p.text3 }))
+    }
+}
+
+/// Compares `c`'s Otherdesk with this one: computers on different
+/// versions of how Otherdesk talks can't connect, but one can always be
+/// asked to update to the newest.
+fn versions(c: &Computer) -> Versions {
+    let ours = otherdesk_core::VERSION;
+    let Some(version) = &c.version else {
+        return Versions { words: None, warn: false, offer: Offer::Nothing };
+    };
+    let theirs = version.app.as_deref();
+    let named = |v: Option<&str>| v.map_or_else(|| "Otherdesk".to_owned(), |v| format!("Otherdesk {v}"));
+    let newer = theirs.map_or(version.protocol > PROTOCOL_VERSION, |v| is_newer(v, ours));
+    let older = theirs.map_or(version.protocol < PROTOCOL_VERSION, |v| is_newer(ours, v));
+    let incompatible = !version.compatible();
+    match &c.update {
+        RemoteUpdate::Asking => {
+            return Versions { words: Some("Asking it to update…".into()), warn: false, offer: Offer::Nothing };
+        }
+        RemoteUpdate::Answered(UpdateReply::Started { to, .. }) => {
+            return Versions {
+                words: Some(format!("Updating to Otherdesk {to}…")),
+                warn: false,
+                offer: Offer::Nothing,
+            };
+        }
+        RemoteUpdate::Answered(UpdateReply::Refused(why)) => {
+            return Versions {
+                words: Some(format!("Couldn't update: {why}")),
+                warn: true,
+                offer: Offer::UpdateIt(Kind::Secondary),
+            };
+        }
+        RemoteUpdate::Failed(why) => {
+            return Versions {
+                words: Some(format!("Couldn't ask it to update: {why}")),
+                warn: true,
+                offer: Offer::UpdateIt(Kind::Secondary),
+            };
+        }
+        RemoteUpdate::Answered(UpdateReply::UpToDate { version }) if !newer => {
+            // It has the newest there is, and so, by now, does this one.
+            let words = if incompatible {
+                format!("Has the newest Otherdesk, {version}: update this one to connect")
+            } else {
+                format!("Has the newest Otherdesk, {version}")
+            };
+            let behind = incompatible || is_newer(version, ours);
+            let offer = if behind { Offer::UpdateThisOne } else { Offer::Nothing };
+            return Versions { words: Some(words), warn: incompatible, offer };
+        }
+        RemoteUpdate::Answered(UpdateReply::UpToDate { .. }) | RemoteUpdate::Idle => {}
+    }
+    if newer {
+        let words = if incompatible {
+            format!("Runs {}: update this one to connect", named(theirs))
+        } else {
+            format!("Runs {}, newer than this one", named(theirs))
+        };
+        Versions { words: Some(words), warn: incompatible, offer: Offer::UpdateThisOne }
+    } else if incompatible {
+        let words = format!("Runs {}, which can't connect to this one", named(theirs));
+        Versions { words: Some(words), warn: true, offer: Offer::UpdateIt(Kind::Primary) }
+    } else if older {
+        Versions {
+            words: Some(format!("Runs {}", named(theirs))),
+            warn: false,
+            offer: Offer::UpdateIt(Kind::Secondary),
+        }
+    } else {
+        Versions { words: None, warn: false, offer: Offer::Nothing }
+    }
 }
 
 fn nearby_row(p: &Palette, c: &Computer) -> El {

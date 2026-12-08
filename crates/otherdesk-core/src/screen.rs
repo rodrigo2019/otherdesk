@@ -979,6 +979,7 @@ mod tests {
             screens: Some(Arc::new(screens.clone())),
             desktops: Some(Box::new(desktops.clone())),
             mounter: None,
+            updater: None,
         };
         Node::start(config, |_| {}).unwrap()
     }
@@ -1071,6 +1072,7 @@ mod tests {
             screens: Some(Arc::new(screens_host.clone())),
             desktops: None,
             mounter: None,
+            updater: None,
         })
         .unwrap();
         SCREEN_PORT_HERE.set(host.port()).unwrap();
