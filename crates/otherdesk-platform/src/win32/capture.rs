@@ -10,8 +10,9 @@
 //! windows exactly as they would look on a monitor without HDR.
 //!
 //! While someone watches, the monitor can also be switched to the display
-//! mode that suits the watcher's screen best (see [`ModeChange`]), so each
-//! pixel sent is one pixel there: no black bars, nothing made smaller.
+//! mode that suits the watcher's screen best (see [`ModeChange`]): one of
+//! its shape, so the picture fills it with no black bars, and about the
+//! size the monitor had, so the desktop and its scale stay as they were.
 
 #![allow(unsafe_code)]
 
@@ -711,24 +712,56 @@ struct Mode {
     hz: u32,
 }
 
+/// How much smaller, in pixels, a mode may be than the one in use and
+/// still be chosen (and as much bigger: 1 / this). A mode much smaller
+/// than now crowds the desktop and makes everything on it bigger; much
+/// bigger, everything smaller. Either way the scale set in Windows'
+/// display settings no longer suits it.
+const SMALLEST: f64 = 0.7;
+
+/// How far apart two shapes (width over height) can be, as a fraction,
+/// and still count as the same: 1366×768 is 16:9.
+const SAME_SHAPE: f64 = 0.01;
+
 /// The mode, of `modes`, that shows this monitor best on a watcher's
-/// `screen`: the most pixels there, each one a pixel here, so nothing is
-/// made smaller on the way or shown with black bars. `None` when `now`
-/// already does as well. A mode bigger than `screen` is made smaller to fit
-/// it, which blurs it: one that fits with as many pixels is better.
+/// `screen`: the shape of `screen`, or the nearest to it, so the picture
+/// fills it with no black bars; of those, the size nearest `now`, so the
+/// desktop, and the scale Windows draws it at, stay much as they are.
+/// Within [`SMALLEST`] of `now` only. The picture is then made bigger or
+/// smaller to fill `screen`. `None` when no mode is nearer `screen`'s
+/// shape than `now`, or the watcher couldn't tell its size.
 fn best_mode(now: Mode, modes: &[Mode], screen: (u32, u32)) -> Option<Mode> {
     let (sw, sh) = screen;
-    let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
-    let fits = |m: &Mode| m.width > 0 && m.height > 0 && m.width <= sw && m.height <= sh;
-    let shown = {
-        let (w, h) = fit(now.width, now.height, sw, sh);
-        area(w, h)
-    };
+    // A watcher that can't tell its size asks for the largest there is.
+    let unknown = u32::from(u16::MAX);
+    if sw == 0 || sh == 0 || sw >= unknown || sh >= unknown || now.width == 0 || now.height == 0 {
+        return None;
+    }
+    let shape = |w: u32, h: u32| (f64::from(w) / f64::from(h)).ln();
+    let area = |m: &Mode| f64::from(m.width) * f64::from(m.height);
+    // How far each is from the shape wanted, and from the size now, as
+    // logarithms: twice as wide is as far as half as wide.
+    let off_shape = |m: &Mode| (shape(m.width, m.height) - shape(sw, sh)).abs();
+    let off_size = |m: &Mode| (area(m) / area(&now)).ln().abs();
+    let same = (1.0 + SAME_SHAPE).ln();
+    let worth = off_shape(&now) - same;
+    let candidates: Vec<&Mode> = modes
+        .iter()
+        .filter(|m| m.width > 0 && m.height > 0)
+        .filter(|m| off_size(m) <= -SMALLEST.ln() + 1e-9 && off_shape(m) <= worth)
+        .collect();
+    let nearest = candidates.iter().map(|m| off_shape(m)).fold(f64::INFINITY, f64::min);
     // The same refresh rate as now where it can be had, else the fastest.
-    let best = modes.iter().filter(|m| fits(m)).max_by_key(|m| (area(m.width, m.height), m.hz == now.hz, m.hz))?;
-    let gain = area(best.width, best.height);
-    let better = if fits(&now) { gain > shown } else { gain >= shown };
-    better.then_some(*best)
+    candidates
+        .into_iter()
+        .filter(|m| off_shape(m) <= nearest + same)
+        .min_by(|a, b| {
+            off_size(a)
+                .total_cmp(&off_size(b))
+                .then((b.hz == now.hz).cmp(&(a.hz == now.hz)))
+                .then(b.hz.cmp(&a.hz))
+        })
+        .copied()
 }
 
 /// Monitors whose display mode a [`ModeChange`] holds, by GDI name: one
@@ -921,39 +954,70 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_chosen_shows_the_most_pixels_one_for_one() {
-        // A 16:10 laptop panel and what its GPU offers.
+    fn the_mode_chosen_has_the_watchers_shape_and_about_the_size_now() {
+        // A 1080p monitor and what its GPU offers.
+        let monitor = [
+            mode(1920, 1080, 60),
+            mode(1680, 1050, 60),
+            mode(1600, 900, 60),
+            mode(1440, 900, 60),
+            mode(1280, 1024, 60),
+            mode(1280, 800, 60),
+            mode(1280, 720, 60),
+        ];
+        let now = mode(1920, 1080, 60);
+        // A 16:10 watcher, whatever its size: the 16:10 mode nearest
+        // 1920×1080, not the one nearest the watcher's size.
+        assert_eq!(best_mode(now, &monitor, (1920, 1200)), Some(mode(1680, 1050, 60)));
+        assert_eq!(best_mode(now, &monitor, (2560, 1600)), Some(mode(1680, 1050, 60)));
+        assert_eq!(best_mode(now, &monitor, (1280, 800)), Some(mode(1680, 1050, 60)));
+        // A 16:9 watcher, or one as good as (1366×768): already its shape.
+        assert_eq!(best_mode(now, &monitor, (2560, 1440)), None);
+        assert_eq!(best_mode(now, &monitor, (1366, 768)), None);
+        // A 4:3 watcher, which no mode near this size has: the nearest
+        // shape that does (1280×1024 is 5:4, but too small).
+        assert_eq!(best_mode(now, &monitor, (1600, 1200)), Some(mode(1680, 1050, 60)));
+        // With GPU scaling, a 16:10 mode a little bigger than now is nearer
+        // its size than one a little smaller.
+        let scaled = [mode(1920, 1080, 60), mode(1920, 1200, 60), mode(1680, 1050, 60)];
+        assert_eq!(best_mode(now, &scaled, (2560, 1600)), Some(mode(1920, 1200, 60)));
+
+        // A 16:10 laptop panel.
         let laptop = [
             mode(2880, 1800, 120),
             mode(2880, 1800, 60),
             mode(2560, 1600, 60),
+            mode(2560, 1440, 60),
             mode(1920, 1200, 60),
-            mode(1920, 1080, 60),
             mode(1920, 1080, 120),
-            mode(1680, 1050, 60),
             mode(1280, 720, 60),
         ];
         let now = mode(2880, 1800, 120);
-        // A 1080p watcher: the same size exactly, at the same refresh rate.
-        assert_eq!(best_mode(now, &laptop, (1920, 1080)), Some(mode(1920, 1080, 120)));
-        // A 16:10 watcher: its size.
-        assert_eq!(best_mode(now, &laptop, (1920, 1200)), Some(mode(1920, 1200, 60)));
-        // A 1440p watcher the panel has no mode for: 2880×1800 already
-        // shows as 2304×1440 there, more than any mode that fits.
-        assert_eq!(best_mode(now, &laptop, (2560, 1440)), None);
-        // A watcher as big as the panel, or bigger: nothing to change.
-        assert_eq!(best_mode(now, &laptop, (2880, 1800)), None);
-        assert_eq!(best_mode(now, &laptop, (3840, 2160)), None);
-        // Fewer pixels one for one than the picture made smaller: kept.
-        let few = [mode(2880, 1800, 60), mode(1680, 1050, 60)];
-        assert_eq!(best_mode(mode(2880, 1800, 60), &few, (1920, 1080)), None);
-        // As many pixels one for one as made smaller: one for one is sharper.
-        let same = [mode(3840, 2160, 60), mode(1920, 1080, 60)];
-        assert_eq!(best_mode(mode(3840, 2160, 60), &same, (1920, 1080)), Some(mode(1920, 1080, 60)));
-        // Already the best: no change.
-        assert_eq!(best_mode(mode(1920, 1080, 120), &laptop, (1920, 1080)), None);
-        // Nothing fits at all.
-        assert_eq!(best_mode(now, &laptop, (1024, 600)), None);
+        // A 1080p watcher: the 16:9 mode nearest 2880×1800, not 1920×1080.
+        assert_eq!(best_mode(now, &laptop, (1920, 1080)), Some(mode(2560, 1440, 60)));
+        // A 16:10 watcher, even a smaller one: nothing to change.
+        assert_eq!(best_mode(now, &laptop, (1920, 1200)), None);
+        // No 16:9 mode within 30% of the pixels: left as it is.
+        let few: Vec<Mode> = laptop.into_iter().filter(|m| m.width != 2560 || m.height != 1440).collect();
+        assert_eq!(best_mode(now, &few, (1920, 1080)), None);
+
+        // A 4K monitor watched on 16:10: its 16:10 modes are far smaller.
+        let uhd = [mode(3840, 2160, 60), mode(3200, 1800, 60), mode(2560, 1600, 60)];
+        assert_eq!(best_mode(mode(3840, 2160, 60), &uhd, (1920, 1200)), None);
+
+        // A watcher that couldn't tell its size, or none listed.
+        assert_eq!(best_mode(mode(1920, 1080, 60), &monitor, (u32::from(u16::MAX), u32::from(u16::MAX))), None);
+        assert_eq!(best_mode(mode(1920, 1080, 60), &monitor, (0, 0)), None);
+        assert_eq!(best_mode(mode(1920, 1080, 60), &[], (1920, 1200)), None);
+    }
+
+    #[test]
+    fn the_mode_chosen_keeps_the_refresh_rate_or_takes_the_fastest() {
+        let modes = [mode(1920, 1080, 144), mode(1680, 1050, 60), mode(1680, 1050, 144), mode(1680, 1050, 100)];
+        assert_eq!(best_mode(mode(1920, 1080, 144), &modes, (1920, 1200)), Some(mode(1680, 1050, 144)));
+        assert_eq!(best_mode(mode(1920, 1080, 75), &modes, (1920, 1200)), Some(mode(1680, 1050, 144)));
+        let slower = [mode(1680, 1050, 60), mode(1680, 1050, 100)];
+        assert_eq!(best_mode(mode(1920, 1080, 75), &slower, (1920, 1200)), Some(mode(1680, 1050, 100)));
     }
 
     #[test]

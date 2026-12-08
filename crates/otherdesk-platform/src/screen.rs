@@ -105,9 +105,10 @@ pub trait Capture: Send {
     }
     /// Switches the monitor it captures, while this lasts, to the display
     /// mode of its own that suits a watcher's `screen` (in pixels) best,
-    /// if it has one better than now: the same size or the same shape, so
-    /// the picture needn't be made smaller or shown with black bars. The
-    /// mode in use before comes back when the capture ends.
+    /// if it has one better than now: `screen`'s shape, or nearer it, so
+    /// the picture fills it with no black bars, at about the size it had,
+    /// so the desktop and its scale stay much as they were. The mode in
+    /// use before comes back when the capture ends.
     fn match_screen(&mut self, _screen: (u32, u32)) {}
     /// This computer's monitors, in the order [`Screens::capture`] numbers
     /// them; empty if it can't tell.

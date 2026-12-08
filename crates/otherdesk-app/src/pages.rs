@@ -429,7 +429,7 @@ fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
             .map(|(label, match_resolution)| pick(label, StreamSettings { match_resolution, ..stream }))
             .collect();
         let about = if stream.match_resolution {
-            "While its screen shows here, the other computer switches to the display mode closest to this screen, and back after: every pixel sent is one here, with no black bars."
+            "While its screen shows here, the other computer switches to a display mode of this screen's shape, at about its own size, and back after: its picture fills this screen with no black bars, and nothing on it changes size much."
         } else {
             "The other computer keeps its own resolution; its picture is made smaller to fit this screen if it has to."
         };
