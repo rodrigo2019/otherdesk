@@ -21,11 +21,14 @@ the clipboard is shared between them.
 
 ## Install
 
-On Windows, run `Otherdesk-<version>-x64-setup.exe` on each computer. It asks
-for administrator once and installs, each a box you can untick:
+On Windows, run the setup for the computer's processor on each computer:
+`Otherdesk-<version>-x64-setup.exe` for Intel and AMD,
+`Otherdesk-<version>-arm64-setup.exe` for ARM (Snapdragon); each refuses the
+other kind. It asks for administrator once and installs, each a box you can
+untick:
 
-- **Otherdesk** in Program Files, in the Start menu, through the firewall, and
-  `otherdesk` on PATH for the command line;
+- **Otherdesk** in Program Files, in a Start menu folder with its uninstaller,
+  through the firewall, and `otherdesk` on PATH for the command line;
 - **the Otherdesk service**, so paired computers can use this one locked, on
   the sign-in screen and on administrator prompts (see
   [the service](#locked-signing-in-uac-prompts-the-service));
@@ -33,9 +36,9 @@ for administrator once and installs, each a box you can untick:
 - **[WinFsp](https://winfsp.dev)**, for other computers' files in Explorer,
   offered only where it isn't installed yet.
 
-Running a newer setup updates it in place, service included; Settings → Apps
-removes it, leaving your identity and paired computers in
-`%APPDATA%\Otherdesk`.
+Running a newer setup updates it in place, service included. Uninstalling
+(from the Start menu folder, or Settings → Apps) removes it and the service, leaving your identity and paired
+computers in `%APPDATA%\Otherdesk`.
 
 Building the setup needs [Inno Setup](https://jrsoftware.org/isdl.php) 6.6 or
 later:
@@ -44,8 +47,9 @@ later:
 .\scripts\installer.ps1
 ```
 
-It builds the release, downloads WinFsp's installer once into
-`installer\deps` (checked against a pinned SHA-256) and writes the setup to
+It builds both setups, each for its own processor whatever this computer's is
+(`-Architecture x64` or `arm64` for one), downloads WinFsp's installer once into
+`installer\deps` (checked against a pinned SHA-256) and writes the setups to
 `dist\installer`. `installer\art\generate.py` draws the wizard's images.
 
 ## Try it

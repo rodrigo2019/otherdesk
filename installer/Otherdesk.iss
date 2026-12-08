@@ -2,7 +2,8 @@
 ; service (otherdesk.exe) in Program Files, and, each a box on the Tasks
 ; page, the Otherdesk service, WinFsp for other computers' files in
 ; Explorer, starting with Windows and a desktop icon. Built by
-; scripts\installer.ps1, which passes the version and the WinFsp installer.
+; scripts\installer.ps1, which passes the version, the architecture (one
+; setup each for x64 and ARM64) and the WinFsp installer.
 ;
 ; Saved as UTF-8 with a byte-order mark: without one ISCC reads it as ANSI
 ; and the Portuguese messages arrive garbled.
@@ -18,10 +19,23 @@
   #error MyAppVersion is not defined. Build with scripts\installer.ps1.
 #endif
 
+; One setup per architecture, carrying only that build: x64 for Intel and
+; AMD processors, arm64 for ARM ones (Snapdragon).
+#ifndef MyArch
+  #error MyArch is not defined. Build with scripts\installer.ps1, which passes x64 or arm64.
+#endif
+#if MyArch == "x64"
+  #define MyTriple "x86_64-pc-windows-msvc"
+#elif MyArch == "arm64"
+  #define MyTriple "aarch64-pc-windows-msvc"
+#else
+  #error MyArch must be x64 or arm64.
+#endif
+
 #define MyAppName "Otherdesk"
 #define MyAppExe "otherdesk-app.exe"
 #define MyCliExe "otherdesk.exe"
-#define MyBuild SourcePath + "\..\target\release"
+#define MyBuild SourcePath + "\..\target\" + MyTriple + "\release"
 #define MyArt SourcePath + "\art"
 ; The service's name (crates\otherdesk-platform\src\win32\service.rs).
 #define MyService "Otherdesk"
@@ -42,11 +56,18 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExe}
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; Each only on its own kind of processor: the service, screen capture and
+; input would otherwise run emulated, or not at all.
+#if MyArch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+#endif
 MinVersion=10.0.17763
 OutputDir={#SourcePath}\..\dist\installer
-OutputBaseFilename=Otherdesk-{#MyAppVersion}-x64-setup
+OutputBaseFilename=Otherdesk-{#MyAppVersion}-{#MyArch}-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 ; An update closes the running app (the tray icon) to replace it; the
@@ -99,10 +120,10 @@ english.StartingService=Starting the Otherdesk service...
 brazilianportuguese.StartingService=Iniciando o serviço do Otherdesk...
 english.RemovingService=Removing the Otherdesk service...
 brazilianportuguese.RemovingService=Removendo o serviço do Otherdesk...
-english.WinFspFailed=WinFsp could not be installed (code %1). Otherdesk works without it, but other computers' files won't show in Explorer. Install it later from winfsp.dev.
-brazilianportuguese.WinFspFailed=Não foi possível instalar o WinFsp (código %1). O Otherdesk funciona sem ele, mas os arquivos dos outros computadores não aparecerão no Explorer. Instale-o depois em winfsp.dev.
-english.ServiceFailed=The Otherdesk service could not be started (code %1). Otherdesk works without it, but not on the lock screen. What happened is in C:\ProgramData\Otherdesk\service.log.
-brazilianportuguese.ServiceFailed=Não foi possível iniciar o serviço do Otherdesk (código %1). O Otherdesk funciona sem ele, mas não na tela de bloqueio. O que aconteceu está em C:\ProgramData\Otherdesk\service.log.
+english.WinFspFailed=WinFsp could not be installed (%1). Otherdesk works without it, but other computers' files won't show in Explorer. Install it later from winfsp.dev.
+brazilianportuguese.WinFspFailed=Não foi possível instalar o WinFsp (%1). O Otherdesk funciona sem ele, mas os arquivos dos outros computadores não aparecerão no Explorer. Instale-o depois em winfsp.dev.
+english.ServiceFailed=The Otherdesk service could not be started (%1). Otherdesk works without it, but not on the lock screen. What happened is in C:\ProgramData\Otherdesk\service.log.
+brazilianportuguese.ServiceFailed=Não foi possível iniciar o serviço do Otherdesk (%1). O Otherdesk funciona sem ele, mas não na tela de bloqueio. O que aconteceu está em C:\ProgramData\Otherdesk\service.log.
 
 [Tasks]
 Name: "service"; Description: "{cm:TaskService}"; GroupDescription: "{cm:GroupThisComputer}"
@@ -126,11 +147,18 @@ Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}\licenses"; DestName: 
 Source: "{#WinFspMsi}"; DestDir: "{tmp}"; DestName: "winfsp.msi"; Flags: deleteafterinstall; Tasks: winfsp
 #endif
 
+; A folder in Start with the app and its uninstaller (which Settings, Apps
+; also lists).
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
+Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
+Name: "{autoprograms}\{#MyAppName}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
 ; In the tray, no window: it opens from the icon, or when someone asks to pair.
 Name: "{autostartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Parameters: "--tray"; Tasks: startup
+
+; The first setups put the app's shortcut straight in Start.
+[InstallDelete]
+Type: files; Name: "{autoprograms}\{#MyAppName}.lnk"
 
 [Run]
 ; Without these Windows asks, the first time each one listens, whether to
@@ -189,17 +217,27 @@ begin
   WizardForm.FilenameLabel.Caption := '';
 end;
 
+// What went wrong, for a message: the program's exit code, or why Windows
+// couldn't start it at all.
+function Why(Started: Boolean; Code: Integer): String;
+begin
+  if Started then
+    Result := 'code ' + IntToStr(Code)
+  else
+    Result := SysErrorMessage(Code);
+end;
+
 procedure InstallWinFsp();
 var
   Code: Integer;
+  Started: Boolean;
 begin
   SetStatus('InstallingWinFsp');
+  Started := Exec(ExpandConstant('{sys}\msiexec.exe'), ExpandConstant('/i "{tmp}\winfsp.msi" /qn /norestart'), '',
+    SW_HIDE, ewWaitUntilTerminated, Code);
   // 3010 and 1641: installed, and wants a restart Windows will get to.
-  if not Exec(ExpandConstant('{sys}\msiexec.exe'), ExpandConstant('/i "{tmp}\winfsp.msi" /qn /norestart'), '',
-      SW_HIDE, ewWaitUntilTerminated, Code) then
-    Code := -1;
-  if (Code <> 0) and (Code <> 3010) and (Code <> 1641) then
-    SuppressibleMsgBox(FmtMessage(CustomMessage('WinFspFailed'), [IntToStr(Code)]), mbError, MB_OK, IDOK);
+  if not Started or ((Code <> 0) and (Code <> 3010) and (Code <> 1641)) then
+    SuppressibleMsgBox(FmtMessage(CustomMessage('WinFspFailed'), [Why(Started, Code)]), mbError, MB_OK, IDOK);
 end;
 
 // `otherdesk service install` from Program Files: the service uses the
@@ -208,12 +246,12 @@ end;
 procedure InstallService();
 var
   Code: Integer;
+  Started: Boolean;
 begin
   SetStatus('StartingService');
-  if not Exec(ExpandConstant('{app}\{#MyCliExe}'), 'service install', '', SW_HIDE, ewWaitUntilTerminated, Code) then
-    Code := -1;
-  if Code <> 0 then
-    SuppressibleMsgBox(FmtMessage(CustomMessage('ServiceFailed'), [IntToStr(Code)]), mbError, MB_OK, IDOK);
+  Started := Exec(ExpandConstant('{app}\{#MyCliExe}'), 'service install', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if not Started or (Code <> 0) then
+    SuppressibleMsgBox(FmtMessage(CustomMessage('ServiceFailed'), [Why(Started, Code)]), mbError, MB_OK, IDOK);
 end;
 
 procedure RemoveService();

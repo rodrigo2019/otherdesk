@@ -1,20 +1,30 @@
 [CmdletBinding()]
 param(
-    # Use the executables already in target\release instead of building them.
+    # Use the executables already in target\<triple>\release instead of
+    # building them.
     [switch]$SkipBuild,
     # Leave WinFsp out (no download; its box isn't offered).
-    [switch]$NoWinFsp
+    [switch]$NoWinFsp,
+    # Build only these architectures; both by default.
+    [ValidateSet("x64", "arm64")]
+    [string[]]$Architecture = @("x64", "arm64")
 )
 
-# Build Otherdesk's setup into dist\installer:
+# Build Otherdesk's setups into dist\installer, one per processor:
 #
-#     Otherdesk-<version>-x64-setup.exe
+#     Otherdesk-<version>-x64-setup.exe    Intel and AMD
+#     Otherdesk-<version>-arm64-setup.exe  ARM (Snapdragon)
 #
 #     .\scripts\installer.ps1
 #
-# Needs Inno Setup 6.6 or later (https://jrsoftware.org/isdl.php). The
-# first run downloads WinFsp's installer from its GitHub release into
-# installer\deps and checks it against the SHA-256 pinned below.
+# Each is built for its own target, whatever this computer's processor, and
+# its programs are checked to be for that processor before packaging. Needs
+# Inno Setup 6.6 or later (https://jrsoftware.org/isdl.php), and the Rust
+# targets and MSVC build tools of both (`rustup target add
+# x86_64-pc-windows-msvc aarch64-pc-windows-msvc`; Visual Studio's "MSVC
+# x64/x86" and "MSVC ARM64" build tools). The first run downloads WinFsp's
+# installer from its GitHub release into installer\deps and checks it
+# against the SHA-256 pinned below; the same one serves both.
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -74,33 +84,57 @@ function Get-WinFsp {
     return $msi
 }
 
+# Each setup's Rust target, and the machine its programs' PE header must
+# name (IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64).
+$targets = @{
+    "x64"   = @{ Triple = "x86_64-pc-windows-msvc"; Machine = 0x8664 }
+    "arm64" = @{ Triple = "aarch64-pc-windows-msvc"; Machine = 0xAA64 }
+}
+
+# The processor an .exe is built for, from its PE header.
+function Get-ExeMachine([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+    return [BitConverter]::ToUInt16($bytes, $pe + 4)
+}
+
 $version = Get-WorkspaceVersion
-
-if (-not $SkipBuild) {
-    Push-Location $root
-    try {
-        Invoke-Native "cargo build" { cargo build --release --locked -p otherdesk-app -p otherdesk }
-    } finally {
-        Pop-Location
-    }
-}
-foreach ($exe in @("otherdesk-app.exe", "otherdesk.exe")) {
-    $path = Join-Path $root "target\release\$exe"
-    if (-not (Test-Path -LiteralPath $path)) {
-        throw "There is no $path. Run without -SkipBuild."
-    }
-}
-
-$defines = @("/DMyAppVersion=$version")
-if (-not $NoWinFsp) {
-    $defines += "/DWinFspMsi=$(Get-WinFsp)"
-}
-
+$wizard = Join-Path $root "installer\Otherdesk.iss"
 $iscc = Get-InnoSetupCompiler
-Invoke-Native "Inno Setup" { & $iscc /Q @defines (Join-Path $root "installer\Otherdesk.iss") }
+$winFsp = if ($NoWinFsp) { $null } else { Get-WinFsp }
 
-$setup = Join-Path $root "dist\installer\Otherdesk-$version-x64-setup.exe"
-if (-not (Test-Path -LiteralPath $setup)) {
-    throw "Inno Setup reported success but there is no $setup."
+foreach ($arch in $Architecture) {
+    $triple = $targets[$arch].Triple
+    if (-not $SkipBuild) {
+        Push-Location $root
+        try {
+            Invoke-Native "cargo build ($arch)" {
+                cargo build --release --locked --target $triple -p otherdesk-app -p otherdesk
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+    foreach ($exe in @("otherdesk-app.exe", "otherdesk.exe")) {
+        $path = Join-Path $root "target\$triple\release\$exe"
+        if (-not (Test-Path -LiteralPath $path)) {
+            throw "There is no $path. Run without -SkipBuild."
+        }
+        $machine = Get-ExeMachine $path
+        if ($machine -ne $targets[$arch].Machine) {
+            throw ("{0} is built for machine 0x{1:X4}, not {2}." -f $path, $machine, $arch)
+        }
+    }
+
+    $defines = @("/DMyAppVersion=$version", "/DMyArch=$arch")
+    if ($null -ne $winFsp) {
+        $defines += "/DWinFspMsi=$winFsp"
+    }
+    Invoke-Native "Inno Setup ($arch)" { & $iscc /Q @defines $wizard }
+
+    $setup = Join-Path $root "dist\installer\Otherdesk-$version-$arch-setup.exe"
+    if (-not (Test-Path -LiteralPath $setup)) {
+        throw "Inno Setup reported success but there is no $setup."
+    }
+    Write-Host "Wrote $setup."
 }
-Write-Host "Wrote $setup."
