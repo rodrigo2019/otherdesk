@@ -756,10 +756,7 @@ fn best_mode(now: Mode, modes: &[Mode], screen: (u32, u32)) -> Option<Mode> {
         .into_iter()
         .filter(|m| off_shape(m) <= nearest + same)
         .min_by(|a, b| {
-            off_size(a)
-                .total_cmp(&off_size(b))
-                .then((b.hz == now.hz).cmp(&(a.hz == now.hz)))
-                .then(b.hz.cmp(&a.hz))
+            off_size(a).total_cmp(&off_size(b)).then((b.hz == now.hz).cmp(&(a.hz == now.hz))).then(b.hz.cmp(&a.hz))
         })
         .copied()
 }
