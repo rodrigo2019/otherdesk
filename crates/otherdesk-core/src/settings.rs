@@ -29,6 +29,10 @@ pub struct Settings {
     pub desktops: BTreeMap<String, String>,
     /// How other computers' screens are streamed to this one.
     pub stream: StreamSettings,
+    /// The server that relays connections to paired computers over the
+    /// internet (`https://relay.example.com`), or `n0` for number 0's
+    /// public test servers; `None` keeps Otherdesk on the local network.
+    pub internet: Option<String>,
 }
 
 /// How a screen this computer shows is streamed to it: asked of the other
@@ -64,6 +68,7 @@ impl Default for Settings {
             share_drives: false,
             desktops: BTreeMap::new(),
             stream: StreamSettings::default(),
+            internet: None,
         }
     }
 }
@@ -124,6 +129,7 @@ mod tests {
                 codec: Some(VideoCodec::Av1),
                 match_resolution: false,
             },
+            internet: Some("https://relay.example.com".into()),
         };
         s.save(home.path()).unwrap();
         assert_eq!(Settings::load(home.path()).unwrap(), s);

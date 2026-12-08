@@ -11,6 +11,7 @@ pub mod discovery;
 mod drives;
 mod files;
 pub mod identity;
+mod internet;
 pub mod node;
 mod screen;
 pub mod secure;
@@ -23,12 +24,18 @@ use std::path::PathBuf;
 pub use clipboard::{Copied, human_bytes};
 pub use drives::DriveState;
 pub use identity::{DeviceId, computer_name, default_home};
-pub use node::{ClipboardActivity, Computer, DesktopView, Event, Me, Node, NodeConfig, Snapshot, Status};
+pub use node::{
+    ClipboardActivity, Computer, DesktopView, Event, InternetStatus, Link, Me, Node, NodeConfig, PeerVersion,
+    RemoteUpdate, Snapshot, Status, Updater, Wake,
+};
 pub use otherdesk_platform::{DesktopId, service, system_screens};
-pub use otherdesk_proto::{StreamQuality, VideoCodec};
+pub use otherdesk_proto::{PROTOCOL_VERSION, StreamQuality, UpdateReply, VideoCodec};
+
+/// This build's Otherdesk version, which it tells the computers it meets.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use secure::PairingCode;
 pub use settings::{Settings, StreamSettings};
-pub use wake::{format_mac, wake_paired};
+pub use wake::{Woken, format_mac, wake_paired};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -58,4 +65,6 @@ pub enum Error {
     NotFound,
     #[error("that computer hasn't said how to wake it up yet: connect to it once with this version of Otherdesk")]
     CantWake,
+    #[error("its Otherdesk is too old to be updated from another computer: update it there once")]
+    TooOldToUpdate,
 }

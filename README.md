@@ -100,7 +100,8 @@ is how to make a version, up to publishing it.
 
 You need [rustup](https://rustup.rs); it installs the Rust version this repo pins
 (1.99.1, the same as Rune's) the first time you build. On Windows, also the
-Visual Studio C++ build tools rustup asks for.
+Visual Studio C++ build tools rustup asks for; on ARM64, their "C++ Clang tools
+for Windows" too, with clang on PATH (`scripts/installer.ps1` finds it).
 
 Run it on each computer:
 
@@ -351,7 +352,7 @@ less data but Microsoft's decoder holds each picture back by one, AV1 needs
 the least but encodes slower; a codec either computer lacks falls back to
 H.264. CLI: `quality best|balanced|saver|lossless`.
 
-The two computers must run the same protocol version of Otherdesk (protocol 14).
+The two computers must run the same protocol version of Otherdesk (protocol 15).
 
 ## Another computer's files in Explorer
 

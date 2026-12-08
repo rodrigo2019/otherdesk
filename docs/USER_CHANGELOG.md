@@ -6,6 +6,26 @@ under **This computer**.
 
 ---
 
+## Version 0.2.0 - December 8, 2026
+
+### Your paired computers, from anywhere
+
+When a paired computer isn't on your network, Otherdesk now reaches it over the internet. Pair once on the same network; after that the clipboard, files, drives and screens work the same from home, the office or a hotspot.
+
+### See how each computer is reached
+
+Under **Paired computers**, a connected computer says whether it's on the **Local network** or on the internet, directly or through the relay.
+
+### Update a paired computer from here
+
+Choose **Update it** next to a paired computer to bring it to the newest Otherdesk, even one on another version that can't connect anymore. With the Otherdesk service it updates by itself, with nobody there. A computer still on 0.1.0 has to be updated there one last time.
+
+### Wake up tells you how it went
+
+**Wake up** shows **Waking up…** until the computer connects, and **Didn't wake up** if it doesn't. Waking only works from the computer's own network, so away from it the app says so instead.
+
+---
+
 ## Version 0.1.0 - December 8, 2026
 
 ### Another computer on a virtual desktop

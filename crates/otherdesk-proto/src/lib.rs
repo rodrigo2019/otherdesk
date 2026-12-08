@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -30,11 +30,19 @@ pub enum Message {
     /// First message each side sends once the channel is encrypted.
     /// `trusted` says whether the sender already has the receiver paired;
     /// `port` is where the sender listens, for fetching files from it.
+    ///
+    /// Its fields stay as they are, whatever the protocol version: it is
+    /// how two computers on different versions tell each other so, and
+    /// learn which Otherdesk to [`Message::Update`] to.
     Hello {
         version: u16,
         name: String,
         trusted: bool,
         port: u16,
+        /// The sender's Otherdesk version, like "0.2.0". Older senders
+        /// leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
     },
     /// The sender's user confirmed the pairing code.
     PairConfirm,
@@ -122,6 +130,40 @@ pub enum Message {
     /// can wake it up (Wake-on-LAN) once it is asleep or off. Sent once a
     /// paired connection is up.
     Macs(Vec<[u8; 6]>),
+    /// How to reach the sender over the internet: its iroh key (64 hex
+    /// digits) and relay server (`None` when it uses servers that look keys
+    /// up). Sent once a paired connection is up, while its internet is on;
+    /// `None` once turned off.
+    Internet(Option<InternetAddr>),
+    /// Instead of `Hello`, on a connection of its own, from a paired
+    /// computer: update yourself to the newest Otherdesk release. The
+    /// answer is `Hello`, then `Updating`.
+    ///
+    /// It and `Updating` never change: they are how a computer gets
+    /// another one, running a version it can't otherwise talk to, onto
+    /// the same version.
+    Update,
+    /// What the computer asked to `Update` does about it.
+    Updating(UpdateReply),
+}
+
+/// The answer to [`Message::Update`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateReply {
+    /// Updating from `from` to `to`: it goes away for a minute or two
+    /// while setup replaces it, and comes back on `to`.
+    Started { from: String, to: String },
+    /// It already runs the newest release, `version`.
+    UpToDate { version: String },
+    /// It won't or can't update, and why.
+    Refused(String),
+}
+
+/// Where a computer can be reached over the internet ([`Message::Internet`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternetAddr {
+    pub key: String,
+    pub relay: Option<String>,
 }
 
 /// How a screen is streamed: a choice of the computer watching.
@@ -811,7 +853,24 @@ mod tests {
     #[test]
     fn messages_survive_a_round_trip() {
         let messages = [
-            Message::Hello { version: PROTOCOL_VERSION, name: "desk-a".into(), trusted: false, port: 47_480 },
+            Message::Hello {
+                version: PROTOCOL_VERSION,
+                name: "desk-a".into(),
+                trusted: false,
+                port: 47_480,
+                app: None,
+            },
+            Message::Hello {
+                version: PROTOCOL_VERSION,
+                name: "desk-a".into(),
+                trusted: true,
+                port: 47_480,
+                app: Some("0.2.0".into()),
+            },
+            Message::Update,
+            Message::Updating(UpdateReply::Started { from: "0.1.0".into(), to: "0.2.0".into() }),
+            Message::Updating(UpdateReply::UpToDate { version: "0.2.0".into() }),
+            Message::Updating(UpdateReply::Refused("no".into())),
             Message::PairConfirm,
             Message::Ping,
             Message::Clipboard(ClipboardContent::Text("olÃ¡, outro desktop".into())),
@@ -852,6 +911,11 @@ mod tests {
             Message::Thumbnails(Some((320, 200))),
             Message::Thumbnails(None),
             Message::Macs(vec![[0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0xff]]),
+            Message::Internet(Some(InternetAddr {
+                key: "ab".repeat(32),
+                relay: Some("https://relay.example.com".into()),
+            })),
+            Message::Internet(None),
             Message::Input(InputEvent::Shortcut(Shortcut::CtrlAltDel)),
         ];
         let mut wire = Vec::new();
@@ -863,6 +927,23 @@ mod tests {
             assert_eq!(&read_message(&mut reader).unwrap(), m);
         }
         assert!(read_message(&mut reader).unwrap_err().is_disconnect());
+    }
+
+    /// Computers on any two versions must read each other's `Hello` and
+    /// `Update`, or they couldn't update each other.
+    #[test]
+    fn hello_and_update_read_the_same_on_every_version() {
+        let old = br#"{"Hello":{"version":14,"name":"old","trusted":true,"port":47480}}"#;
+        let hello: Message = serde_json::from_slice(old).unwrap();
+        assert_eq!(hello, Message::Hello { version: 14, name: "old".into(), trusted: true, port: 47_480, app: None });
+        let newer = br#"{"Hello":{"version":99,"name":"new","trusted":false,"port":1,"app":"9.0.0","more":1}}"#;
+        assert!(matches!(serde_json::from_slice(newer).unwrap(), Message::Hello { version: 99, app: Some(_), .. }));
+        assert_eq!(serde_json::to_string(&Message::Update).unwrap(), r#""Update""#);
+        assert_eq!(
+            serde_json::to_string(&Message::Updating(UpdateReply::Started { from: "1".into(), to: "2".into() }))
+                .unwrap(),
+            r#"{"Updating":{"Started":{"from":"1","to":"2"}}}"#
+        );
     }
 
     #[test]

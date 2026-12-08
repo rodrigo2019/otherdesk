@@ -251,14 +251,20 @@ end;
 
 // `otherdesk service install` from Program Files: the service uses the
 // Otherdesk folder of whoever runs setup (their identity and paired
-// computers), the one the app they start afterwards uses.
+// computers), the one the app they start afterwards uses. The service
+// itself runs setup when a paired computer asks it to update, as SYSTEM:
+// it passes /HOME, the folder it already uses (crates\otherdesk-update).
 procedure InstallService();
 var
   Code: Integer;
   Started: Boolean;
+  Params: String;
 begin
   SetStatus('StartingService');
-  Started := Exec(ExpandConstant('{app}\{#MyCliExe}'), 'service install', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Params := 'service install';
+  if ExpandConstant('{param:HOME|}') <> '' then
+    Params := Params + ' --home "' + ExpandConstant('{param:HOME|}') + '"';
+  Started := Exec(ExpandConstant('{app}\{#MyCliExe}'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
   if not Started or (Code <> 0) then
     SuppressibleMsgBox(FmtMessage(CustomMessage('ServiceFailed'), [Why(Started, Code)]), mbError, MB_OK, IDOK);
 end;

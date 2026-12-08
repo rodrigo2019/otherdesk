@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,13 +12,15 @@ use std::time::{Duration, Instant};
 
 use otherdesk_platform::{Clipboard, DesktopEditor, DesktopId, Desktops, DriveMounter, FileSource, Screens};
 use otherdesk_proto::{
-    DEFAULT_PORT, Message, PROTOCOL_VERSION, SCREEN_PORT, encode_frame, read_message, write_frame, write_message,
+    DEFAULT_PORT, InternetAddr, Message, PROTOCOL_VERSION, SCREEN_PORT, UpdateReply, encode_frame, read_message,
+    write_frame, write_message,
 };
 
 use crate::clipboard::{Copied, Polled, SharedClipboard};
 use crate::discovery::{Discovery, Found, local_addresses};
 use crate::drives::{DriveState, Mount};
 use crate::identity::{DeviceId, Identity};
+use crate::internet::{Bind, Handlers, Internet, Path, Peer, Servers, Target};
 use crate::secure::{self, PairingCode, SecureReader, SecureWriter};
 use crate::settings::Settings;
 use crate::store::PairedStore;
@@ -35,6 +37,22 @@ const FILE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often to look for a new copy: fast enough that it is there by the time
 /// you reach the other keyboard.
 const CLIPBOARD_POLL: Duration = Duration::from_millis(250);
+/// How long a computer may take to answer over the internet: finding it
+/// through the relay and punching through NATs takes a few round trips.
+pub(crate) const INTERNET_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a computer may take to wake up before it is said not to.
+pub(crate) const WAKING_FOR: Duration = Duration::from_secs(150);
+/// How long "didn't wake up" is said afterwards.
+const NO_ANSWER_SHOWN: Duration = Duration::from_secs(600);
+/// How long a computer asked to update may take to answer: it asks GitHub
+/// for the newest release first.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What updates this computer's Otherdesk when a paired computer asks
+/// ([`Message::Update`]); it hears that computer's name. It answers soon
+/// (asking GitHub what's newest is fine) and does the rest in the
+/// background.
+pub type Updater = Arc<dyn Fn(&str) -> UpdateReply + Send + Sync>;
 
 pub struct NodeConfig {
     /// The name other computers show for this one.
@@ -60,6 +78,8 @@ pub struct NodeConfig {
     /// Shows paired computers' drives here (in This PC, on Windows);
     /// `None` shows none.
     pub mounter: Option<Arc<dyn DriveMounter>>,
+    /// Updates this computer when a paired one asks; `None` refuses.
+    pub updater: Option<Updater>,
 }
 
 impl Default for NodeConfig {
@@ -80,6 +100,7 @@ impl Default for NodeConfig {
             screens: otherdesk_platform::system_screens().ok(),
             desktops: otherdesk_platform::system_desktops().ok(),
             mounter: otherdesk_platform::system_drive_mounter(),
+            updater: None,
         }
     }
 }
@@ -143,6 +164,20 @@ pub struct Me {
     pub addresses: Vec<IpAddr>,
     /// Whether this computer's clipboard is shared with paired ones.
     pub clipboard: bool,
+    /// Whether paired computers can reach this one over the internet.
+    pub internet: InternetStatus,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InternetStatus {
+    /// Turned off: only the local network.
+    Off,
+    /// Turned on, not connected to the relay (yet).
+    Connecting,
+    /// Connected to the relay: paired computers can reach this one.
+    Online,
+    /// Couldn't start; why.
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,8 +189,104 @@ pub struct Computer {
     pub status: Status,
     /// Its drives, shown here, when it lets this computer open them.
     pub drive: Option<DriveState>,
-    /// It told this computer how to wake it up ([`Node::wake`]).
-    pub can_wake: bool,
+    /// Whether it can be woken up from here ([`Node::wake`]).
+    pub wake: Wake,
+    /// How it is connected, while it is: [`None`] when it isn't, or over
+    /// the internet before the path is known.
+    pub link: Option<Link>,
+    /// Which Otherdesk it runs, as it last said; [`None`] before it has.
+    pub version: Option<PeerVersion>,
+    /// Asking it to update ([`Node::update_remote`]), and how that went.
+    pub update: RemoteUpdate,
+}
+
+/// Which Otherdesk another computer runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerVersion {
+    /// The protocol it speaks: it talks with this computer only when that
+    /// is this one's ([`PROTOCOL_VERSION`]).
+    pub protocol: u16,
+    /// Its version, like "0.2.0", when it said: computers older than this
+    /// feature, or seen only on the network, don't.
+    pub app: Option<String>,
+}
+
+impl PeerVersion {
+    /// Whether it can talk with this computer.
+    pub fn compatible(&self) -> bool {
+        self.protocol == PROTOCOL_VERSION
+    }
+}
+
+/// Asking another computer to update itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RemoteUpdate {
+    #[default]
+    Idle,
+    /// Waiting for its answer.
+    Asking,
+    /// What it answered. [`UpdateReply::Started`] lasts until it comes
+    /// back on the version it went to.
+    Answered(UpdateReply),
+    /// It couldn't be asked, and why.
+    Failed(String),
+}
+
+/// Whether a computer can be woken up from here, and how that went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    /// It never told this computer its network adapters' addresses.
+    Unknown,
+    /// This computer isn't on the network it was last on: the packets
+    /// that wake it can't reach it from here (not over the internet either).
+    Away,
+    /// It can be woken up from here.
+    Ready,
+    /// Packets were sent a moment ago; waiting for it to connect.
+    Waking,
+    /// Packets were sent, and it didn't connect within [`WAKING_FOR`].
+    NoAnswer,
+}
+
+/// How a connected computer is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// On the local network.
+    Local,
+    /// Over the internet, straight to its IPv6 address.
+    Ipv6,
+    /// Over the internet, straight to its IPv4 address: through the NATs on
+    /// the way, by hole punching.
+    Ipv4,
+    /// Over the internet, through the relay: the NATs on the way (carrier-
+    /// grade NAT on both sides, say) let nothing straight through.
+    Relay,
+}
+
+impl Link {
+    /// Over the internet rather than the local network.
+    pub fn over_internet(self) -> bool {
+        self != Link::Local
+    }
+
+    fn of(path: Path) -> Link {
+        match path {
+            Path::Relay => Link::Relay,
+            Path::Direct(ip) => match ip.to_canonical() {
+                ip if is_local(ip) => Link::Local,
+                IpAddr::V4(_) => Link::Ipv4,
+                IpAddr::V6(_) => Link::Ipv6,
+            },
+        }
+    }
+}
+
+/// Whether `ip` is on a local network, not the internet.
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unique_local(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -197,9 +328,16 @@ pub(crate) struct Inner {
     pub(crate) screens: Option<Arc<dyn Screens>>,
     desktop_editor: Option<Arc<dyn DesktopEditor>>,
     pub(crate) mounter: Option<Arc<dyn DriveMounter>>,
+    updater: Option<Updater>,
     pub(crate) stopped: AtomicBool,
     /// This is the screen host ([`Node::start_screen_host`]).
     screen_host: bool,
+    /// Where the internet endpoint binds.
+    internet_bind: Mutex<Bind>,
+    /// Reaching paired computers over the internet, while turned on.
+    internet: Mutex<Option<Arc<Internet>>>,
+    /// Why the internet couldn't be turned on, if it couldn't.
+    internet_error: Mutex<Option<String>>,
 }
 
 pub(crate) struct State {
@@ -212,6 +350,9 @@ pub(crate) struct State {
     /// Where each paired computer listened when last connected, to dial it
     /// again even when discovery doesn't see it (yet).
     last_addr: HashMap<DeviceId, SocketAddr>,
+    /// When each computer being woken was first sent packets, until it
+    /// connects.
+    waking: HashMap<DeviceId, Instant>,
     last_clip: Option<ClipboardActivity>,
     /// Computers watching this one's screen: (connection serial, name).
     pub(crate) watchers: Vec<(u64, String)>,
@@ -221,12 +362,25 @@ pub(crate) struct State {
     pub(crate) mounts: HashMap<DeviceId, Mount>,
     /// Computers looking at this one's drives: (connection serial, name).
     pub(crate) browsers: Vec<(u64, String)>,
+    /// Which Otherdesk each computer met runs, as it last said.
+    versions: HashMap<DeviceId, PeerVersion>,
+    /// Paired computers asked to update, and how that went.
+    updates: HashMap<DeviceId, RemoteUpdate>,
 }
 
 struct FoundComputer {
     name: String,
     addrs: Vec<SocketAddr>,
     fullname: String,
+    /// The protocol it announced, if it did.
+    protocol: Option<u16>,
+}
+
+impl FoundComputer {
+    /// Whether it can be paired with: one on another version can't.
+    fn compatible(&self) -> bool {
+        self.protocol.is_none_or(|p| p == PROTOCOL_VERSION)
+    }
 }
 
 pub(crate) struct Session {
@@ -237,8 +391,18 @@ pub(crate) struct Session {
     writer: Arc<Mutex<SecureWriter>>,
     code: PairingCode,
     pub(crate) phase: Phase,
-    /// Where it listens, for fetching the files it offers.
-    pub(crate) listens_on: SocketAddr,
+    /// How it is reached: where it listens, for fetching the files it
+    /// offers, opening its drives and showing its screen.
+    pub(crate) route: Route,
+}
+
+/// How a connected computer is reached.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Route {
+    /// On the local network, where it listens.
+    Lan(SocketAddr),
+    /// Over the internet ([`crate::internet`]).
+    Internet,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -294,11 +458,14 @@ impl Node {
                 sessions: HashMap::new(),
                 dialing: HashMap::new(),
                 last_addr: HashMap::new(),
+                waking: HashMap::new(),
                 last_clip: None,
                 watchers: Vec::new(),
                 desktops: Vec::new(),
                 mounts: HashMap::new(),
                 browsers: Vec::new(),
+                versions: HashMap::new(),
+                updates: HashMap::new(),
             }),
             notify,
             next_serial: AtomicU64::new(1),
@@ -307,8 +474,12 @@ impl Node {
             desktop_editor: config.desktops.as_ref().and_then(|d| d.editor()),
             screens: config.screens,
             mounter: config.mounter,
+            updater: config.updater,
             stopped: AtomicBool::new(false),
             screen_host,
+            internet_bind: Mutex::new(if config.local_only { Bind::Loopback } else { Bind::Everywhere }),
+            internet: Mutex::new(None),
+            internet_error: Mutex::new(None),
         });
 
         let weak = Arc::downgrade(&inner);
@@ -316,6 +487,7 @@ impl Node {
         if screen_host {
             return Ok(Node(inner));
         }
+        start_internet(&inner);
         let weak = Arc::downgrade(&inner);
         spawn("otherdesk-upkeep", move || upkeep_loop(weak));
         if inner.clipboard.is_some() {
@@ -349,42 +521,65 @@ impl Node {
 
     pub fn snapshot(&self) -> Snapshot {
         let inner = &self.0;
+        let internet = inner.internet();
+        let networks = std::cell::OnceCell::new();
+        let here = |addrs: &[SocketAddr]| crate::wake::among(addrs, networks.get_or_init(crate::wake::networks));
         let st = inner.state();
-        let mut ids: HashSet<DeviceId> = st.found.keys().copied().collect();
+        // One on another version only once paired: it can't pair.
+        let mut ids: HashSet<DeviceId> =
+            st.found.iter().filter(|(id, f)| f.compatible() || st.paired.contains(id)).map(|(id, _)| *id).collect();
         ids.extend(st.paired.iter().map(|(id, _)| id));
         ids.extend(st.sessions.keys().copied());
         ids.extend(st.dialing.keys().copied());
-        let mut computers: Vec<Computer> = ids
-            .into_iter()
-            .map(|id| {
-                let session = st.sessions.get(&id);
-                let found = st.found.get(&id);
-                let paired = st.paired.get(&id);
-                let name = session
-                    .map(|s| s.name.clone())
-                    .or_else(|| paired.map(|p| p.name.clone()))
-                    .or_else(|| found.map(|f| f.name.clone()))
-                    .unwrap_or_else(|| id.short());
-                let status = match session.map(|s| (s.phase, s.code)) {
-                    Some((Phase::Pairing { here, there }, code)) => {
-                        Status::Pairing { code, confirmed_here: here, confirmed_there: there }
+        let mut computers: Vec<Computer> =
+            ids.into_iter()
+                .map(|id| {
+                    let session = st.sessions.get(&id);
+                    let found = st.found.get(&id);
+                    let paired = st.paired.get(&id);
+                    let name = session
+                        .map(|s| s.name.clone())
+                        .or_else(|| paired.map(|p| p.name.clone()))
+                        .or_else(|| found.map(|f| f.name.clone()))
+                        .unwrap_or_else(|| id.short());
+                    let status = match session.map(|s| (s.phase, s.code)) {
+                        Some((Phase::Pairing { here, there }, code)) => {
+                            Status::Pairing { code, confirmed_here: here, confirmed_there: there }
+                        }
+                        Some((Phase::Connected, _)) => Status::Connected,
+                        // Dialed again in the background: it stays where it is.
+                        None if paired.is_some() => Status::Paired,
+                        None if st.dialing.contains_key(&id) => Status::Connecting,
+                        None => Status::Found,
+                    };
+                    Computer {
+                        id,
+                        name,
+                        addresses: found.map(|f| f.addrs.clone()).unwrap_or_default(),
+                        status,
+                        drive: st.mounts.get(&id).map(|m| m.state.clone()),
+                        wake: match (paired, st.waking.get(&id).map(Instant::elapsed)) {
+                            (None, _) => Wake::Unknown,
+                            (Some(_), Some(t)) if t < WAKING_FOR => Wake::Waking,
+                            (Some(_), Some(t)) if t < WAKING_FOR + NO_ANSWER_SHOWN => Wake::NoAnswer,
+                            (Some(p), _) if p.macs.is_empty() => Wake::Unknown,
+                            (Some(p), _) if !here(&p.addrs) => Wake::Away,
+                            (Some(_), _) => Wake::Ready,
+                        },
+                        link: session.filter(|s| s.phase == Phase::Connected).and_then(|s| match s.route {
+                            Route::Lan(_) => Some(Link::Local),
+                            Route::Internet => {
+                                let peer = paired.and_then(|p| p.internet.as_ref()).and_then(peer_of)?;
+                                internet.as_ref()?.path(&peer.key).map(Link::of)
+                            }
+                        }),
+                        version: st.versions.get(&id).cloned().or_else(|| {
+                            found.and_then(|f| f.protocol).map(|protocol| PeerVersion { protocol, app: None })
+                        }),
+                        update: st.updates.get(&id).cloned().unwrap_or_default(),
                     }
-                    Some((Phase::Connected, _)) => Status::Connected,
-                    // Dialed again in the background: it stays where it is.
-                    None if paired.is_some() => Status::Paired,
-                    None if st.dialing.contains_key(&id) => Status::Connecting,
-                    None => Status::Found,
-                };
-                Computer {
-                    id,
-                    name,
-                    addresses: found.map(|f| f.addrs.clone()).unwrap_or_default(),
-                    status,
-                    drive: st.mounts.get(&id).map(|m| m.state.clone()),
-                    can_wake: paired.is_some_and(|p| !p.macs.is_empty()),
-                }
-            })
-            .collect();
+                })
+                .collect();
         computers.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
         Snapshot {
             me: Me {
@@ -393,6 +588,7 @@ impl Node {
                 port: inner.port,
                 addresses: local_addresses(),
                 clipboard: inner.clipboard.is_some(),
+                internet: inner.internet_status(),
             },
             computers,
             clipboard: st.last_clip.clone(),
@@ -465,7 +661,16 @@ impl Node {
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         settings.save(&self.0.home)?;
         let drives = settings.share_drives;
+        let internet = settings.internet.clone();
         let before = std::mem::replace(&mut *self.0.settings.lock().unwrap_or_else(|e| e.into_inner()), settings);
+        if before.internet != internet && !self.0.screen_host {
+            start_internet(&self.0);
+            // Tell paired computers how to reach this one now.
+            let msg = Message::Internet(self.0.internet().map(|i| addr_of(&i.peer())));
+            for w in self.0.connected_writers() {
+                send_on(&w, &msg);
+            }
+        }
         if before.share_drives != drives {
             // Tell paired computers, so they show or remove this one's drives.
             let writers: Vec<_> = self
@@ -521,7 +726,7 @@ impl Node {
         };
         send_on(&send, &Message::PairConfirm);
         if paired {
-            send_on(&send, &Message::Drives(self.0.settings().share_drives));
+            greet(&self.0, &send);
         }
         self.0.changed();
     }
@@ -563,6 +768,28 @@ impl Node {
         self.0.wake(id)
     }
 
+    /// Asks paired computer `id` to update itself to the newest Otherdesk
+    /// release, even when it runs a version this one can't otherwise talk
+    /// to. Its Otherdesk service is asked first, which updates it with
+    /// nobody there; else its Otherdesk, where Windows asks the person
+    /// there to let setup make changes. Waits for its answer (seconds: it
+    /// asks GitHub first); [`Computer::update`] follows along meanwhile.
+    pub fn update_remote(&self, id: DeviceId) -> Result<UpdateReply> {
+        if !self.0.state().paired.contains(&id) {
+            return Err(Error::NotFound);
+        }
+        self.0.state().updates.insert(id, RemoteUpdate::Asking);
+        self.0.changed();
+        let answer = ask_update(&self.0, id);
+        let shown = match &answer {
+            Ok(reply) => RemoteUpdate::Answered(reply.clone()),
+            Err(e) => RemoteUpdate::Failed(e.to_string()),
+        };
+        self.0.state().updates.insert(id, shown);
+        self.0.changed();
+        answer
+    }
+
     pub fn shutdown(&self) {
         self.0.stopped.store(true, Ordering::SeqCst);
         drop(self.0.discovery.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -571,6 +798,10 @@ impl Node {
             lock(&w).shutdown();
         }
         crate::drives::forget_all(&self.0);
+        let internet = lock(&self.0.internet).take();
+        if let Some(internet) = internet {
+            internet.close();
+        }
     }
 }
 
@@ -583,7 +814,7 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn wake(&self, id: DeviceId) -> Result<()> {
+    pub(crate) fn wake(self: &Arc<Self>, id: DeviceId) -> Result<()> {
         let (macs, addrs) = {
             let st = self.state();
             let paired = st.paired.get(&id).ok_or(Error::NotFound)?;
@@ -593,6 +824,33 @@ impl Inner {
             return Err(Error::CantWake);
         }
         crate::wake::send(&macs, &addrs)?;
+        let started = {
+            let mut st = self.state();
+            let connected = st.sessions.get(&id).is_some_and(|s| s.phase == Phase::Connected);
+            let since = st.waking.get(&id).copied();
+            match since {
+                _ if connected => false,
+                Some(since) if since.elapsed() < WAKING_FOR => false,
+                _ => {
+                    st.waking.insert(id, Instant::now());
+                    true
+                }
+            }
+        };
+        if started {
+            self.changed();
+            // Then says it didn't wake up, if it didn't.
+            let inner = Arc::downgrade(self);
+            std::thread::Builder::new()
+                .name("otherdesk-waking".into())
+                .spawn(move || {
+                    std::thread::sleep(WAKING_FOR);
+                    if let Some(inner) = inner.upgrade() {
+                        inner.changed();
+                    }
+                })
+                .ok();
+        }
         Ok(())
     }
 
@@ -607,6 +865,60 @@ impl Inner {
             Ok(settings) => *lock(&self.settings) = settings,
             Err(e) => eprintln!("otherdesk: can't read the settings: {e}"),
         }
+    }
+
+    pub(crate) fn internet(&self) -> Option<Arc<Internet>> {
+        lock(&self.internet).clone()
+    }
+
+    fn internet_status(&self) -> InternetStatus {
+        if let Some(why) = lock(&self.internet_error).clone() {
+            return InternetStatus::Failed(why);
+        }
+        match self.internet() {
+            None => InternetStatus::Off,
+            Some(i) if i.online() => InternetStatus::Online,
+            Some(_) => InternetStatus::Connecting,
+        }
+    }
+
+    fn connected_writers(&self) -> Vec<Arc<Mutex<SecureWriter>>> {
+        self.state().sessions.values().filter(|s| s.phase == Phase::Connected).map(|s| s.writer.clone()).collect()
+    }
+
+    /// Opens a connection to `peer`'s Otherdesk (or its screen host) the way
+    /// `route` says. Over the internet it may take longer than `timeout`.
+    pub(crate) fn open(
+        &self,
+        peer: DeviceId,
+        route: Route,
+        target: Target,
+        timeout: Duration,
+    ) -> io::Result<TcpStream> {
+        let tcp = match route {
+            Route::Lan(addr) => {
+                let addr = match target {
+                    Target::Main => addr,
+                    Target::Screen => SocketAddr::new(addr.ip(), crate::screen::screen_port()),
+                };
+                TcpStream::connect_timeout(&addr, timeout)?
+            }
+            Route::Internet => {
+                let internet = self.internet().ok_or_else(|| io::Error::other("the internet is off here"))?;
+                let to =
+                    self.state().paired.get(&peer).and_then(|p| p.internet.as_ref()).and_then(peer_of).ok_or_else(
+                        || io::Error::other("that computer hasn't said how to reach it over the internet"),
+                    )?;
+                internet.open(peer, &to, target, timeout.max(INTERNET_TIMEOUT))?
+            }
+        };
+        tcp.set_nodelay(true)?;
+        Ok(tcp)
+    }
+
+    /// Whether `id` can be dialed over the internet now.
+    fn reachable_online(&self, st: &State, id: &DeviceId) -> bool {
+        st.paired.get(id).is_some_and(|p| p.internet.is_some()) && lock(&self.internet).is_some()
     }
 
     /// Never called with the state lock held: `notify` may read a snapshot.
@@ -629,14 +941,16 @@ impl State {
         addrs
     }
 
-    /// Paired computers not connected nor being dialed, and where to dial.
-    fn to_redial(&self) -> Vec<(DeviceId, Vec<SocketAddr>)> {
+    /// Paired computers not connected nor being dialed, and where to dial
+    /// on the local network; `online` says whether those that told us how
+    /// to reach them over the internet can be dialed there.
+    fn to_redial(&self, online: bool) -> Vec<(DeviceId, Vec<SocketAddr>)> {
         self.paired
             .iter()
-            .map(|(id, _)| id)
-            .filter(|id| !self.sessions.contains_key(id) && !self.dialing.contains_key(id))
-            .map(|id| (id, self.addrs_of(&id)))
-            .filter(|(_, addrs)| !addrs.is_empty())
+            .filter(|(id, _)| !self.sessions.contains_key(id) && !self.dialing.contains_key(id))
+            .map(|(id, p)| (id, self.addrs_of(&id), online && p.internet.is_some()))
+            .filter(|(_, addrs, online)| !addrs.is_empty() || *online)
+            .map(|(id, addrs, _)| (id, addrs))
             .collect()
     }
 }
@@ -672,10 +986,78 @@ fn complete_pairing(st: &mut State, id: DeviceId) {
     };
     session.phase = Phase::Connected;
     let name = session.name.clone();
-    let listens_on = session.listens_on;
-    st.last_addr.insert(id, listens_on);
-    if let Err(e) = st.paired.insert(id, name).and_then(|()| st.paired.remember_addr(&id, listens_on)) {
+    let route = session.route;
+    remember(st, id, name, route);
+}
+
+/// Keeps a paired computer, and where it listens on the local network.
+fn remember(st: &mut State, id: DeviceId, name: String, route: Route) {
+    // Connected: awake.
+    st.waking.remove(&id);
+    let mut saved = st.paired.insert(id, name);
+    if let Route::Lan(addr) = route {
+        st.last_addr.insert(id, addr);
+        saved = saved.and_then(|()| st.paired.remember_addr(&id, addr));
+    }
+    if let Err(e) = saved {
         eprintln!("otherdesk: could not save the paired computer: {e}");
+    }
+}
+
+/// What [`Message::Internet`] carries for `peer`.
+fn addr_of(peer: &Peer) -> InternetAddr {
+    InternetAddr { key: DeviceId(peer.key).to_hex(), relay: peer.relay.clone() }
+}
+
+fn peer_of(addr: &InternetAddr) -> Option<Peer> {
+    Some(Peer { key: DeviceId::from_hex(&addr.key)?.0, relay: addr.relay.clone() })
+}
+
+/// Starts (or restarts, or stops) reaching paired computers over the
+/// internet, as the settings say.
+fn start_internet(inner: &Arc<Inner>) {
+    let old = lock(&inner.internet).take();
+    if let Some(old) = old {
+        old.close();
+    }
+    *lock(&inner.internet_error) = None;
+    let servers = match Servers::parse(inner.settings().internet.as_deref()) {
+        Ok(Some(servers)) => servers,
+        Ok(None) => return,
+        Err(why) => {
+            *lock(&inner.internet_error) = Some(why);
+            return;
+        }
+    };
+    let known = Arc::downgrade(inner);
+    let runs = Arc::downgrade(inner);
+    let told = Arc::downgrade(inner);
+    let handlers = Handlers {
+        device_of: Box::new(move |key| {
+            let inner = known.upgrade()?;
+            let hex = DeviceId(*key).to_hex();
+            let st = inner.state();
+            st.paired.iter().find(|(_, p)| p.internet.as_ref().is_some_and(|a| a.key == hex)).map(|(id, _)| id)
+        }),
+        incoming: Box::new(move |device, tcp| {
+            if let Some(inner) = runs.upgrade() {
+                let _ = run_connection(&inner, tcp, false, Some(device), true);
+            }
+        }),
+        screen_port: crate::screen::screen_port(),
+        path_changed: Box::new(move || {
+            if let Some(inner) = told.upgrade() {
+                inner.changed();
+            }
+        }),
+    };
+    let bind = *lock(&inner.internet_bind);
+    match Internet::start(&inner.me, servers, bind, handlers) {
+        Ok(internet) => *lock(&inner.internet) = Some(internet),
+        Err(e) => {
+            eprintln!("otherdesk: can't reach the internet: {e}");
+            *lock(&inner.internet_error) = Some(e.to_string());
+        }
     }
 }
 
@@ -687,6 +1069,9 @@ fn greet(inner: &Inner, writer: &Mutex<SecureWriter>) {
     if !macs.is_empty() {
         send_on(writer, &Message::Macs(macs));
     }
+    if let Some(internet) = inner.internet() {
+        send_on(writer, &Message::Internet(Some(addr_of(&internet.peer()))));
+    }
 }
 
 fn accept_loop(listener: TcpListener, inner: Weak<Inner>) {
@@ -697,7 +1082,7 @@ fn accept_loop(listener: TcpListener, inner: Weak<Inner>) {
         }
         let Ok(tcp) = tcp else { continue };
         spawn("otherdesk-peer", move || {
-            let _ = run_connection(&node, tcp, false, None);
+            let _ = run_connection(&node, tcp, false, None, false);
         });
     }
 }
@@ -709,10 +1094,11 @@ fn upkeep_loop(inner: Weak<Inner>) {
         if node.stopped.load(Ordering::SeqCst) {
             return;
         }
+        let online = node.internet().is_some();
         let (writers, to_dial) = {
             let st = node.state();
             let writers: Vec<_> = st.sessions.values().map(|s| s.writer.clone()).collect();
-            (writers, st.to_redial())
+            (writers, st.to_redial(online))
         };
         for w in writers {
             send_on(&w, &Message::Ping);
@@ -779,12 +1165,13 @@ fn clipboard_loop(inner: Weak<Inner>) {
 }
 
 fn on_found(inner: &Arc<Inner>, found: Found) {
+    let online = inner.internet().is_some();
     let dial_now = {
         let mut st = inner.state();
         match found {
-            Found::Up { id, name, addrs, fullname } => {
-                st.found.insert(id, FoundComputer { name, addrs, fullname });
-                st.to_redial().into_iter().find(|(redial, _)| *redial == id)
+            Found::Up { id, name, addrs, fullname, protocol } => {
+                st.found.insert(id, FoundComputer { name, addrs, fullname, protocol });
+                st.to_redial(online).into_iter().find(|(redial, _)| *redial == id)
             }
             Found::Down { fullname } => {
                 st.found.retain(|_, f| f.fullname != fullname);
@@ -815,6 +1202,7 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
     }
     let inner = inner.clone();
     spawn("otherdesk-dial", move || {
+        let mut connected = false;
         for addr in addrs {
             let Ok(tcp) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
                 continue;
@@ -822,9 +1210,19 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
             // An address that answers may still be the wrong machine (another
             // network's 192.168.0.x, a computer that took its address since,
             // or ourselves); then try the next.
-            if run_connection(&inner, tcp, true, id).is_ok() {
+            if run_connection(&inner, tcp, true, id, false).is_ok() {
+                connected = true;
                 break;
             }
+        }
+        // Not on this network: over the internet, if it told us how.
+        if let Some(id) = id
+            && !connected
+            && !inner.stopped.load(Ordering::SeqCst)
+            && inner.reachable_online(&inner.state(), &id)
+            && let Ok(tcp) = inner.open(id, Route::Internet, Target::Main, INTERNET_TIMEOUT)
+        {
+            let _ = run_connection(&inner, tcp, true, Some(id), true);
         }
         // Unless a newer dial marked it since (this one's connection was
         // made, and ended): that one takes it away when it's done.
@@ -845,8 +1243,14 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
 /// Handshake, hello, then reads until the connection ends. Runs on the
 /// connection's own thread. Errors only when the connection never got set up
 /// (or a computer other than `expected` answered); once it has, it returns
-/// `Ok` however it ends.
-fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Option<DeviceId>) -> Result<()> {
+/// `Ok` however it ends. `internet` says it came over the internet.
+fn run_connection(
+    inner: &Arc<Inner>,
+    tcp: TcpStream,
+    dialed: bool,
+    expected: Option<DeviceId>,
+    internet: bool,
+) -> Result<()> {
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -863,10 +1267,23 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
     let trusted_here = inner.state().paired.contains(&remote);
     write_message(&mut ch.writer, &hello(inner, trusted_here))?;
     let (name, trusted_there, port) = match read_message(&mut ch.reader)? {
-        // The screen host only shows the screen.
-        msg if inner.screen_host && !matches!(msg, Message::Watch { .. }) => return Err(Error::Protocol),
-        Message::Hello { version, name, trusted, port } if version == PROTOCOL_VERSION => (name, trusted, port),
-        Message::Hello { version, .. } => return Err(Error::Version(version)),
+        // The screen host only shows the screen, and updates Otherdesk.
+        msg if inner.screen_host && !matches!(msg, Message::Watch { .. } | Message::Update) => {
+            return Err(Error::Protocol);
+        }
+        Message::Hello { version, name, trusted, port, app } => {
+            record_version(inner, remote, version, app);
+            if version != PROTOCOL_VERSION {
+                return Err(Error::Version(version));
+            }
+            (name, trusted, port)
+        }
+        // A paired computer asking this one to update, whatever version
+        // either runs.
+        Message::Update if !dialed => {
+            serve_update(inner, remote, ch);
+            return Ok(());
+        }
         // A paired computer pasting files we offered.
         Message::Fetch { offer, index, offset } if !dialed => {
             serve_file(inner, remote, ch, offer, index, offset);
@@ -891,7 +1308,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
         }
         _ => return Err(Error::Protocol),
     };
-    let listens_on = SocketAddr::new(remote_ip, port);
+    let route = if internet { Route::Internet } else { Route::Lan(SocketAddr::new(remote_ip, port)) };
     ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT))?;
 
     let serial = inner.next_serial.fetch_add(1, Ordering::SeqCst);
@@ -911,12 +1328,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
             lock(&existing.writer).shutdown();
         }
         let phase = if trusted_here && trusted_there {
-            st.last_addr.insert(remote, listens_on);
-            if let Err(e) =
-                st.paired.insert(remote, name.clone()).and_then(|()| st.paired.remember_addr(&remote, listens_on))
-            {
-                eprintln!("otherdesk: could not save the paired computer: {e}");
-            }
+            remember(&mut st, remote, name.clone(), route);
             Phase::Connected
         } else {
             // One side forgot the other: start over on both.
@@ -929,7 +1341,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
         };
         st.sessions.insert(
             remote,
-            Session { serial, name: name.clone(), initiator, writer: writer.clone(), code: ch.code, phase, listens_on },
+            Session { serial, name: name.clone(), initiator, writer: writer.clone(), code: ch.code, phase, route },
         );
         matches!(phase, Phase::Pairing { .. })
     };
@@ -1008,6 +1420,15 @@ fn read_loop(
                     eprintln!("otherdesk: could not save how to wake a paired computer: {e}");
                 }
             }
+            Message::Internet(addr) => {
+                let addr = addr.filter(|a| peer_of(a).is_some());
+                let mut st = inner.state();
+                if st.sessions.get(&remote).is_some_and(|s| s.serial == serial && s.phase == Phase::Connected)
+                    && let Err(e) = st.paired.set_internet(&remote, addr)
+                {
+                    eprintln!("otherdesk: could not save how to reach a paired computer: {e}");
+                }
+            }
             Message::PairReject => return Ok(()),
             Message::Unpair => {
                 let names = {
@@ -1072,13 +1493,128 @@ fn read_loop(
             | Message::OpenDrives
             | Message::DrivesStart
             | Message::DrivesError(_)
-            | Message::Thumbnails(_) => {}
+            | Message::Thumbnails(_)
+            | Message::Update
+            | Message::Updating(_) => {}
         }
     }
 }
 
 pub(crate) fn hello(inner: &Inner, trusted: bool) -> Message {
-    Message::Hello { version: PROTOCOL_VERSION, name: inner.me.name.clone(), trusted, port: inner.port }
+    Message::Hello {
+        version: PROTOCOL_VERSION,
+        name: inner.me.name.clone(),
+        trusted,
+        port: inner.port,
+        app: Some(crate::VERSION.to_owned()),
+    }
+}
+
+/// Keeps which Otherdesk `id` runs, as its `Hello` said.
+fn record_version(inner: &Inner, id: DeviceId, protocol: u16, app: Option<String>) {
+    let version = PeerVersion { protocol, app };
+    let changed = {
+        let mut st = inner.state();
+        // Back on the version it was asked to update to.
+        let arrived = matches!(
+            st.updates.get(&id),
+            Some(RemoteUpdate::Answered(UpdateReply::Started { to, .. })) if version.app.as_ref() == Some(to)
+        );
+        if arrived {
+            st.updates.remove(&id);
+        }
+        st.versions.insert(id, version.clone()).as_ref() != Some(&version) || arrived
+    };
+    if changed {
+        inner.changed();
+    }
+}
+
+/// Every way to reach paired computer `id`, best first: how it is
+/// connected, then where it listens on the local network, then the
+/// internet.
+fn routes_to(inner: &Inner, id: DeviceId) -> Vec<Route> {
+    let st = inner.state();
+    let mut routes = Vec::new();
+    if let Some(s) = st.sessions.get(&id).filter(|s| s.phase == Phase::Connected) {
+        routes.push(s.route);
+    }
+    let saved = st.paired.get(&id).map(|p| p.addrs.clone()).unwrap_or_default();
+    for addr in st.addrs_of(&id).into_iter().chain(saved) {
+        if !routes.contains(&Route::Lan(addr)) {
+            routes.push(Route::Lan(addr));
+        }
+    }
+    if inner.reachable_online(&st, &id) && !routes.contains(&Route::Internet) {
+        routes.push(Route::Internet);
+    }
+    routes
+}
+
+/// [`Node::update_remote`]: its service (screen host), then its Otherdesk,
+/// on each way to reach it, until one answers.
+fn ask_update(inner: &Arc<Inner>, id: DeviceId) -> Result<UpdateReply> {
+    let routes = routes_to(inner, id);
+    let mut refused = None;
+    let mut failed = Error::NotFound;
+    for route in routes {
+        for target in [Target::Screen, Target::Main] {
+            match ask_update_at(inner, id, route, target) {
+                // The service may not update (a copy setup didn't
+                // install, say) where the app would: ask it too.
+                Ok(reply @ UpdateReply::Refused(_)) if target == Target::Screen => refused = Some(reply),
+                Ok(reply) => return Ok(reply),
+                Err(e) => failed = e,
+            }
+        }
+        if let Some(reply) = refused.take() {
+            return Ok(reply);
+        }
+    }
+    Err(failed)
+}
+
+/// Asks `id` to update over one connection, to its Otherdesk or its
+/// screen host.
+fn ask_update_at(inner: &Arc<Inner>, id: DeviceId, route: Route, target: Target) -> Result<UpdateReply> {
+    let tcp = inner.open(id, route, target, CONNECT_TIMEOUT)?;
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let mut ch = secure::connect(tcp, &inner.me)?;
+    if ch.remote != id {
+        return Err(Error::Handshake("a different computer answered"));
+    }
+    write_message(&mut ch.writer, &Message::Update)?;
+    // Any version's: telling them apart is the point.
+    match read_message(&mut ch.reader)? {
+        Message::Hello { version, app, .. } => record_version(inner, id, version, app),
+        _ => return Err(Error::Protocol),
+    }
+    ch.reader.tcp().set_read_timeout(Some(UPDATE_TIMEOUT))?;
+    match read_message(&mut ch.reader) {
+        Ok(Message::Updating(reply)) => Ok(reply),
+        Ok(_) => Err(Error::Protocol),
+        // It hung up on a request it doesn't know.
+        Err(e) if e.is_disconnect() => Err(Error::TooOldToUpdate),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Answers a paired computer asking this one to update, on the connection
+/// it opened for that, then closes it.
+fn serve_update(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel) {
+    let name = inner.state().paired.get(&remote).map(|p| p.name.clone());
+    let reply = match (name, &inner.updater) {
+        (None, _) => UpdateReply::Refused("this computer isn't paired with that one".into()),
+        (Some(_), None) => UpdateReply::Refused("this Otherdesk doesn't update itself".into()),
+        (Some(name), Some(updater)) => {
+            eprintln!("otherdesk: {name} asked for the newest Otherdesk");
+            updater(&name)
+        }
+    };
+    let _ = write_message(&mut ch.writer, &Message::Updating(reply));
+    let _ = ch.writer.flush();
+    ch.writer.shutdown();
 }
 
 /// Sends one file a paired computer is pasting, on the connection it opened
@@ -1147,15 +1683,14 @@ impl FileSource for PeerFiles {
     fn open(&self, index: usize, offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
         let fail = |what: &str| std::io::Error::other(what.to_owned());
         let inner = self.node.upgrade().ok_or_else(|| fail("Otherdesk is shutting down"))?;
-        let addr = inner
+        let route = inner
             .state()
             .sessions
             .get(&self.peer)
             .filter(|s| s.phase == Phase::Connected)
-            .map(|s| s.listens_on)
+            .map(|s| s.route)
             .ok_or_else(|| fail("the computer the files came from isn't connected"))?;
-        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-        tcp.set_nodelay(true)?;
+        let tcp = inner.open(self.peer, route, Target::Main, CONNECT_TIMEOUT)?;
         tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let mut ch = secure::connect(tcp, &inner.me).map_err(|e| fail(&e.to_string()))?;
@@ -1231,6 +1766,7 @@ pub(crate) mod tests {
             screens: None,
             desktops: None,
             mounter: None,
+            updater: None,
         };
         Node::start(config, |_| {}).unwrap()
     }
@@ -1499,5 +2035,351 @@ pub(crate) mod tests {
         b.shutdown();
         let b2 = node(hb.path(), "desk-b");
         assert_eq!(b2.settings().max_files_bytes, Some(1000));
+    }
+
+    #[test]
+    fn waking_a_computer_says_how_it_went() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        pair(&a, &b);
+        let wake_of = |id: DeviceId| a.snapshot().computers.iter().find(|c| c.id == id).map(|c| c.wake);
+        // A made-up adapter: the packets wake no one.
+        let macs = vec![[0x02, 0, 0, 0, 0, 0x01]];
+        a.0.state().paired.set_macs(&b.id(), macs.clone()).unwrap();
+        assert_eq!(wake_of(b.id()), Some(Wake::Ready));
+
+        b.shutdown();
+        wait_for("A to notice", || status_of(&a, b.id()) == Some(Status::Paired));
+        a.wake(b.id()).unwrap();
+        assert_eq!(wake_of(b.id()), Some(Wake::Waking));
+        a.0.state().waking.insert(b.id(), Instant::now().checked_sub(WAKING_FOR).unwrap());
+        assert_eq!(wake_of(b.id()), Some(Wake::NoAnswer));
+        a.wake(b.id()).unwrap();
+        assert_eq!(wake_of(b.id()), Some(Wake::Waking));
+
+        // Once it's back, there's nothing more to say.
+        let b2 = node(hb.path(), "desk-b");
+        b2.pair_address(addr(&a));
+        wait_for("B to be back", || status_of(&a, b.id()) == Some(Status::Connected));
+        assert!(a.0.state().waking.is_empty());
+
+        // Last seen on a network this computer isn't on: no packet reaches it.
+        let elsewhere = DeviceId([0x77; 32]);
+        {
+            let mut st = a.0.state();
+            st.paired.insert(elsewhere, "far-away".into()).unwrap();
+            st.paired.remember_addr(&elsewhere, "203.0.113.9:47480".parse().unwrap()).unwrap();
+            st.paired.set_macs(&elsewhere, macs).unwrap();
+        }
+        assert_eq!(wake_of(elsewhere), Some(Wake::Away));
+    }
+
+    /// A relay server on this computer, like the one on a VPS, for as long
+    /// as it is kept.
+    struct Relay {
+        url: String,
+        _server: Box<dyn std::any::Any>,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    fn relay() -> Relay {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_, url, server) = rt.block_on(iroh::test_utils::run_relay_server()).unwrap();
+        Relay { url: url.to_string(), _server: Box::new(server), _rt: rt }
+    }
+
+    fn turn_internet_on(n: &Node, relay: &Relay) {
+        n.set_settings(Settings { internet: Some(relay.url.clone()), ..n.settings() }).unwrap();
+        wait_for("the relay to take us", || n.snapshot().me.internet == InternetStatus::Online);
+    }
+
+    fn knows_how_to_reach(n: &Node, other: DeviceId) -> bool {
+        n.0.state().paired.get(&other).is_some_and(|p| p.internet.is_some())
+    }
+
+    fn over_internet(n: &Node, other: DeviceId) -> bool {
+        n.0.state().sessions.get(&other).is_some_and(|s| s.phase == Phase::Connected && s.route == Route::Internet)
+    }
+
+    fn link_of(n: &Node, other: DeviceId) -> Option<Link> {
+        n.snapshot().computers.iter().find(|c| c.id == other).and_then(|c| c.link)
+    }
+
+    fn connect_over_internet(a: &Node, b: &Node) {
+        let start = Instant::now();
+        while !(over_internet(a, b.id()) && over_internet(b, a.id())) {
+            assert!(start.elapsed() < INTERNET_TIMEOUT * 2, "timed out waiting to connect over the internet");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Takes `n` off the local network `other` is on: it forgets where
+    /// `other` listens there and drops the connection to it.
+    fn leave_the_network(n: &Node, other: DeviceId) {
+        let writer = {
+            let mut st = n.0.state();
+            st.last_addr.clear();
+            st.found.clear();
+            st.sessions.get(&other).map(|s| s.writer.clone())
+        };
+        if let Some(w) = writer {
+            lock(&w).shutdown();
+        }
+    }
+
+    #[test]
+    fn paired_on_the_network_they_meet_again_over_the_internet() {
+        let relay = relay();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+        turn_internet_on(&a, &relay);
+        turn_internet_on(&b, &relay);
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+
+        assert_eq!(link_of(&a, b.id()), Some(Link::Local));
+        leave_the_network(&a, b.id());
+        leave_the_network(&b, a.id());
+        connect_over_internet(&a, &b);
+        // Both on this computer: once hole punching finds the direct path,
+        // it is the local network's.
+        wait_for("the direct path", || {
+            link_of(&a, b.id()) == Some(Link::Local) && link_of(&b, a.id()) == Some(Link::Local)
+        });
+
+        // The clipboard, and files fetched as they are pasted, go over it.
+        clip_a.set(ClipData::Text("por cima da internet".into()));
+        wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("por cima da internet".into())));
+        let files = tempfile::tempdir().unwrap();
+        let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(files.path().join("grande.bin"), &big).unwrap();
+        clip_a.set(ClipData::Files(vec![files.path().join("grande.bin")]));
+        wait_for("files to reach B", || clip_b.get_files().is_some());
+        let (_, source) = clip_b.get_files().unwrap();
+        assert!(read_all(&*source, 0, 0).unwrap() == big);
+
+        // And after a restart it finds its way back the same way.
+        a.shutdown();
+        wait_for("B to notice", || status_of(&b, a.id()) == Some(Status::Paired));
+        let a2 = node(ha.path(), "desk-a");
+        assert_eq!(a2.settings().internet.as_deref(), Some(relay.url.as_str()));
+        connect_over_internet(&a2, &b);
+    }
+
+    #[test]
+    fn where_nothing_gets_through_they_go_through_the_relay() {
+        let relay = relay();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+        for n in [&a, &b] {
+            *lock(&n.0.internet_bind) = Bind::RelayOnly;
+            turn_internet_on(n, &relay);
+        }
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+
+        leave_the_network(&a, b.id());
+        leave_the_network(&b, a.id());
+        connect_over_internet(&a, &b);
+        wait_for("the relay path", || {
+            link_of(&a, b.id()) == Some(Link::Relay) && link_of(&b, a.id()) == Some(Link::Relay)
+        });
+        clip_a.set(ClipData::Text("pelo relay".into()));
+        wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("pelo relay".into())));
+    }
+
+    #[test]
+    fn links_say_how_far_the_other_computer_is() {
+        let direct = |ip: &str| Link::of(Path::Direct(ip.parse().unwrap()));
+        assert_eq!(Link::of(Path::Relay), Link::Relay);
+        assert_eq!(direct("192.168.100.20"), Link::Local);
+        assert_eq!(direct("10.0.0.7"), Link::Local);
+        assert_eq!(direct("169.254.3.4"), Link::Local);
+        assert_eq!(direct("fe80::1"), Link::Local);
+        assert_eq!(direct("fd12:3456::1"), Link::Local);
+        assert_eq!(direct("168.181.48.184"), Link::Ipv4);
+        // Carrier-grade NAT's shared addresses aren't a local network.
+        assert_eq!(direct("100.64.1.2"), Link::Ipv4);
+        assert_eq!(direct("::ffff:168.181.48.184"), Link::Ipv4);
+        assert_eq!(direct("2804:14c::1"), Link::Ipv6);
+        assert!(!Link::Local.over_internet() && Link::Relay.over_internet());
+    }
+
+    #[test]
+    fn computers_not_paired_are_turned_away_on_the_internet() {
+        let relay = relay();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        turn_internet_on(&a, &relay);
+        turn_internet_on(&b, &relay);
+
+        // B knows how to reach A, but A never paired with B.
+        let to_a = addr_of(&a.0.internet().unwrap().peer());
+        {
+            let mut st = b.0.state();
+            st.paired.insert(a.id(), "desk-a".into()).unwrap();
+            st.paired.set_internet(&a.id(), Some(to_a)).unwrap();
+        }
+        let tried = b.0.open(a.id(), Route::Internet, Target::Main, INTERNET_TIMEOUT);
+        if let Ok(tcp) = tried {
+            // The stream is closed before anything is read from it.
+            assert!(secure::connect(tcp, &b.0.me).is_err());
+        }
+        assert_eq!(status_of(&a, b.id()), None);
+    }
+
+    fn node_that_updates(home: &std::path::Path, name: &str, reply: UpdateReply) -> (Node, Arc<Mutex<Vec<String>>>) {
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let heard = asked.clone();
+        let config = NodeConfig {
+            name: name.into(),
+            home: home.to_owned(),
+            port: Some(0),
+            discovery: false,
+            local_only: true,
+            clipboard: None,
+            screens: None,
+            desktops: None,
+            mounter: None,
+            updater: Some(Arc::new(move |who: &str| {
+                lock(&heard).push(who.to_owned());
+                reply.clone()
+            })),
+        };
+        (Node::start(config, |_| {}).unwrap(), asked)
+    }
+
+    fn computer(n: &Node, other: DeviceId) -> Computer {
+        n.snapshot().computers.into_iter().find(|c| c.id == other).unwrap()
+    }
+
+    #[test]
+    fn a_paired_computer_can_be_asked_to_update() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let started = UpdateReply::Started { from: "0.1.0".into(), to: "0.2.0".into() };
+        let (b, asked) = node_that_updates(hb.path(), "desk-b", started.clone());
+        pair(&a, &b);
+        // Each knows which Otherdesk the other runs.
+        let version = PeerVersion { protocol: PROTOCOL_VERSION, app: Some(crate::VERSION.into()) };
+        assert_eq!(computer(&a, b.id()).version, Some(version.clone()));
+        assert_eq!(computer(&b, a.id()).version, Some(version));
+
+        assert_eq!(a.update_remote(b.id()).unwrap(), started);
+        assert_eq!(*lock(&asked), ["desk-a"]);
+        assert_eq!(computer(&a, b.id()).update, RemoteUpdate::Answered(started));
+
+        // A computer without an updater says so.
+        assert!(matches!(b.update_remote(a.id()).unwrap(), UpdateReply::Refused(_)));
+        // Only paired computers can be asked.
+        assert!(matches!(a.update_remote(DeviceId([7; 32])), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn a_computer_that_forgot_this_one_refuses_to_update() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let (b, asked) = node_that_updates(hb.path(), "desk-b", UpdateReply::UpToDate { version: "0.2.0".into() });
+        {
+            let mut st = a.0.state();
+            st.paired.insert(b.id(), "desk-b".into()).unwrap();
+            st.paired.remember_addr(&b.id(), addr(&b)).unwrap();
+        }
+        assert!(matches!(a.update_remote(b.id()).unwrap(), UpdateReply::Refused(_)));
+        assert!(lock(&asked).is_empty());
+    }
+
+    /// The point of it all: a computer on another protocol, which can't
+    /// connect, still answers.
+    #[test]
+    fn a_computer_on_another_version_can_still_be_asked_to_update() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        let b_id = b.id;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b_addr = listener.local_addr().unwrap();
+        {
+            let mut st = a.0.state();
+            st.paired.insert(b_id, "desk-b".into()).unwrap();
+            st.paired.remember_addr(&b_id, b_addr).unwrap();
+        }
+        let newer = PROTOCOL_VERSION + 1;
+        let other_version = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ch = secure::accept(tcp, &b).unwrap();
+            let hello = Message::Hello {
+                version: newer,
+                name: "desk-b".into(),
+                trusted: true,
+                port: 1,
+                app: Some("9.0.0".into()),
+            };
+            write_message(&mut ch.writer, &hello).unwrap();
+            assert_eq!(read_message(&mut ch.reader).unwrap(), Message::Update);
+            let reply = UpdateReply::UpToDate { version: "9.0.0".into() };
+            write_message(&mut ch.writer, &Message::Updating(reply)).unwrap();
+        });
+        let reply = a.update_remote(b_id).unwrap();
+        other_version.join().unwrap();
+        assert_eq!(reply, UpdateReply::UpToDate { version: "9.0.0".into() });
+        let b = computer(&a, b_id);
+        let version = b.version.unwrap();
+        assert_eq!((version.protocol, version.app.as_deref(), version.compatible()), (newer, Some("9.0.0"), false));
+        assert_eq!(b.update, RemoteUpdate::Answered(reply));
+    }
+
+    #[test]
+    fn an_otherdesk_older_than_updates_says_so() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        let b_id = b.id;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        {
+            let mut st = a.0.state();
+            st.paired.insert(b_id, "desk-b".into()).unwrap();
+            st.paired.remember_addr(&b_id, listener.local_addr().unwrap()).unwrap();
+        }
+        // An old one says hello, can't read `Update` and hangs up.
+        let old = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ch = secure::accept(tcp, &b).unwrap();
+            let hello = Message::Hello { version: 14, name: "desk-b".into(), trusted: true, port: 1, app: None };
+            write_message(&mut ch.writer, &hello).unwrap();
+            let _ = read_message(&mut ch.reader);
+        });
+        assert!(matches!(a.update_remote(b_id), Err(Error::TooOldToUpdate)));
+        old.join().unwrap();
+        assert_eq!(computer(&a, b_id).version, Some(PeerVersion { protocol: 14, app: None }));
+    }
+
+    #[test]
+    fn coming_back_on_the_new_version_ends_the_update() {
+        let home = tempfile::tempdir().unwrap();
+        let a = node(home.path(), "desk-a");
+        let b = DeviceId([9; 32]);
+        let started = UpdateReply::Started { from: "0.1.0".into(), to: "0.2.0".into() };
+        a.0.state().updates.insert(b, RemoteUpdate::Answered(started.clone()));
+        record_version(&a.0, b, 14, Some("0.1.0".into()));
+        assert_eq!(a.0.state().updates.get(&b), Some(&RemoteUpdate::Answered(started)));
+        record_version(&a.0, b, PROTOCOL_VERSION, Some("0.2.0".into()));
+        assert_eq!(a.0.state().updates.get(&b), None);
+    }
+
+    #[test]
+    fn a_bad_relay_address_says_why() {
+        let home = tempfile::tempdir().unwrap();
+        let a = node(home.path(), "desk-a");
+        a.set_settings(Settings { internet: Some("not a url".into()), ..a.settings() }).unwrap();
+        assert!(matches!(a.snapshot().me.internet, InternetStatus::Failed(_)));
+        a.set_settings(Settings { internet: None, ..a.settings() }).unwrap();
+        assert_eq!(a.snapshot().me.internet, InternetStatus::Off);
     }
 }

@@ -88,6 +88,19 @@ pub fn setup_arguments(log: &Path) -> String {
 /// person can write to. It's held open, so it can't change, until it has
 /// started; Windows asks the person to let it make changes.
 pub fn start_setup(setup: &Path, sha256: &str) -> Result<(), Error> {
+    let file = held_if_unchanged(setup, sha256)?;
+    let log = setup.with_extension("log");
+    let started = otherdesk_platform::service::start(setup, &setup_arguments(&log));
+    drop(file);
+    started.map_err(|e| match e {
+        PlatformError::Os(m) if m == "not allowed" => Error::NotAllowed,
+        e => Error::Start(e.to_string()),
+    })
+}
+
+/// `setup`, opened so nobody can change it while it is held, once it is
+/// known to still hash to `sha256`: it sat in a folder others can write to.
+pub(crate) fn held_if_unchanged(setup: &Path, sha256: &str) -> Result<File, Error> {
     let mut file = open_shared_for_reading(setup)?;
     let mut digest = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -100,13 +113,7 @@ pub fn start_setup(setup: &Path, sha256: &str) -> Result<(), Error> {
     if hex(&digest.finalize()) != sha256 {
         return Err(Error::Mismatch("it changed since it was downloaded"));
     }
-    let log = setup.with_extension("log");
-    let started = otherdesk_platform::service::start(setup, &setup_arguments(&log));
-    drop(file);
-    started.map_err(|e| match e {
-        PlatformError::Os(m) if m == "not allowed" => Error::NotAllowed,
-        e => Error::Start(e.to_string()),
-    })
+    Ok(file)
 }
 
 #[cfg(windows)]

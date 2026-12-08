@@ -11,8 +11,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
-    Computer, DesktopId, DeviceId, DriveState, Event, Node, NodeConfig, Settings, Status, StreamQuality,
-    StreamSettings, VideoCodec, computer_name, default_home, human_bytes, service, system_screens, wake_paired,
+    Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Link, Node, NodeConfig, RemoteUpdate, Settings,
+    Status, StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake, computer_name, default_home, human_bytes,
+    service, system_screens, wake_paired,
 };
 
 #[derive(Parser)]
@@ -103,10 +104,14 @@ commands:
   drives on|off      let paired computers open this one's files (all of them)
   open N             open computer N's files in Explorer
   wake N             wake computer N up (Wake-on-LAN)
+  update N           have computer N update to the newest Otherdesk, even one on
+                     another version that can't connect
   quality Q          how other screens stream here: best (wired LAN), balanced, saver or lossless
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
   resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
+  internet URL|n0|off  reach paired computers over the internet through the relay at URL
+                     (https://relay.example.com), number 0's public test servers, or not
   settings           show the settings
   quit";
 
@@ -115,8 +120,11 @@ fn main() -> Result<()> {
         Command::Run { port, name, no_clipboard, local } => run(port, name, no_clipboard, local),
         Command::Service { action } => service_command(action),
         Command::Wake { computer } => match wake_paired(&default_home(), &computer) {
-            Ok(name) => {
-                println!("sent {name} the packets that wake it up");
+            Ok(woken) => {
+                println!("sent {} the packets that wake it up", woken.name);
+                if !woken.on_its_network {
+                    println!("{AWAY}");
+                }
                 Ok(())
             }
             Err(otherdesk_core::Error::NotFound) => {
@@ -158,6 +166,7 @@ fn service_command(action: ServiceAction) -> Result<()> {
 /// Shows this computer's screen to paired computers until stopped (the
 /// service ends it).
 fn screen_host(home: PathBuf, port: Option<u16>) -> Result<()> {
+    let for_updates = home.clone();
     let config = NodeConfig {
         name: computer_name(),
         home: home.clone(),
@@ -168,9 +177,14 @@ fn screen_host(home: PathBuf, port: Option<u16>) -> Result<()> {
         screens: Some(system_screens().context("this computer's screen can't be shared")?),
         desktops: None,
         mounter: None,
+        // A paired computer asking for the newest Otherdesk: as SYSTEM,
+        // setup runs with nobody there to let it.
+        updater: Some(Arc::new(move |who: &str| reply(otherdesk_update::unattended::update(&for_updates), who))),
     };
     let node = Node::start_screen_host(config).context("could not start the screen host")?;
     eprintln!("screen host for {} listening on port {}", home.display(), node.port());
+    // Setup closed the person's Otherdesk to update it: it comes back.
+    otherdesk_update::unattended::relaunch_app_if_asked();
     loop {
         std::thread::park();
     }
@@ -260,9 +274,24 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 _ => Err(anyhow::anyhow!("expected `drives on` or `drives off`")),
             },
             (Some("open"), Some(n)) => pick(&node, n).and_then(|id| Ok(node.show_drive(id)?)),
+            (Some("update"), Some(n)) => pick(&node, n).and_then(|id| {
+                println!("asking it to update…");
+                match node.update_remote(id)? {
+                    UpdateReply::Started { from, to } => {
+                        println!("updating from {from} to {to}: it comes back in a minute or two")
+                    }
+                    UpdateReply::UpToDate { version } => println!("it already runs the newest Otherdesk, {version}"),
+                    UpdateReply::Refused(why) => println!("it won't update: {why}"),
+                }
+                Ok(())
+            }),
             (Some("wake"), Some(n)) => pick(&node, n).and_then(|id| {
+                let away = node.snapshot().computers.iter().any(|c| c.id == id && c.wake == Wake::Away);
                 node.wake(id)?;
                 println!("sent the packets that wake it up");
+                if away {
+                    println!("{AWAY}");
+                }
                 Ok(())
             }),
             (Some(what @ ("quality" | "delay" | "codec" | "resolution")), Some(value)) => {
@@ -298,6 +327,15 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
             (Some("limit"), Some(size)) => parse_size(size)
                 .and_then(|max| Ok(node.set_settings(Settings { max_files_bytes: max, ..node.settings() })?))
                 .map(|()| settings(&node)),
+            (Some("internet"), Some(server)) => {
+                let internet = match server {
+                    "off" => None,
+                    server => Some(server.to_owned()),
+                };
+                node.set_settings(Settings { internet, ..node.settings() })
+                    .map(|()| settings(&node))
+                    .map_err(Into::into)
+            }
             (Some("settings"), _) => {
                 settings(&node);
                 Ok(())
@@ -334,6 +372,13 @@ fn settings(node: &Node) {
     };
     let resolution = if s.stream.match_resolution { "match" } else { "keep" };
     println!("streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}", s.stream.in_flight);
+    let server = s.internet.as_deref().unwrap_or("off");
+    match node.snapshot().me.internet {
+        InternetStatus::Off => println!("internet: off (local network only)"),
+        InternetStatus::Connecting => println!("internet: {server}, connecting to the relay…"),
+        InternetStatus::Online => println!("internet: {server}, reachable by paired computers"),
+        InternetStatus::Failed(why) => println!("internet: {server}, not working: {why}"),
+    }
 }
 
 /// `stream` with one of `quality`, `delay`, `codec` or `resolution` changed.
@@ -420,10 +465,25 @@ fn pick(node: &Node, n: &str) -> Result<DeviceId> {
     }
 }
 
+/// What a computer asked to update answers, from what updating said.
+fn reply(updated: Result<Option<otherdesk_update::Release>, otherdesk_update::Error>, who: &str) -> UpdateReply {
+    let reply = match updated {
+        Ok(Some(release)) => UpdateReply::Started { from: otherdesk_core::VERSION.into(), to: release.version },
+        Ok(None) => UpdateReply::UpToDate { version: otherdesk_core::VERSION.into() },
+        Err(e) => UpdateReply::Refused(e.to_string()),
+    };
+    eprintln!("{who} asked for the newest Otherdesk: {reply:?}");
+    reply
+}
+
+/// Why packets sent from away may not wake a computer.
+const AWAY: &str = "this computer isn't on its network, though: the packets that wake a computer \
+                    reach it only from there, not over the internet";
+
 fn describe(c: &Computer) -> String {
     match c.status {
         Status::Found => format!("on the network ({})", addrs(c)),
-        Status::Connecting => "connectingâ€¦".into(),
+        Status::Connecting => "connecting…".into(),
         Status::Pairing { code, confirmed_here, confirmed_there } => format!(
             "pairing, code {code}{}",
             match (confirmed_here, confirmed_there) {
@@ -433,14 +493,51 @@ fn describe(c: &Computer) -> String {
                 (true, true) => "",
             }
         ),
-        Status::Connected => match &c.drive {
-            None => "paired, connected".into(),
-            Some(DriveState::Opening) => "paired, connected, adding its files to Explorer…".into(),
-            Some(DriveState::Ready(path)) => format!("paired, connected, its files in {path}"),
-            Some(DriveState::Failed(why)) => format!("paired, connected, its files can't be shown: {why}"),
+        Status::Connected => {
+            let connected = match c.link {
+                None => "paired, connected",
+                Some(Link::Local) => "paired, connected on the local network",
+                Some(Link::Ipv6) => "paired, connected over the internet, direct over IPv6",
+                Some(Link::Ipv4) => "paired, connected over the internet, direct over IPv4",
+                Some(Link::Relay) => "paired, connected over the internet, through the relay",
+            };
+            match &c.drive {
+                None => connected.into(),
+                Some(DriveState::Opening) => format!("{connected}, adding its files to Explorer…"),
+                Some(DriveState::Ready(path)) => format!("{connected}, its files in {path}"),
+                Some(DriveState::Failed(why)) => format!("{connected}, its files can't be shown: {why}"),
+            }
+        }
+        Status::Paired if c.version.as_ref().is_some_and(|v| !v.compatible()) => {
+            let runs = c.version.as_ref().and_then(|v| v.app.clone()).unwrap_or_else(|| "another version".into());
+            format!(
+                "paired, runs Otherdesk {runs} and this is {}: they can't connect (`update N` updates it){}",
+                otherdesk_core::VERSION,
+                update_words(&c.update)
+            )
+        }
+        Status::Paired => match c.wake {
+            Wake::Ready => "paired, not connected (`wake N` wakes it)".into(),
+            Wake::Away => "paired, not connected (it can be woken up only from its own network)".into(),
+            Wake::Waking => "paired, not connected, waking up…".into(),
+            Wake::NoAnswer => "paired, not connected, didn't wake up (`wake N` tries again)".into(),
+            Wake::Unknown => "paired, not connected".into(),
         },
-        Status::Paired if c.can_wake => "paired, not connected (`wake N` wakes it)".into(),
-        Status::Paired => "paired, not connected".into(),
+    }
+}
+
+/// How asking it to update went, after a comma, if it was asked.
+fn update_words(update: &RemoteUpdate) -> String {
+    match update {
+        RemoteUpdate::Idle => String::new(),
+        RemoteUpdate::Asking => ", asking it to update…".into(),
+        RemoteUpdate::Answered(UpdateReply::Started { to, .. }) => format!(", updating to {to}…"),
+        RemoteUpdate::Answered(UpdateReply::UpToDate { version }) => {
+            format!(", it already runs the newest ({version})")
+        }
+        RemoteUpdate::Answered(UpdateReply::Refused(why)) | RemoteUpdate::Failed(why) => {
+            format!(", couldn't update it: {why}")
+        }
     }
 }
 

@@ -12,8 +12,9 @@ use crate::identity::{DeviceId, Identity};
 const SERVICE_TYPE: &str = "_otherdesk._tcp.local.";
 
 pub(crate) enum Found {
-    /// A computer announced itself, or changed its addresses.
-    Up { id: DeviceId, name: String, addrs: Vec<SocketAddr>, fullname: String },
+    /// A computer announced itself, or changed its addresses. `protocol`
+    /// is the version of the protocol it speaks, if it said.
+    Up { id: DeviceId, name: String, addrs: Vec<SocketAddr>, fullname: String, protocol: Option<u16> },
     /// The announcement with this full name went away.
     Down { fullname: String },
 }
@@ -43,8 +44,10 @@ impl Discovery {
                         let Some(id) = svc.get_property_val_str("id").and_then(DeviceId::from_hex) else {
                             continue;
                         };
-                        let compatible = svc.get_property_val_str("v") == Some(&PROTOCOL_VERSION.to_string());
-                        if id == my_id || !compatible {
+                        // Computers on other versions too: a paired one
+                        // can be asked to update.
+                        let protocol = svc.get_property_val_str("v").and_then(|v| v.parse().ok());
+                        if id == my_id {
                             continue;
                         }
                         let name = svc.get_property_val_str("name").unwrap_or("Unnamed computer").to_owned();
@@ -58,7 +61,7 @@ impl Discovery {
                         // other IPv4 (what home networks route reliably), then IPv6.
                         let ours = local_addresses();
                         addrs.sort_by_key(|a| (!same_subnet(a.ip(), &ours), a.is_ipv6(), *a));
-                        on_found(Found::Up { id, name, addrs, fullname: svc.fullname.clone() });
+                        on_found(Found::Up { id, name, addrs, fullname: svc.fullname.clone(), protocol });
                     }
                     ServiceEvent::ServiceRemoved(_, fullname) => on_found(Found::Down { fullname }),
                     _ => {}

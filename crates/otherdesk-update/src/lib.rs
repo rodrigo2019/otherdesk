@@ -16,9 +16,14 @@
 //!    can write to), starts it quietly with `/RELAUNCH=1`, and the app
 //!    quits. Windows asks the person to let setup make changes; setup
 //!    starts Otherdesk again once it's done.
+//! 5. A paired computer can ask for an update now ([`Updates::update_now`]):
+//!    the same download, then setup at once. Where the Otherdesk service
+//!    runs, its screen host takes the request instead and updates with
+//!    nobody there to answer Windows ([`unattended`]).
 
 mod download;
 mod release;
+pub mod unattended;
 mod version;
 
 use std::path::{Path, PathBuf};
@@ -54,6 +59,10 @@ pub enum Error {
     NotAllowed,
     #[error("setup couldn't be started: {0}")]
     Start(String),
+    #[error("this copy of Otherdesk wasn't installed by its setup, so it doesn't update itself")]
+    NotInstalled,
+    #[error("Otherdesk {0} has no setup for this computer that can be checked")]
+    Unverifiable(String),
 }
 
 /// Where the newer setup stands.
@@ -152,6 +161,8 @@ pub fn updates_dir() -> PathBuf {
 #[derive(Clone)]
 pub struct Updates {
     state: Arc<Mutex<State>>,
+    /// Held while a setup downloads, so two never write the same file.
+    downloading: Arc<Mutex<()>>,
     wake: mpsc::Sender<()>,
     dismissed_file: PathBuf,
     on_change: Arc<dyn Fn(State) + Send + Sync>,
@@ -168,8 +179,13 @@ impl Updates {
             ..State::default()
         };
         let (wake, woken) = mpsc::channel();
-        let updates =
-            Updates { state: Arc::new(Mutex::new(state)), wake, dismissed_file, on_change: Arc::new(on_change) };
+        let updates = Updates {
+            state: Arc::new(Mutex::new(state)),
+            downloading: Arc::default(),
+            wake,
+            dismissed_file,
+            on_change: Arc::new(on_change),
+        };
         let worker = updates.clone();
         std::thread::Builder::new()
             .name("updates".into())
@@ -226,6 +242,73 @@ impl Updates {
         started
     }
 
+    /// A paired computer asked for the newest Otherdesk: asks GitHub now
+    /// and answers what it said, `None` when this is the newest. A newer
+    /// one is then downloaded (unless it already is) and its setup started,
+    /// in the background; `done` hears how starting it went, and on `Ok`
+    /// the app quits so setup can replace it, as for "Restart to update".
+    pub fn update_now(&self, done: impl FnOnce(Result<(), Error>) + Send + 'static) -> Result<Option<Release>, Error> {
+        if !self.lock().automatic {
+            return Err(Error::NotInstalled);
+        }
+        let Some(release) = latest()?.filter(|r| is_newer(&r.version, CURRENT)) else { return Ok(None) };
+        let (setup, sha256) = release.verifiable_setup().ok_or_else(|| Error::Unverifiable(release.version.clone()))?;
+        let (setup, sha256) = (setup.clone(), sha256.to_owned());
+        let updates = self.clone();
+        let newer = release.clone();
+        std::thread::Builder::new()
+            .name("update-now".into())
+            .spawn(move || {
+                {
+                    let mut state = updates.lock();
+                    state.checked = true;
+                    state.error = None;
+                    if state.release.as_ref().map(|r| &r.version) != Some(&newer.version) {
+                        state.download = Download::Idle;
+                    }
+                    state.release = Some(newer);
+                    // Asked for: not put away any more.
+                    state.dismissed = None;
+                }
+                let fetched = updates.fetch(&setup, &sha256);
+                done(fetched.and_then(|()| updates.start_setup()));
+            })
+            .map_err(Error::Io)?;
+        Ok(Some(release))
+    }
+
+    /// Downloads `setup` (unless it already is), the state following along.
+    fn fetch(&self, setup: &Setup, sha256: &str) -> Result<(), Error> {
+        let _one_at_a_time = self.downloading.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(&self.lock().download, Download::Ready { sha256: ready, .. } if ready == sha256) {
+            return Ok(());
+        }
+        self.lock().download = Download::Downloading { received: 0, total: setup.size };
+        self.publish();
+        let mut shown = 0;
+        let outcome = download(setup, sha256, &updates_dir(), &mut |received, total| {
+            // A new state for each whole percent, not for each piece.
+            let percent = received.saturating_mul(100) / total.max(1);
+            if percent != shown {
+                shown = percent;
+                self.lock().download = Download::Downloading { received, total };
+                self.publish();
+            }
+        });
+        let result = match outcome {
+            Ok(path) => {
+                self.lock().download = Download::Ready { path, sha256: sha256.to_owned() };
+                Ok(())
+            }
+            Err(e) => {
+                self.lock().download = Download::Failed(e.to_string());
+                Err(e)
+            }
+        };
+        self.publish();
+        result
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -274,26 +357,8 @@ impl Updates {
             return true;
         };
         let Some((setup, sha256)) = release.verifiable_setup().filter(|_| automatic) else { return true };
-        if matches!(self.lock().download, Download::Ready { .. }) {
-            return true;
-        }
-        self.lock().download = Download::Downloading { received: 0, total: setup.size };
-        self.publish();
-        let mut shown = 0;
-        let outcome = download(setup, sha256, &dir, &mut |received, total| {
-            // A new state for each whole percent, not for each piece.
-            let percent = received.saturating_mul(100) / total.max(1);
-            if percent != shown {
-                shown = percent;
-                self.lock().download = Download::Downloading { received, total };
-                self.publish();
-            }
-        });
-        self.lock().download = match outcome {
-            Ok(path) => Download::Ready { path, sha256: sha256.to_owned() },
-            Err(e) => Download::Failed(e.to_string()),
-        };
-        self.publish();
+        // Failing shows in the state.
+        let _ = self.fetch(setup, sha256);
         true
     }
 }

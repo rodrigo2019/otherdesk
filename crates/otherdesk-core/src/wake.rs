@@ -71,10 +71,59 @@ pub(crate) fn send(macs: &[[u8; 6]], last: &[SocketAddr]) -> std::io::Result<usi
     }
 }
 
+/// Whether this computer is on the network a computer was last on, where
+/// it listened at `last`: one of this computer's IPv4 networks holds one
+/// of them. Its packets can't wake it from anywhere else: broadcasts stay
+/// on their network, and routers don't let them in. With nowhere known, it
+/// may be.
+pub(crate) fn on_its_network(last: &[SocketAddr]) -> bool {
+    among(last, &networks())
+}
+
+/// This computer's IPv4 networks: (address, mask).
+pub(crate) fn networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|iface| iface.is_oper_up())
+        .filter_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.netmask)),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+/// [`on_its_network`], with this computer's networks.
+pub(crate) fn among(last: &[SocketAddr], mine: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
+    let theirs: Vec<Ipv4Addr> = last
+        .iter()
+        .filter_map(|a| match a.ip().to_canonical() {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    if theirs.is_empty() {
+        return true;
+    }
+    theirs.iter().any(|&t| t.is_loopback() || mine.iter().any(|&(ip, mask)| same_network(ip, mask, t)))
+}
+
+fn same_network(ip: Ipv4Addr, mask: Ipv4Addr, other: Ipv4Addr) -> bool {
+    let mask = u32::from(mask);
+    mask != 0 && u32::from(ip) & mask == u32::from(other) & mask
+}
+
+/// A paired computer [`wake_paired`] sent packets to.
+pub struct Woken {
+    pub name: String,
+    /// This computer is on its network: the packets can reach it.
+    pub on_its_network: bool,
+}
+
 /// Wakes a computer paired with the Otherdesk whose folder is `home`,
 /// named `which` (or whose name or ID starts so), without starting
-/// Otherdesk: its name.
-pub fn wake_paired(home: &Path, which: &str) -> crate::Result<String> {
+/// Otherdesk.
+pub fn wake_paired(home: &Path, which: &str) -> crate::Result<Woken> {
     let paired = PairedStore::load(home)?;
     let want = which.to_lowercase();
     let all: Vec<_> = paired.iter().collect();
@@ -91,7 +140,7 @@ pub fn wake_paired(home: &Path, which: &str) -> crate::Result<String> {
         return Err(crate::Error::CantWake);
     }
     send(&computer.macs, &computer.addrs)?;
-    Ok(computer.name.clone())
+    Ok(Woken { name: computer.name.clone(), on_its_network: on_its_network(&computer.addrs) })
 }
 
 /// `aa:bb:cc:dd:ee:ff`.
@@ -112,6 +161,24 @@ mod tests {
             assert_eq!(packet[6 + i * 6..12 + i * 6], mac);
         }
         assert_eq!(format_mac(mac), "00:1a:2b:3c:4d:5e");
+    }
+
+    #[test]
+    fn computers_are_on_the_network_whose_addresses_they_share() {
+        let home = Ipv4Addr::new(192, 168, 100, 20);
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        assert!(same_network(home, mask, Ipv4Addr::new(192, 168, 100, 31)));
+        assert!(!same_network(home, mask, Ipv4Addr::new(192, 168, 1, 31)));
+        assert!(!same_network(home, mask, Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(same_network(Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(255, 0, 0, 0), Ipv4Addr::new(10, 200, 0, 1)));
+        // A mask of nothing (a tunnel, say) holds no one.
+        assert!(!same_network(home, Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(8, 8, 8, 8)));
+
+        // Somewhere never seen is no network of this computer's.
+        assert!(!on_its_network(&["203.0.113.9:47480".parse().unwrap()]));
+        // Nowhere known: it may be anywhere.
+        assert!(on_its_network(&[]));
+        assert!(on_its_network(&["127.0.0.1:47480".parse().unwrap()]));
     }
 
     #[test]
