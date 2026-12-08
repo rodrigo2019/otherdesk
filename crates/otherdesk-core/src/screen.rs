@@ -21,7 +21,9 @@ use otherdesk_proto::{
 
 use crate::identity::DeviceId;
 use crate::internet::Target;
-use crate::node::{CONNECT_TIMEOUT, DesktopView, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, Inner, Phase, Route, spawn};
+use crate::node::{
+    CONNECT_TIMEOUT, DesktopView, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, Inner, Phase, Route, WAKING_FOR, spawn,
+};
 use crate::secure::{self, Channel};
 use crate::settings::StreamSettings;
 
@@ -38,8 +40,6 @@ const HOST_TIMEOUT: Duration = Duration::from_millis(1200);
 /// How often a computer not connected is sent Wake-on-LAN packets while
 /// its desktop shows.
 const WAKE_EVERY: Duration = Duration::from_secs(60);
-/// How long a computer may take to wake up before it is said not to.
-const WAKING_FOR: Duration = Duration::from_secs(150);
 /// A quiet screen still sends something this often.
 const IDLE_EVERY: Duration = Duration::from_secs(2);
 /// A still picture is encoded again this many times after it stops
@@ -838,16 +838,19 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
         let stream_settings = node.settings().stream;
         for (desktop, view) in &mut views {
             let name = computer_name(&node, view.computer);
-            let (connected, known, can_wake) = {
+            let (connected, known, can_wake, last) = {
                 let st = node.state();
                 let paired = st.paired.get(&view.computer);
                 (
                     st.sessions.get(&view.computer).is_some_and(|s| s.phase == Phase::Connected),
                     paired.is_some_and(|p| !p.addrs.is_empty()),
                     paired.is_some_and(|p| !p.macs.is_empty()),
+                    paired.map(|p| p.addrs.clone()).unwrap_or_default(),
                 )
             };
             let visible = current.as_ref() == Some(desktop);
+            // Its packets reach it only from its own network.
+            let away = can_wake && !connected && visible && !crate::wake::on_its_network(&last);
             if visible {
                 view.left_at = None;
             } else if view.left_at.is_none() {
@@ -868,7 +871,7 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
             // shows) or with nobody signed in (its screen host answers).
             if connected || !visible {
                 view.waking = None;
-            } else if can_wake && view.waking.is_none_or(|(_, last)| now - last >= WAKE_EVERY) {
+            } else if can_wake && !away && view.waking.is_none_or(|(_, last)| now - last >= WAKE_EVERY) {
                 let since = view.waking.map_or(now, |(since, _)| since);
                 view.waking = Some((since, now));
                 if let Err(e) = node.wake(view.computer) {
@@ -879,6 +882,7 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
                 view.status(match view.waking {
                     Some((since, _)) if now - since < WAKING_FOR => format!("Waking {name} up…"),
                     Some(_) => format!("{name} isn't connected, and didn't wake up"),
+                    None if away => format!("{name} isn't connected. It can be woken up only from its own network"),
                     None => format!("{name} isn't connected"),
                 });
             }

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
     Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Link, Node, NodeConfig, Settings, Status,
-    StreamQuality, StreamSettings, VideoCodec, computer_name, default_home, human_bytes, service, system_screens,
+    StreamQuality, StreamSettings, VideoCodec, Wake, computer_name, default_home, human_bytes, service, system_screens,
     wake_paired,
 };
 
@@ -118,8 +118,11 @@ fn main() -> Result<()> {
         Command::Run { port, name, no_clipboard, local } => run(port, name, no_clipboard, local),
         Command::Service { action } => service_command(action),
         Command::Wake { computer } => match wake_paired(&default_home(), &computer) {
-            Ok(name) => {
-                println!("sent {name} the packets that wake it up");
+            Ok(woken) => {
+                println!("sent {} the packets that wake it up", woken.name);
+                if !woken.on_its_network {
+                    println!("{AWAY}");
+                }
                 Ok(())
             }
             Err(otherdesk_core::Error::NotFound) => {
@@ -264,8 +267,12 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
             },
             (Some("open"), Some(n)) => pick(&node, n).and_then(|id| Ok(node.show_drive(id)?)),
             (Some("wake"), Some(n)) => pick(&node, n).and_then(|id| {
+                let away = node.snapshot().computers.iter().any(|c| c.id == id && c.wake == Wake::Away);
                 node.wake(id)?;
                 println!("sent the packets that wake it up");
+                if away {
+                    println!("{AWAY}");
+                }
                 Ok(())
             }),
             (Some(what @ ("quality" | "delay" | "codec" | "resolution")), Some(value)) => {
@@ -439,6 +446,10 @@ fn pick(node: &Node, n: &str) -> Result<DeviceId> {
     }
 }
 
+/// Why packets sent from away may not wake a computer.
+const AWAY: &str = "this computer isn't on its network, though: the packets that wake a computer \
+                    reach it only from there, not over the internet";
+
 fn describe(c: &Computer) -> String {
     match c.status {
         Status::Found => format!("on the network ({})", addrs(c)),
@@ -467,8 +478,13 @@ fn describe(c: &Computer) -> String {
                 Some(DriveState::Failed(why)) => format!("{connected}, its files can't be shown: {why}"),
             }
         }
-        Status::Paired if c.can_wake => "paired, not connected (`wake N` wakes it)".into(),
-        Status::Paired => "paired, not connected".into(),
+        Status::Paired => match c.wake {
+            Wake::Ready => "paired, not connected (`wake N` wakes it)".into(),
+            Wake::Away => "paired, not connected (it can be woken up only from its own network)".into(),
+            Wake::Waking => "paired, not connected, waking up…".into(),
+            Wake::NoAnswer => "paired, not connected, didn't wake up (`wake N` tries again)".into(),
+            Wake::Unknown => "paired, not connected".into(),
+        },
     }
 }
 
