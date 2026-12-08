@@ -327,7 +327,7 @@ fn describe(c: &Computer) -> String {
         ),
         Status::Connected => match &c.drive {
             None => "paired, connected".into(),
-            Some(DriveState::Opening) => "paired, connected, adding its files to This PCâ€¦".into(),
+            Some(DriveState::Opening) => "paired, connected, adding its files to Explorer…".into(),
             Some(DriveState::Ready(path)) => format!("paired, connected, its files in {path}"),
             Some(DriveState::Failed(why)) => format!("paired, connected, its files can't be shown: {why}"),
         },

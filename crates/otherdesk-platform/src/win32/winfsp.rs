@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +28,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{PCSTR, PCWSTR};
 
+use super::sidebar;
 use crate::drives::{DriveMounter, DriveSource, MountedDrive};
 use crate::{PlatformError, Result};
 
@@ -297,6 +298,7 @@ impl DriveMounter for WinFspMounter {
 
         let mut fs: Fs = std::ptr::null_mut();
         let device = wide("WinFsp.Disk");
+        let folder = mount_folder(label);
         // SAFETY: the parameters and interface outlive the call (WinFsp
         // copies what it keeps of them), and `volume` lives until the drive
         // is dropped, after the dispatcher stopped.
@@ -307,14 +309,31 @@ impl DriveMounter for WinFspMounter {
                 return Err(status_error("making the drive", status));
             }
             (*fs.cast::<FileSystemHead>()).user_context = volume.cast();
-            let drive = WinFspDrive { api, fs, volume };
-            let status = (api.set_mount_point)(fs, std::ptr::null());
-            if status != STATUS_SUCCESS {
-                return Err(status_error("giving the drive a letter", status));
+            let mut drive = WinFspDrive { api, fs, volume, folder: None };
+            // In a folder of its own, which Explorer shows next to This PC;
+            // as a drive of This PC (Z:, counting down) if that can't be.
+            let in_folder = folder.filter(|f| {
+                let status = (api.set_mount_point)(fs, wide(&f.to_string_lossy()).as_ptr());
+                if status != STATUS_SUCCESS {
+                    eprintln!("otherdesk: {} as a drive instead", status_error("mounting in a folder", status));
+                }
+                status == STATUS_SUCCESS
+            });
+            if in_folder.is_none() {
+                let status = (api.set_mount_point)(fs, std::ptr::null());
+                if status != STATUS_SUCCESS {
+                    return Err(status_error("giving the drive a letter", status));
+                }
             }
+            drive.folder = in_folder;
             let status = (api.start_dispatcher)(fs, 0);
             if status != STATUS_SUCCESS {
                 return Err(status_error("starting the drive", status));
+            }
+            // Next to This PC, for as long as the computer is paired.
+            if let Some(folder) = &drive.folder {
+                let key = folder_key(folder);
+                sidebar::add(&key, &key, &format!("{}\\", folder.to_string_lossy()));
             }
             Ok(Box::new(drive))
         }
@@ -322,11 +341,31 @@ impl DriveMounter for WinFspMounter {
 
     fn show(&self, path: &str) -> Result<()> {
         let folder = format!("{}\\", path.trim_end_matches('\\'));
+        // Through its entry next to This PC, where it has one.
+        let key = Path::new(path.trim_end_matches('\\'));
+        let in_computers = computers_folder().is_some_and(|base| key.parent().is_some_and(|p| same_path(p, &base)));
+        let key = folder_key(key);
+        let target = if in_computers && sidebar::has(&key) { sidebar::shell_path(&key) } else { folder };
         std::process::Command::new("explorer.exe")
-            .arg(folder)
+            .arg(target)
             .spawn()
             .map(|_| ())
             .map_err(|e| PlatformError::Os(format!("opening Explorer: {e}")))
+    }
+
+    fn forget(&self, label: &str) {
+        let Some(base) = computers_folder() else { return };
+        for folder in folders_for(&base, label) {
+            let key = folder_key(&folder);
+            if sidebar::has(&key) {
+                sidebar::remove(&key);
+            }
+            // The empty folder that stood in for it; never one showing a
+            // computer now.
+            if !shows_other_computer(&folder) {
+                let _ = std::fs::remove_dir(&folder);
+            }
+        }
     }
 }
 
@@ -370,6 +409,8 @@ struct WinFspDrive {
     api: &'static Api,
     fs: Fs,
     volume: *mut Volume,
+    /// The folder it is shown in, when not a drive letter.
+    folder: Option<PathBuf>,
 }
 
 // SAFETY: WinFsp's file system object may be stopped and deleted from any
@@ -394,6 +435,15 @@ impl Drop for WinFspDrive {
             (self.api.delete)(self.fs);
             drop(Box::from_raw(self.volume));
         }
+        if let Some(folder) = &self.folder {
+            // WinFsp takes it away itself; in case it didn't.
+            let _ = std::fs::remove_dir(folder);
+            // An empty folder stands in while the computer isn't connected,
+            // so its entry next to This PC still opens.
+            if sidebar::has(&folder_key(folder)) {
+                let _ = std::fs::create_dir(folder);
+            }
+        }
     }
 }
 
@@ -413,6 +463,9 @@ struct Volume {
     /// Size and free space, refreshed in the background: see
     /// [`get_volume_info`].
     space: Arc<Mutex<Space>>,
+    /// The other computer's drives (the folders of the top level) as last
+    /// seen, by lowercased name.
+    drives: Mutex<HashMap<String, FsInfo>>,
 }
 
 #[derive(Default)]
@@ -450,6 +503,7 @@ impl Volume {
             security: security_descriptor("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)")?,
             listings: Mutex::new(HashMap::new()),
             space: Arc::default(),
+            drives: Mutex::new(HashMap::new()),
         })
     }
 
@@ -485,7 +539,11 @@ impl Volume {
                 created: 0,
                 accessed: 0,
                 modified: 0,
+                label: None,
             });
+        }
+        if let Some(drive) = self.drive_of_ini(path) {
+            return Ok(disk_ini_info(&drive));
         }
         let (parent, name) = split(path);
         if let Some((at, entries)) = self.listings().get(&parent.to_lowercase())
@@ -493,17 +551,52 @@ impl Volume {
         {
             return entries.get(&name.to_lowercase()).cloned().ok_or(FsError::NotFound);
         }
-        self.info(FsOp::Stat { path: path.to_owned() })
+        let info = self.info(FsOp::Stat { path: path.to_owned() })?;
+        if depth(path) == 1 {
+            let info = as_drive(info);
+            self.drives().insert(info.name.to_lowercase(), info.clone());
+            return Ok(info);
+        }
+        Ok(info)
     }
 
     fn list(&self, path: &str) -> std::result::Result<Vec<FsInfo>, FsError> {
-        let entries = match self.call(FsOp::List { path: path.to_owned() }, &[])? {
+        let mut entries = match self.call(FsOp::List { path: path.to_owned() }, &[])? {
             (FsOk::List(entries), _) => entries,
             _ => return Err(unexpected()),
         };
+        if path.is_empty() {
+            entries = entries.into_iter().map(as_drive).collect();
+            *self.drives() = entries.iter().map(|e| (e.name.to_lowercase(), e.clone())).collect();
+        } else if depth(path) == 1
+            && let Some(drive) = self.drive(path)
+        {
+            // Ours, in place of one the drive may have of its own.
+            entries.retain(|e| !e.name.eq_ignore_ascii_case(DESKTOP_INI));
+            entries.push(disk_ini_info(&drive));
+        }
         let by_name = entries.iter().map(|e| (e.name.to_lowercase(), e.clone())).collect();
         self.listings().insert(path.to_lowercase(), (Instant::now(), by_name));
         Ok(entries)
+    }
+
+    fn drives(&self) -> MutexGuard<'_, HashMap<String, FsInfo>> {
+        self.drives.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The other computer's drive called `name`.
+    fn drive(&self, name: &str) -> Option<FsInfo> {
+        if let Some(drive) = self.drives().get(&name.to_lowercase()) {
+            return Some(drive.clone());
+        }
+        self.stat(name).ok().filter(|d| d.dir)
+    }
+
+    /// The drive whose `desktop.ini` `path` is, if it is one: the one we
+    /// make, which gives the drive's folder a drive's icon and name.
+    fn drive_of_ini(&self, path: &str) -> Option<FsInfo> {
+        let (drive, name) = split(path);
+        (depth(path) == 2 && name.eq_ignore_ascii_case(DESKTOP_INI)).then(|| self.drive(drive)).flatten()
     }
 
     /// Something at `path` changed: what we remember of it, and of the
@@ -529,6 +622,9 @@ struct Open {
     remote: Mutex<Option<u64>>,
     /// The folder's entries as last listed, for reading it in parts.
     listing: Mutex<Vec<FsInfo>>,
+    /// What the file holds, when it is one we make rather than the other
+    /// computer's: it can't be changed.
+    made_here: Option<Vec<u8>>,
 }
 
 impl Open {
@@ -537,6 +633,9 @@ impl Open {
     }
 
     fn handle(&self, volume: &Volume) -> std::result::Result<u64, FsError> {
+        if self.made_here.is_some() {
+            return Err(FsError::Denied);
+        }
         let mut remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(h) = *remote {
             return Ok(h);
@@ -710,6 +809,9 @@ unsafe extern "C" fn create(
             // Drives can't be made from here.
             return Err(FsError::Denied);
         }
+        if v.drive_of_ini(&path).is_some() {
+            return Err(FsError::Exists);
+        }
         let dir = options & FILE_DIRECTORY_FILE != 0;
         v.forget(&path);
         let (mut info, handle) = if dir {
@@ -739,6 +841,7 @@ unsafe extern "C" fn create(
             write: true,
             remote: Mutex::new(handle),
             listing: Mutex::new(Vec::new()),
+            made_here: None,
         };
         unsafe {
             *ctx = Box::into_raw(Box::new(open)).cast();
@@ -766,12 +869,14 @@ unsafe extern "C" fn open(
         if options & FILE_NON_DIRECTORY_FILE != 0 && info.dir {
             return Err(FsError::IsADirectory);
         }
+        let made_here = v.drive_of_ini(&path).map(|drive| disk_ini(&drive));
         let open = Open {
             path: Mutex::new(path),
             dir: info.dir,
-            write: granted & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0,
+            write: made_here.is_none() && granted & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0,
             remote: Mutex::new(None),
             listing: Mutex::new(Vec::new()),
+            made_here,
         };
         unsafe {
             *ctx = Box::into_raw(Box::new(open)).cast();
@@ -838,6 +943,18 @@ unsafe extern "C" fn close(fs: Fs, ctx: Ctx) {
 unsafe extern "C" fn read(fs: Fs, ctx: Ctx, buffer: *mut c_void, offset: u64, len: u32, done: *mut u32) -> NtStatus {
     guard_status(|| {
         let (v, o) = unsafe { (volume(fs), opened(ctx)) };
+        if let Some(all) = &o.made_here {
+            let from = usize::try_from(offset).unwrap_or(usize::MAX).min(all.len());
+            let n = (all.len() - from).min(len as usize);
+            if n == 0 && len > 0 {
+                return Err(Status(STATUS_END_OF_FILE));
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(all[from..].as_ptr(), buffer.cast::<u8>(), n);
+                *done = n as u32;
+            }
+            return Ok(());
+        }
         let handle = o.handle(v)?;
         let data = match v.call(FsOp::Read { handle, offset, len }, &[])? {
             (FsOk::Data { .. }, data) => data,
@@ -926,7 +1043,7 @@ unsafe extern "C" fn set_basic_info(
     guard(|| {
         let (v, o) = unsafe { (volume(fs), opened(ctx)) };
         let path = o.path();
-        if depth(&path) < 2 {
+        if depth(&path) < 2 || o.made_here.is_some() {
             let info = v.stat(&path)?;
             unsafe { *out = file_info(&info) };
             return Ok(());
@@ -969,7 +1086,7 @@ unsafe extern "C" fn can_delete(fs: Fs, ctx: Ctx, _name: Wstr) -> NtStatus {
     guard(|| {
         let (v, o) = unsafe { (volume(fs), opened(ctx)) };
         let path = o.path();
-        if depth(&path) < 2 {
+        if depth(&path) < 2 || o.made_here.is_some() {
             return Err(FsError::Denied);
         }
         if o.dir && !v.list(&path)?.is_empty() {
@@ -984,7 +1101,7 @@ unsafe extern "C" fn rename(fs: Fs, ctx: Ctx, _name: Wstr, new_name: Wstr, repla
         let (v, o) = unsafe { (volume(fs), opened(ctx)) };
         let from = o.path();
         let to = wire_path(new_name);
-        if depth(&from) < 2 || depth(&to) < 2 {
+        if depth(&from) < 2 || depth(&to) < 2 || o.made_here.is_some() || v.drive_of_ini(&to).is_some() {
             return Err(FsError::Denied);
         }
         v.forget(&from);
@@ -1072,6 +1189,48 @@ unsafe extern "C" fn read_directory(
 
 // Helpers.
 
+/// What makes a folder show as something else in Explorer.
+const DESKTOP_INI: &str = "desktop.ini";
+
+/// One of the other computer's drives, as a folder of the top level. The
+/// top folder of a drive is hidden and a system one, which Explorer would
+/// hide; read-only instead, which has it read the folder's desktop.ini.
+fn as_drive(info: FsInfo) -> FsInfo {
+    let shown = info.attributes & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    FsInfo { attributes: shown | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY, dir: true, ..info }
+}
+
+/// The desktop.ini a drive's folder gets: a drive's icon, and its name as
+/// This PC would give it, like `OS (C:)`.
+fn disk_ini(drive: &FsInfo) -> Vec<u8> {
+    let letter = (drive.name.len() == 1 && drive.name.chars().all(|c| c.is_ascii_alphabetic()))
+        .then(|| format!("{}:", drive.name.to_uppercase()));
+    let name = match (&drive.label, letter) {
+        (Some(label), Some(letter)) => format!("{label} ({letter})"),
+        (None, Some(letter)) => format!("Disk ({letter})"),
+        (Some(label), None) => label.clone(),
+        (None, None) => drive.name.clone(),
+    };
+    let text = format!(
+        "[.ShellClassInfo]\r\nIconResource=%SystemRoot%\\System32\\imageres.dll,-32\r\nLocalizedResourceName={name}\r\n"
+    );
+    // UTF-16 with its mark, so any name comes through.
+    std::iter::once(0xFEFF).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+}
+
+fn disk_ini_info(drive: &FsInfo) -> FsInfo {
+    FsInfo {
+        name: DESKTOP_INI.into(),
+        dir: false,
+        size: disk_ini(drive).len() as u64,
+        attributes: FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY,
+        created: drive.created,
+        accessed: drive.accessed,
+        modified: drive.modified,
+        label: None,
+    }
+}
+
 fn file_info(info: &FsInfo) -> FileInfo {
     let mut attributes = info.attributes & !0x400; // no reparse points here
     if info.dir {
@@ -1110,7 +1269,7 @@ fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -1158,13 +1317,76 @@ pub(crate) fn local_drives() -> Vec<char> {
 
 /// Whether drive `letter` shows another computer.
 fn is_ours(letter: char) -> bool {
-    let root = wide(&format!("{letter}:\\"));
-    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_CDROM {
+    let root = format!("{letter}:\\");
+    if unsafe { GetDriveTypeW(PCWSTR(wide(&root).as_ptr())) } == DRIVE_CDROM {
         return false;
     }
+    shows_other_computer(Path::new(&root))
+}
+
+/// Whether the drive or mounted folder at `path` shows another computer.
+pub(crate) fn shows_other_computer(path: &Path) -> bool {
+    let root = wide(&format!("{}\\", path.to_string_lossy().trim_end_matches('\\')));
     let mut name = [0u16; 32];
     let ok = unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut name)) }.is_ok();
     ok && unsafe { from_wide(name.as_ptr()) } == FS_NAME
+}
+
+/// A drive's own name, like `OS`, if it has one. Not for CD drives: asking
+/// one without a disc can take a while.
+pub(crate) fn drive_label(root: &Path) -> Option<String> {
+    let root = wide(&format!("{}\\", root.to_string_lossy().trim_end_matches('\\')));
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_CDROM {
+        return None;
+    }
+    let mut label = [0u16; 261];
+    unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), Some(&mut label), None, None, None, None) }.ok()?;
+    Some(unsafe { from_wide(label.as_ptr()) }).filter(|l| !l.trim().is_empty())
+}
+
+/// Where other computers' files are shown here, a folder each.
+pub(crate) fn computers_folder() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Otherdesk").join("Computers"))
+}
+
+/// A folder to show the computer `name` in: one that isn't there yet, since
+/// WinFsp makes it. One left behind by an Otherdesk that ended without
+/// taking it away is reused.
+fn mount_folder(name: &str) -> Option<PathBuf> {
+    let base = computers_folder()?;
+    std::fs::create_dir_all(&base).ok()?;
+    folders_for(&base, name).find(|folder| {
+        if std::fs::symlink_metadata(folder).is_err() {
+            return true;
+        }
+        // Showing nothing now: a computer whose drive is gone (it can't be
+        // looked into), or an empty folder.
+        let unused = std::fs::read_dir(folder).map_or(true, |mut d| d.next().is_none());
+        unused && std::fs::remove_dir(folder).is_ok()
+    })
+}
+
+/// The folders the computer `name` may be shown in, in the order they are
+/// tried: its name, then `name (2)` and on, for two computers of one name.
+fn folders_for(base: &Path, name: &str) -> impl Iterator<Item = PathBuf> {
+    let name: String =
+        name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
+    let name = match name.trim_matches([' ', '.']) {
+        "" => "Computer".to_owned(),
+        name => name.to_owned(),
+    };
+    let base = base.to_path_buf();
+    (1..10).map(move |i| if i == 1 { base.join(&name) } else { base.join(format!("{name} ({i})")) })
+}
+
+/// What tells apart the computers shown in folders: the folder's name.
+fn folder_key(folder: &Path) -> String {
+    folder.file_name().map_or_else(|| folder.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    norm(a) == norm(b)
 }
 
 pub(crate) fn disk_space(root: &Path) -> Option<(u64, u64)> {
@@ -1193,12 +1415,50 @@ mod tests {
         assert_eq!((depth(""), depth("C"), depth("C/x")), (0, 1, 2));
         assert_eq!(split("C/Users/ana"), ("C/Users", "ana"));
         assert_eq!(split("C"), ("", "C"));
-        let info =
-            FsInfo { name: "a".into(), dir: false, size: 5000, attributes: 0, created: 1, accessed: 2, modified: 3 };
+        let info = FsInfo {
+            name: "a".into(),
+            dir: false,
+            size: 5000,
+            attributes: 0,
+            created: 1,
+            accessed: 2,
+            modified: 3,
+            label: None,
+        };
         let fi = file_info(&info);
         assert_eq!((fi.file_attributes, fi.allocation_size, fi.last_write_time), (FILE_ATTRIBUTE_NORMAL, 8192, 3));
-        let dir = file_info(&FsInfo { dir: true, attributes: 0x400 | 0x2, ..info });
+        let dir = file_info(&FsInfo { dir: true, attributes: 0x400 | 0x2, ..info.clone() });
         assert_eq!(dir.file_attributes, FILE_ATTRIBUTE_DIRECTORY | 0x2);
+    }
+
+    #[test]
+    fn drives_show_as_drives() {
+        // C:\ itself is hidden and a system folder.
+        let c = FsInfo {
+            name: "C".into(),
+            dir: true,
+            size: 0,
+            attributes: FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+            created: 0,
+            accessed: 0,
+            modified: 0,
+            label: Some("OS".into()),
+        };
+        let shown = as_drive(c.clone());
+        assert_eq!(shown.attributes, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY);
+        let text = |ini: Vec<u8>| {
+            let units: Vec<u16> = ini.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            assert_eq!(units[0], 0xFEFF);
+            String::from_utf16(&units[1..]).unwrap()
+        };
+        let ini = text(disk_ini(&shown));
+        assert!(ini.contains("LocalizedResourceName=OS (C:)\r\n"), "{ini}");
+        assert!(ini.contains("imageres.dll,-32"), "{ini}");
+        let unnamed = text(disk_ini(&FsInfo { label: None, name: "d".into(), ..c.clone() }));
+        assert!(unnamed.contains("=Disk (D:)"), "{unnamed}");
+        let elsewhere = text(disk_ini(&FsInfo { label: None, name: "root".into(), ..c.clone() }));
+        assert!(elsewhere.contains("=root\r\n"), "{elsewhere}");
+        assert_eq!(disk_ini_info(&shown).size, disk_ini(&shown).len() as u64);
     }
 
     #[test]
