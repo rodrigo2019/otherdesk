@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use otherdesk_core::{
     ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, InternetStatus, Link, Me,
-    Node, NodeConfig, PairingCode, Settings, Snapshot, Status, Wake,
+    Node, NodeConfig, PairingCode, PeerVersion, RemoteUpdate, Settings, Snapshot, Status, UpdateReply, Updater, Wake,
 };
 use otherdesk_update::{Download, Release, State as UpdateState, Updates};
 use rune::{
@@ -147,6 +147,16 @@ impl Ui {
         }
     }
 
+    /// Asks paired computer `id` to update itself, away from the window:
+    /// its row says how that goes.
+    fn update_remote(&mut self, id: DeviceId) {
+        let Some(node) = self.node.clone() else { return };
+        std::thread::spawn(move || {
+            // Its row shows the answer, or why it couldn't be asked.
+            let _ = node.update_remote(id);
+        });
+    }
+
     fn with_node(&mut self, f: impl FnOnce(&Node) -> Result<(), otherdesk_core::Error>) {
         if let Some(node) = &self.node
             && let Err(e) = f(node)
@@ -215,6 +225,7 @@ fn main() {
             ("clipboard", scene_clipboard),
             ("files", scene_files),
             ("this-computer", scene_this_computer),
+            ("other-versions", scene_other_versions),
             ("update-ready", scene_update_ready),
             ("update-available", scene_update_available),
             ("whats-new", scene_whats_new),
@@ -264,15 +275,15 @@ fn main() {
             }
             Err(err) => eprintln!("otherdesk: no tray icon: {err}"),
         }
-        start_node(handle.clone());
-        start_updates(handle.clone());
+        let updates = start_updates(handle.clone());
+        start_node(handle.clone(), updates);
     });
 
     app.run();
     drop(tray.lock().unwrap_or_else(|e| e.into_inner()).take());
 }
 
-fn start_node(handle: AppHandle<Ui>) {
+fn start_node(handle: AppHandle<Ui>, updates: Updates) {
     let me = handle.clone();
     handle.update(move |s: &mut Ui, _| {
         s.handle = Some(me);
@@ -285,7 +296,8 @@ fn start_node(handle: AppHandle<Ui>) {
         }
         events.update(|s: &mut Ui, _| s.refresh());
     };
-    match Node::start(NodeConfig::default(), notify) {
+    let config = NodeConfig { updater: Some(updater(handle.clone(), updates)), ..NodeConfig::default() };
+    match Node::start(config, notify) {
         Ok(node) => handle.update(move |s: &mut Ui, _| {
             s.node = Some(node);
             s.refresh();
@@ -297,17 +309,46 @@ fn start_node(handle: AppHandle<Ui>) {
     }
 }
 
+/// What a paired computer asking for the newest Otherdesk gets: the newer
+/// one downloaded and its setup started at once, as "Restart to update"
+/// does (Windows asks the person here first). Where the Otherdesk service
+/// runs, it is asked instead, and updates with nobody here.
+fn updater(handle: AppHandle<Ui>, updates: Updates) -> Updater {
+    // The handle is used from the connection's thread; a mutex makes it shareable.
+    let handle = Mutex::new(handle);
+    Arc::new(move |who: &str| {
+        let handle = handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let current = otherdesk_core::VERSION.to_owned();
+        let asked = updates.update_now(move |started| match started {
+            Ok(()) => handle.quit(),
+            Err(e) => {
+                let message = format!("Couldn't update Otherdesk: {e}.");
+                handle.update(move |s: &mut Ui, _| s.error = Some(message));
+            }
+        });
+        let reply = match asked {
+            Ok(Some(release)) => UpdateReply::Started { from: current, to: release.version },
+            Ok(None) => UpdateReply::UpToDate { version: current },
+            Err(e) => UpdateReply::Refused(e.to_string()),
+        };
+        eprintln!("otherdesk: {who} asked for the newest Otherdesk: {reply:?}");
+        reply
+    })
+}
+
 /// Asks GitHub for a newer Otherdesk now and then, in the background.
-fn start_updates(handle: AppHandle<Ui>) {
+fn start_updates(handle: AppHandle<Ui>) -> Updates {
     // The handle is used from the checking thread; a mutex makes it shareable.
     let notify = Mutex::new(handle.clone());
     let updates = Updates::start(&otherdesk_core::default_home(), move |state| {
         notify.lock().unwrap_or_else(|e| e.into_inner()).update(move |s: &mut Ui, _| s.update = state);
     });
+    let kept = updates.clone();
     handle.update(move |s: &mut Ui, _| {
-        s.update = updates.state();
-        s.updates = Some(updates);
+        s.update = kept.state();
+        s.updates = Some(kept);
     });
+    updates
 }
 
 fn make_tray(handle: AppHandle<Ui>) -> Result<Tray, TrayError> {
@@ -392,6 +433,11 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
         status,
         drive: None,
         link: (status == Status::Connected).then_some(Link::Local),
+        version: Some(PeerVersion {
+            protocol: otherdesk_core::PROTOCOL_VERSION,
+            app: Some(otherdesk_core::VERSION.into()),
+        }),
+        update: RemoteUpdate::Idle,
     }
 }
 
@@ -449,6 +495,38 @@ fn scene_computers(s: &mut Ui) {
         browsed_by: vec!["LAPTOP".into()],
         can_show_drives: true,
     });
+}
+
+/// Paired computers on other versions of Otherdesk: one that can't connect,
+/// one older that can, one updating and one that couldn't.
+fn scene_other_versions(s: &mut Ui) {
+    scene_computers(s);
+    let other = |protocol: u16, app: &str| Some(PeerVersion { protocol, app: Some(app.into()) });
+    let old = otherdesk_core::PROTOCOL_VERSION - 1;
+    if let Some(net) = &mut s.net {
+        net.computers = vec![
+            Computer { version: other(old, "0.0.9"), ..sample("LAPTOP", 0x51, "192.168.100.31", Status::Paired) },
+            Computer {
+                version: other(otherdesk_core::PROTOCOL_VERSION, "0.0.9"),
+                ..sample("MEDIA-PC", 0x62, "192.168.100.40", Status::Connected)
+            },
+            Computer {
+                version: other(old, "0.0.9"),
+                update: RemoteUpdate::Answered(UpdateReply::Started {
+                    from: "0.0.9".into(),
+                    to: otherdesk_core::VERSION.into(),
+                }),
+                ..sample("OFFICE", 0x95, "", Status::Paired)
+            },
+            Computer {
+                version: other(old, "0.0.9"),
+                update: RemoteUpdate::Answered(UpdateReply::Refused(
+                    "this copy of Otherdesk wasn't installed by its setup, so it doesn't update itself".into(),
+                )),
+                ..sample("STUDIO", 0x73, "192.168.100.44", Status::Paired)
+            },
+        ];
+    }
 }
 
 fn scene_pairing(s: &mut Ui) {

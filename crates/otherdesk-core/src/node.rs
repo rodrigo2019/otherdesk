@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use otherdesk_platform::{Clipboard, DesktopEditor, DesktopId, Desktops, DriveMounter, FileSource, Screens};
 use otherdesk_proto::{
-    DEFAULT_PORT, InternetAddr, Message, PROTOCOL_VERSION, SCREEN_PORT, encode_frame, read_message, write_frame,
-    write_message,
+    DEFAULT_PORT, InternetAddr, Message, PROTOCOL_VERSION, SCREEN_PORT, UpdateReply, encode_frame, read_message,
+    write_frame, write_message,
 };
 
 use crate::clipboard::{Copied, Polled, SharedClipboard};
@@ -44,6 +44,15 @@ pub(crate) const INTERNET_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const WAKING_FOR: Duration = Duration::from_secs(150);
 /// How long "didn't wake up" is said afterwards.
 const NO_ANSWER_SHOWN: Duration = Duration::from_secs(600);
+/// How long a computer asked to update may take to answer: it asks GitHub
+/// for the newest release first.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What updates this computer's Otherdesk when a paired computer asks
+/// ([`Message::Update`]); it hears that computer's name. It answers soon
+/// (asking GitHub what's newest is fine) and does the rest in the
+/// background.
+pub type Updater = Arc<dyn Fn(&str) -> UpdateReply + Send + Sync>;
 
 pub struct NodeConfig {
     /// The name other computers show for this one.
@@ -69,6 +78,8 @@ pub struct NodeConfig {
     /// Shows paired computers' drives here (in This PC, on Windows);
     /// `None` shows none.
     pub mounter: Option<Arc<dyn DriveMounter>>,
+    /// Updates this computer when a paired one asks; `None` refuses.
+    pub updater: Option<Updater>,
 }
 
 impl Default for NodeConfig {
@@ -89,6 +100,7 @@ impl Default for NodeConfig {
             screens: otherdesk_platform::system_screens().ok(),
             desktops: otherdesk_platform::system_desktops().ok(),
             mounter: otherdesk_platform::system_drive_mounter(),
+            updater: None,
         }
     }
 }
@@ -182,6 +194,42 @@ pub struct Computer {
     /// How it is connected, while it is: [`None`] when it isn't, or over
     /// the internet before the path is known.
     pub link: Option<Link>,
+    /// Which Otherdesk it runs, as it last said; [`None`] before it has.
+    pub version: Option<PeerVersion>,
+    /// Asking it to update ([`Node::update_remote`]), and how that went.
+    pub update: RemoteUpdate,
+}
+
+/// Which Otherdesk another computer runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerVersion {
+    /// The protocol it speaks: it talks with this computer only when that
+    /// is this one's ([`PROTOCOL_VERSION`]).
+    pub protocol: u16,
+    /// Its version, like "0.2.0", when it said: computers older than this
+    /// feature, or seen only on the network, don't.
+    pub app: Option<String>,
+}
+
+impl PeerVersion {
+    /// Whether it can talk with this computer.
+    pub fn compatible(&self) -> bool {
+        self.protocol == PROTOCOL_VERSION
+    }
+}
+
+/// Asking another computer to update itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RemoteUpdate {
+    #[default]
+    Idle,
+    /// Waiting for its answer.
+    Asking,
+    /// What it answered. [`UpdateReply::Started`] lasts until it comes
+    /// back on the version it went to.
+    Answered(UpdateReply),
+    /// It couldn't be asked, and why.
+    Failed(String),
 }
 
 /// Whether a computer can be woken up from here, and how that went.
@@ -280,6 +328,7 @@ pub(crate) struct Inner {
     pub(crate) screens: Option<Arc<dyn Screens>>,
     desktop_editor: Option<Arc<dyn DesktopEditor>>,
     pub(crate) mounter: Option<Arc<dyn DriveMounter>>,
+    updater: Option<Updater>,
     pub(crate) stopped: AtomicBool,
     /// This is the screen host ([`Node::start_screen_host`]).
     screen_host: bool,
@@ -313,12 +362,25 @@ pub(crate) struct State {
     pub(crate) mounts: HashMap<DeviceId, Mount>,
     /// Computers looking at this one's drives: (connection serial, name).
     pub(crate) browsers: Vec<(u64, String)>,
+    /// Which Otherdesk each computer met runs, as it last said.
+    versions: HashMap<DeviceId, PeerVersion>,
+    /// Paired computers asked to update, and how that went.
+    updates: HashMap<DeviceId, RemoteUpdate>,
 }
 
 struct FoundComputer {
     name: String,
     addrs: Vec<SocketAddr>,
     fullname: String,
+    /// The protocol it announced, if it did.
+    protocol: Option<u16>,
+}
+
+impl FoundComputer {
+    /// Whether it can be paired with: one on another version can't.
+    fn compatible(&self) -> bool {
+        self.protocol.is_none_or(|p| p == PROTOCOL_VERSION)
+    }
 }
 
 pub(crate) struct Session {
@@ -402,6 +464,8 @@ impl Node {
                 desktops: Vec::new(),
                 mounts: HashMap::new(),
                 browsers: Vec::new(),
+                versions: HashMap::new(),
+                updates: HashMap::new(),
             }),
             notify,
             next_serial: AtomicU64::new(1),
@@ -410,6 +474,7 @@ impl Node {
             desktop_editor: config.desktops.as_ref().and_then(|d| d.editor()),
             screens: config.screens,
             mounter: config.mounter,
+            updater: config.updater,
             stopped: AtomicBool::new(false),
             screen_host,
             internet_bind: Mutex::new(if config.local_only { Bind::Loopback } else { Bind::Everywhere }),
@@ -460,55 +525,61 @@ impl Node {
         let networks = std::cell::OnceCell::new();
         let here = |addrs: &[SocketAddr]| crate::wake::among(addrs, networks.get_or_init(crate::wake::networks));
         let st = inner.state();
-        let mut ids: HashSet<DeviceId> = st.found.keys().copied().collect();
+        // One on another version only once paired: it can't pair.
+        let mut ids: HashSet<DeviceId> =
+            st.found.iter().filter(|(id, f)| f.compatible() || st.paired.contains(id)).map(|(id, _)| *id).collect();
         ids.extend(st.paired.iter().map(|(id, _)| id));
         ids.extend(st.sessions.keys().copied());
         ids.extend(st.dialing.keys().copied());
-        let mut computers: Vec<Computer> = ids
-            .into_iter()
-            .map(|id| {
-                let session = st.sessions.get(&id);
-                let found = st.found.get(&id);
-                let paired = st.paired.get(&id);
-                let name = session
-                    .map(|s| s.name.clone())
-                    .or_else(|| paired.map(|p| p.name.clone()))
-                    .or_else(|| found.map(|f| f.name.clone()))
-                    .unwrap_or_else(|| id.short());
-                let status = match session.map(|s| (s.phase, s.code)) {
-                    Some((Phase::Pairing { here, there }, code)) => {
-                        Status::Pairing { code, confirmed_here: here, confirmed_there: there }
-                    }
-                    Some((Phase::Connected, _)) => Status::Connected,
-                    // Dialed again in the background: it stays where it is.
-                    None if paired.is_some() => Status::Paired,
-                    None if st.dialing.contains_key(&id) => Status::Connecting,
-                    None => Status::Found,
-                };
-                Computer {
-                    id,
-                    name,
-                    addresses: found.map(|f| f.addrs.clone()).unwrap_or_default(),
-                    status,
-                    drive: st.mounts.get(&id).map(|m| m.state.clone()),
-                    wake: match (paired, st.waking.get(&id).map(Instant::elapsed)) {
-                        (None, _) => Wake::Unknown,
-                        (Some(_), Some(t)) if t < WAKING_FOR => Wake::Waking,
-                        (Some(_), Some(t)) if t < WAKING_FOR + NO_ANSWER_SHOWN => Wake::NoAnswer,
-                        (Some(p), _) if p.macs.is_empty() => Wake::Unknown,
-                        (Some(p), _) if !here(&p.addrs) => Wake::Away,
-                        (Some(_), _) => Wake::Ready,
-                    },
-                    link: session.filter(|s| s.phase == Phase::Connected).and_then(|s| match s.route {
-                        Route::Lan(_) => Some(Link::Local),
-                        Route::Internet => {
-                            let peer = paired.and_then(|p| p.internet.as_ref()).and_then(peer_of)?;
-                            internet.as_ref()?.path(&peer.key).map(Link::of)
+        let mut computers: Vec<Computer> =
+            ids.into_iter()
+                .map(|id| {
+                    let session = st.sessions.get(&id);
+                    let found = st.found.get(&id);
+                    let paired = st.paired.get(&id);
+                    let name = session
+                        .map(|s| s.name.clone())
+                        .or_else(|| paired.map(|p| p.name.clone()))
+                        .or_else(|| found.map(|f| f.name.clone()))
+                        .unwrap_or_else(|| id.short());
+                    let status = match session.map(|s| (s.phase, s.code)) {
+                        Some((Phase::Pairing { here, there }, code)) => {
+                            Status::Pairing { code, confirmed_here: here, confirmed_there: there }
                         }
-                    }),
-                }
-            })
-            .collect();
+                        Some((Phase::Connected, _)) => Status::Connected,
+                        // Dialed again in the background: it stays where it is.
+                        None if paired.is_some() => Status::Paired,
+                        None if st.dialing.contains_key(&id) => Status::Connecting,
+                        None => Status::Found,
+                    };
+                    Computer {
+                        id,
+                        name,
+                        addresses: found.map(|f| f.addrs.clone()).unwrap_or_default(),
+                        status,
+                        drive: st.mounts.get(&id).map(|m| m.state.clone()),
+                        wake: match (paired, st.waking.get(&id).map(Instant::elapsed)) {
+                            (None, _) => Wake::Unknown,
+                            (Some(_), Some(t)) if t < WAKING_FOR => Wake::Waking,
+                            (Some(_), Some(t)) if t < WAKING_FOR + NO_ANSWER_SHOWN => Wake::NoAnswer,
+                            (Some(p), _) if p.macs.is_empty() => Wake::Unknown,
+                            (Some(p), _) if !here(&p.addrs) => Wake::Away,
+                            (Some(_), _) => Wake::Ready,
+                        },
+                        link: session.filter(|s| s.phase == Phase::Connected).and_then(|s| match s.route {
+                            Route::Lan(_) => Some(Link::Local),
+                            Route::Internet => {
+                                let peer = paired.and_then(|p| p.internet.as_ref()).and_then(peer_of)?;
+                                internet.as_ref()?.path(&peer.key).map(Link::of)
+                            }
+                        }),
+                        version: st.versions.get(&id).cloned().or_else(|| {
+                            found.and_then(|f| f.protocol).map(|protocol| PeerVersion { protocol, app: None })
+                        }),
+                        update: st.updates.get(&id).cloned().unwrap_or_default(),
+                    }
+                })
+                .collect();
         computers.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
         Snapshot {
             me: Me {
@@ -695,6 +766,28 @@ impl Node {
     /// network and its network adapter is set to wake on them.
     pub fn wake(&self, id: DeviceId) -> Result<()> {
         self.0.wake(id)
+    }
+
+    /// Asks paired computer `id` to update itself to the newest Otherdesk
+    /// release, even when it runs a version this one can't otherwise talk
+    /// to. Its Otherdesk service is asked first, which updates it with
+    /// nobody there; else its Otherdesk, where Windows asks the person
+    /// there to let setup make changes. Waits for its answer (seconds: it
+    /// asks GitHub first); [`Computer::update`] follows along meanwhile.
+    pub fn update_remote(&self, id: DeviceId) -> Result<UpdateReply> {
+        if !self.0.state().paired.contains(&id) {
+            return Err(Error::NotFound);
+        }
+        self.0.state().updates.insert(id, RemoteUpdate::Asking);
+        self.0.changed();
+        let answer = ask_update(&self.0, id);
+        let shown = match &answer {
+            Ok(reply) => RemoteUpdate::Answered(reply.clone()),
+            Err(e) => RemoteUpdate::Failed(e.to_string()),
+        };
+        self.0.state().updates.insert(id, shown);
+        self.0.changed();
+        answer
     }
 
     pub fn shutdown(&self) {
@@ -1076,8 +1169,8 @@ fn on_found(inner: &Arc<Inner>, found: Found) {
     let dial_now = {
         let mut st = inner.state();
         match found {
-            Found::Up { id, name, addrs, fullname } => {
-                st.found.insert(id, FoundComputer { name, addrs, fullname });
+            Found::Up { id, name, addrs, fullname, protocol } => {
+                st.found.insert(id, FoundComputer { name, addrs, fullname, protocol });
                 st.to_redial(online).into_iter().find(|(redial, _)| *redial == id)
             }
             Found::Down { fullname } => {
@@ -1174,10 +1267,23 @@ fn run_connection(
     let trusted_here = inner.state().paired.contains(&remote);
     write_message(&mut ch.writer, &hello(inner, trusted_here))?;
     let (name, trusted_there, port) = match read_message(&mut ch.reader)? {
-        // The screen host only shows the screen.
-        msg if inner.screen_host && !matches!(msg, Message::Watch { .. }) => return Err(Error::Protocol),
-        Message::Hello { version, name, trusted, port } if version == PROTOCOL_VERSION => (name, trusted, port),
-        Message::Hello { version, .. } => return Err(Error::Version(version)),
+        // The screen host only shows the screen, and updates Otherdesk.
+        msg if inner.screen_host && !matches!(msg, Message::Watch { .. } | Message::Update) => {
+            return Err(Error::Protocol);
+        }
+        Message::Hello { version, name, trusted, port, app } => {
+            record_version(inner, remote, version, app);
+            if version != PROTOCOL_VERSION {
+                return Err(Error::Version(version));
+            }
+            (name, trusted, port)
+        }
+        // A paired computer asking this one to update, whatever version
+        // either runs.
+        Message::Update if !dialed => {
+            serve_update(inner, remote, ch);
+            return Ok(());
+        }
         // A paired computer pasting files we offered.
         Message::Fetch { offer, index, offset } if !dialed => {
             serve_file(inner, remote, ch, offer, index, offset);
@@ -1387,13 +1493,128 @@ fn read_loop(
             | Message::OpenDrives
             | Message::DrivesStart
             | Message::DrivesError(_)
-            | Message::Thumbnails(_) => {}
+            | Message::Thumbnails(_)
+            | Message::Update
+            | Message::Updating(_) => {}
         }
     }
 }
 
 pub(crate) fn hello(inner: &Inner, trusted: bool) -> Message {
-    Message::Hello { version: PROTOCOL_VERSION, name: inner.me.name.clone(), trusted, port: inner.port }
+    Message::Hello {
+        version: PROTOCOL_VERSION,
+        name: inner.me.name.clone(),
+        trusted,
+        port: inner.port,
+        app: Some(crate::VERSION.to_owned()),
+    }
+}
+
+/// Keeps which Otherdesk `id` runs, as its `Hello` said.
+fn record_version(inner: &Inner, id: DeviceId, protocol: u16, app: Option<String>) {
+    let version = PeerVersion { protocol, app };
+    let changed = {
+        let mut st = inner.state();
+        // Back on the version it was asked to update to.
+        let arrived = matches!(
+            st.updates.get(&id),
+            Some(RemoteUpdate::Answered(UpdateReply::Started { to, .. })) if version.app.as_ref() == Some(to)
+        );
+        if arrived {
+            st.updates.remove(&id);
+        }
+        st.versions.insert(id, version.clone()).as_ref() != Some(&version) || arrived
+    };
+    if changed {
+        inner.changed();
+    }
+}
+
+/// Every way to reach paired computer `id`, best first: how it is
+/// connected, then where it listens on the local network, then the
+/// internet.
+fn routes_to(inner: &Inner, id: DeviceId) -> Vec<Route> {
+    let st = inner.state();
+    let mut routes = Vec::new();
+    if let Some(s) = st.sessions.get(&id).filter(|s| s.phase == Phase::Connected) {
+        routes.push(s.route);
+    }
+    let saved = st.paired.get(&id).map(|p| p.addrs.clone()).unwrap_or_default();
+    for addr in st.addrs_of(&id).into_iter().chain(saved) {
+        if !routes.contains(&Route::Lan(addr)) {
+            routes.push(Route::Lan(addr));
+        }
+    }
+    if inner.reachable_online(&st, &id) && !routes.contains(&Route::Internet) {
+        routes.push(Route::Internet);
+    }
+    routes
+}
+
+/// [`Node::update_remote`]: its service (screen host), then its Otherdesk,
+/// on each way to reach it, until one answers.
+fn ask_update(inner: &Arc<Inner>, id: DeviceId) -> Result<UpdateReply> {
+    let routes = routes_to(inner, id);
+    let mut refused = None;
+    let mut failed = Error::NotFound;
+    for route in routes {
+        for target in [Target::Screen, Target::Main] {
+            match ask_update_at(inner, id, route, target) {
+                // The service may not update (a copy setup didn't
+                // install, say) where the app would: ask it too.
+                Ok(reply @ UpdateReply::Refused(_)) if target == Target::Screen => refused = Some(reply),
+                Ok(reply) => return Ok(reply),
+                Err(e) => failed = e,
+            }
+        }
+        if let Some(reply) = refused.take() {
+            return Ok(reply);
+        }
+    }
+    Err(failed)
+}
+
+/// Asks `id` to update over one connection, to its Otherdesk or its
+/// screen host.
+fn ask_update_at(inner: &Arc<Inner>, id: DeviceId, route: Route, target: Target) -> Result<UpdateReply> {
+    let tcp = inner.open(id, route, target, CONNECT_TIMEOUT)?;
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let mut ch = secure::connect(tcp, &inner.me)?;
+    if ch.remote != id {
+        return Err(Error::Handshake("a different computer answered"));
+    }
+    write_message(&mut ch.writer, &Message::Update)?;
+    // Any version's: telling them apart is the point.
+    match read_message(&mut ch.reader)? {
+        Message::Hello { version, app, .. } => record_version(inner, id, version, app),
+        _ => return Err(Error::Protocol),
+    }
+    ch.reader.tcp().set_read_timeout(Some(UPDATE_TIMEOUT))?;
+    match read_message(&mut ch.reader) {
+        Ok(Message::Updating(reply)) => Ok(reply),
+        Ok(_) => Err(Error::Protocol),
+        // It hung up on a request it doesn't know.
+        Err(e) if e.is_disconnect() => Err(Error::TooOldToUpdate),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Answers a paired computer asking this one to update, on the connection
+/// it opened for that, then closes it.
+fn serve_update(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel) {
+    let name = inner.state().paired.get(&remote).map(|p| p.name.clone());
+    let reply = match (name, &inner.updater) {
+        (None, _) => UpdateReply::Refused("this computer isn't paired with that one".into()),
+        (Some(_), None) => UpdateReply::Refused("this Otherdesk doesn't update itself".into()),
+        (Some(name), Some(updater)) => {
+            eprintln!("otherdesk: {name} asked for the newest Otherdesk");
+            updater(&name)
+        }
+    };
+    let _ = write_message(&mut ch.writer, &Message::Updating(reply));
+    let _ = ch.writer.flush();
+    ch.writer.shutdown();
 }
 
 /// Sends one file a paired computer is pasting, on the connection it opened
@@ -1545,6 +1766,7 @@ pub(crate) mod tests {
             screens: None,
             desktops: None,
             mounter: None,
+            updater: None,
         };
         Node::start(config, |_| {}).unwrap()
     }
@@ -2010,6 +2232,145 @@ pub(crate) mod tests {
             assert!(secure::connect(tcp, &b.0.me).is_err());
         }
         assert_eq!(status_of(&a, b.id()), None);
+    }
+
+    fn node_that_updates(home: &std::path::Path, name: &str, reply: UpdateReply) -> (Node, Arc<Mutex<Vec<String>>>) {
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let heard = asked.clone();
+        let config = NodeConfig {
+            name: name.into(),
+            home: home.to_owned(),
+            port: Some(0),
+            discovery: false,
+            local_only: true,
+            clipboard: None,
+            screens: None,
+            desktops: None,
+            mounter: None,
+            updater: Some(Arc::new(move |who: &str| {
+                lock(&heard).push(who.to_owned());
+                reply.clone()
+            })),
+        };
+        (Node::start(config, |_| {}).unwrap(), asked)
+    }
+
+    fn computer(n: &Node, other: DeviceId) -> Computer {
+        n.snapshot().computers.into_iter().find(|c| c.id == other).unwrap()
+    }
+
+    #[test]
+    fn a_paired_computer_can_be_asked_to_update() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let started = UpdateReply::Started { from: "0.1.0".into(), to: "0.2.0".into() };
+        let (b, asked) = node_that_updates(hb.path(), "desk-b", started.clone());
+        pair(&a, &b);
+        // Each knows which Otherdesk the other runs.
+        let version = PeerVersion { protocol: PROTOCOL_VERSION, app: Some(crate::VERSION.into()) };
+        assert_eq!(computer(&a, b.id()).version, Some(version.clone()));
+        assert_eq!(computer(&b, a.id()).version, Some(version));
+
+        assert_eq!(a.update_remote(b.id()).unwrap(), started);
+        assert_eq!(*lock(&asked), ["desk-a"]);
+        assert_eq!(computer(&a, b.id()).update, RemoteUpdate::Answered(started));
+
+        // A computer without an updater says so.
+        assert!(matches!(b.update_remote(a.id()).unwrap(), UpdateReply::Refused(_)));
+        // Only paired computers can be asked.
+        assert!(matches!(a.update_remote(DeviceId([7; 32])), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn a_computer_that_forgot_this_one_refuses_to_update() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let (b, asked) = node_that_updates(hb.path(), "desk-b", UpdateReply::UpToDate { version: "0.2.0".into() });
+        {
+            let mut st = a.0.state();
+            st.paired.insert(b.id(), "desk-b".into()).unwrap();
+            st.paired.remember_addr(&b.id(), addr(&b)).unwrap();
+        }
+        assert!(matches!(a.update_remote(b.id()).unwrap(), UpdateReply::Refused(_)));
+        assert!(lock(&asked).is_empty());
+    }
+
+    /// The point of it all: a computer on another protocol, which can't
+    /// connect, still answers.
+    #[test]
+    fn a_computer_on_another_version_can_still_be_asked_to_update() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        let b_id = b.id;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b_addr = listener.local_addr().unwrap();
+        {
+            let mut st = a.0.state();
+            st.paired.insert(b_id, "desk-b".into()).unwrap();
+            st.paired.remember_addr(&b_id, b_addr).unwrap();
+        }
+        let newer = PROTOCOL_VERSION + 1;
+        let other_version = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ch = secure::accept(tcp, &b).unwrap();
+            let hello = Message::Hello {
+                version: newer,
+                name: "desk-b".into(),
+                trusted: true,
+                port: 1,
+                app: Some("9.0.0".into()),
+            };
+            write_message(&mut ch.writer, &hello).unwrap();
+            assert_eq!(read_message(&mut ch.reader).unwrap(), Message::Update);
+            let reply = UpdateReply::UpToDate { version: "9.0.0".into() };
+            write_message(&mut ch.writer, &Message::Updating(reply)).unwrap();
+        });
+        let reply = a.update_remote(b_id).unwrap();
+        other_version.join().unwrap();
+        assert_eq!(reply, UpdateReply::UpToDate { version: "9.0.0".into() });
+        let b = computer(&a, b_id);
+        let version = b.version.unwrap();
+        assert_eq!((version.protocol, version.app.as_deref(), version.compatible()), (newer, Some("9.0.0"), false));
+        assert_eq!(b.update, RemoteUpdate::Answered(reply));
+    }
+
+    #[test]
+    fn an_otherdesk_older_than_updates_says_so() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        let b_id = b.id;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        {
+            let mut st = a.0.state();
+            st.paired.insert(b_id, "desk-b".into()).unwrap();
+            st.paired.remember_addr(&b_id, listener.local_addr().unwrap()).unwrap();
+        }
+        // An old one says hello, can't read `Update` and hangs up.
+        let old = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ch = secure::accept(tcp, &b).unwrap();
+            let hello = Message::Hello { version: 14, name: "desk-b".into(), trusted: true, port: 1, app: None };
+            write_message(&mut ch.writer, &hello).unwrap();
+            let _ = read_message(&mut ch.reader);
+        });
+        assert!(matches!(a.update_remote(b_id), Err(Error::TooOldToUpdate)));
+        old.join().unwrap();
+        assert_eq!(computer(&a, b_id).version, Some(PeerVersion { protocol: 14, app: None }));
+    }
+
+    #[test]
+    fn coming_back_on_the_new_version_ends_the_update() {
+        let home = tempfile::tempdir().unwrap();
+        let a = node(home.path(), "desk-a");
+        let b = DeviceId([9; 32]);
+        let started = UpdateReply::Started { from: "0.1.0".into(), to: "0.2.0".into() };
+        a.0.state().updates.insert(b, RemoteUpdate::Answered(started.clone()));
+        record_version(&a.0, b, 14, Some("0.1.0".into()));
+        assert_eq!(a.0.state().updates.get(&b), Some(&RemoteUpdate::Answered(started)));
+        record_version(&a.0, b, PROTOCOL_VERSION, Some("0.2.0".into()));
+        assert_eq!(a.0.state().updates.get(&b), None);
     }
 
     #[test]

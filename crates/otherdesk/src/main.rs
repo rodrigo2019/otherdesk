@@ -11,9 +11,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
-    Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Link, Node, NodeConfig, Settings, Status,
-    StreamQuality, StreamSettings, VideoCodec, Wake, computer_name, default_home, human_bytes, service, system_screens,
-    wake_paired,
+    Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Link, Node, NodeConfig, RemoteUpdate, Settings,
+    Status, StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake, computer_name, default_home, human_bytes,
+    service, system_screens, wake_paired,
 };
 
 #[derive(Parser)]
@@ -104,6 +104,8 @@ commands:
   drives on|off      let paired computers open this one's files (all of them)
   open N             open computer N's files in Explorer
   wake N             wake computer N up (Wake-on-LAN)
+  update N           have computer N update to the newest Otherdesk, even one on
+                     another version that can't connect
   quality Q          how other screens stream here: best (wired LAN), balanced, saver or lossless
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
@@ -164,6 +166,7 @@ fn service_command(action: ServiceAction) -> Result<()> {
 /// Shows this computer's screen to paired computers until stopped (the
 /// service ends it).
 fn screen_host(home: PathBuf, port: Option<u16>) -> Result<()> {
+    let for_updates = home.clone();
     let config = NodeConfig {
         name: computer_name(),
         home: home.clone(),
@@ -174,9 +177,14 @@ fn screen_host(home: PathBuf, port: Option<u16>) -> Result<()> {
         screens: Some(system_screens().context("this computer's screen can't be shared")?),
         desktops: None,
         mounter: None,
+        // A paired computer asking for the newest Otherdesk: as SYSTEM,
+        // setup runs with nobody there to let it.
+        updater: Some(Arc::new(move |who: &str| reply(otherdesk_update::unattended::update(&for_updates), who))),
     };
     let node = Node::start_screen_host(config).context("could not start the screen host")?;
     eprintln!("screen host for {} listening on port {}", home.display(), node.port());
+    // Setup closed the person's Otherdesk to update it: it comes back.
+    otherdesk_update::unattended::relaunch_app_if_asked();
     loop {
         std::thread::park();
     }
@@ -266,6 +274,17 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 _ => Err(anyhow::anyhow!("expected `drives on` or `drives off`")),
             },
             (Some("open"), Some(n)) => pick(&node, n).and_then(|id| Ok(node.show_drive(id)?)),
+            (Some("update"), Some(n)) => pick(&node, n).and_then(|id| {
+                println!("asking it to update…");
+                match node.update_remote(id)? {
+                    UpdateReply::Started { from, to } => {
+                        println!("updating from {from} to {to}: it comes back in a minute or two")
+                    }
+                    UpdateReply::UpToDate { version } => println!("it already runs the newest Otherdesk, {version}"),
+                    UpdateReply::Refused(why) => println!("it won't update: {why}"),
+                }
+                Ok(())
+            }),
             (Some("wake"), Some(n)) => pick(&node, n).and_then(|id| {
                 let away = node.snapshot().computers.iter().any(|c| c.id == id && c.wake == Wake::Away);
                 node.wake(id)?;
@@ -446,6 +465,17 @@ fn pick(node: &Node, n: &str) -> Result<DeviceId> {
     }
 }
 
+/// What a computer asked to update answers, from what updating said.
+fn reply(updated: Result<Option<otherdesk_update::Release>, otherdesk_update::Error>, who: &str) -> UpdateReply {
+    let reply = match updated {
+        Ok(Some(release)) => UpdateReply::Started { from: otherdesk_core::VERSION.into(), to: release.version },
+        Ok(None) => UpdateReply::UpToDate { version: otherdesk_core::VERSION.into() },
+        Err(e) => UpdateReply::Refused(e.to_string()),
+    };
+    eprintln!("{who} asked for the newest Otherdesk: {reply:?}");
+    reply
+}
+
 /// Why packets sent from away may not wake a computer.
 const AWAY: &str = "this computer isn't on its network, though: the packets that wake a computer \
                     reach it only from there, not over the internet";
@@ -478,6 +508,14 @@ fn describe(c: &Computer) -> String {
                 Some(DriveState::Failed(why)) => format!("{connected}, its files can't be shown: {why}"),
             }
         }
+        Status::Paired if c.version.as_ref().is_some_and(|v| !v.compatible()) => {
+            let runs = c.version.as_ref().and_then(|v| v.app.clone()).unwrap_or_else(|| "another version".into());
+            format!(
+                "paired, runs Otherdesk {runs} and this is {}: they can't connect (`update N` updates it){}",
+                otherdesk_core::VERSION,
+                update_words(&c.update)
+            )
+        }
         Status::Paired => match c.wake {
             Wake::Ready => "paired, not connected (`wake N` wakes it)".into(),
             Wake::Away => "paired, not connected (it can be woken up only from its own network)".into(),
@@ -485,6 +523,21 @@ fn describe(c: &Computer) -> String {
             Wake::NoAnswer => "paired, not connected, didn't wake up (`wake N` tries again)".into(),
             Wake::Unknown => "paired, not connected".into(),
         },
+    }
+}
+
+/// How asking it to update went, after a comma, if it was asked.
+fn update_words(update: &RemoteUpdate) -> String {
+    match update {
+        RemoteUpdate::Idle => String::new(),
+        RemoteUpdate::Asking => ", asking it to update…".into(),
+        RemoteUpdate::Answered(UpdateReply::Started { to, .. }) => format!(", updating to {to}…"),
+        RemoteUpdate::Answered(UpdateReply::UpToDate { version }) => {
+            format!(", it already runs the newest ({version})")
+        }
+        RemoteUpdate::Answered(UpdateReply::Refused(why)) | RemoteUpdate::Failed(why) => {
+            format!(", couldn't update it: {why}")
+        }
     }
 }
 

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 otherdesk-core.workspace = true
+otherdesk-update.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 
