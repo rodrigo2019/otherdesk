@@ -9,6 +9,10 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Fixed
+
+- `scripts/release.ps1` works on an ARM64 computer without clang on PATH: it finds Visual Studio's clang before its tests, as `scripts/installer.ps1` does for the ARM64 setup (both now share `scripts/clang.ps1`).
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
