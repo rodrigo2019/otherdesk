@@ -11,6 +11,7 @@ pub mod discovery;
 mod drives;
 mod files;
 pub mod identity;
+mod internet;
 pub mod node;
 mod screen;
 pub mod secure;
@@ -23,7 +24,9 @@ use std::path::PathBuf;
 pub use clipboard::{Copied, human_bytes};
 pub use drives::DriveState;
 pub use identity::{DeviceId, computer_name, default_home};
-pub use node::{ClipboardActivity, Computer, DesktopView, Event, Me, Node, NodeConfig, Snapshot, Status};
+pub use node::{
+    ClipboardActivity, Computer, DesktopView, Event, InternetStatus, Me, Node, NodeConfig, Snapshot, Status,
+};
 pub use otherdesk_platform::{DesktopId, service, system_screens};
 pub use otherdesk_proto::{StreamQuality, VideoCodec};
 pub use secure::PairingCode;

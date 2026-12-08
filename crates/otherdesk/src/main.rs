@@ -11,8 +11,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
-    Computer, DesktopId, DeviceId, DriveState, Event, Node, NodeConfig, Settings, Status, StreamQuality,
-    StreamSettings, VideoCodec, computer_name, default_home, human_bytes, service, system_screens, wake_paired,
+    Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Node, NodeConfig, Settings, Status,
+    StreamQuality, StreamSettings, VideoCodec, computer_name, default_home, human_bytes, service, system_screens,
+    wake_paired,
 };
 
 #[derive(Parser)]
@@ -107,6 +108,8 @@ commands:
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
   resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
+  internet URL|n0|off  reach paired computers over the internet through the relay at URL
+                     (https://relay.example.com), number 0's public test servers, or not
   settings           show the settings
   quit";
 
@@ -298,6 +301,15 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
             (Some("limit"), Some(size)) => parse_size(size)
                 .and_then(|max| Ok(node.set_settings(Settings { max_files_bytes: max, ..node.settings() })?))
                 .map(|()| settings(&node)),
+            (Some("internet"), Some(server)) => {
+                let internet = match server {
+                    "off" => None,
+                    server => Some(server.to_owned()),
+                };
+                node.set_settings(Settings { internet, ..node.settings() })
+                    .map(|()| settings(&node))
+                    .map_err(Into::into)
+            }
             (Some("settings"), _) => {
                 settings(&node);
                 Ok(())
@@ -334,6 +346,13 @@ fn settings(node: &Node) {
     };
     let resolution = if s.stream.match_resolution { "match" } else { "keep" };
     println!("streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}", s.stream.in_flight);
+    let server = s.internet.as_deref().unwrap_or("off");
+    match node.snapshot().me.internet {
+        InternetStatus::Off => println!("internet: off (local network only)"),
+        InternetStatus::Connecting => println!("internet: {server}, connecting to the relay…"),
+        InternetStatus::Online => println!("internet: {server}, reachable by paired computers"),
+        InternetStatus::Failed(why) => println!("internet: {server}, not working: {why}"),
+    }
 }
 
 /// `stream` with one of `quality`, `delay`, `codec` or `resolution` changed.
@@ -433,6 +452,7 @@ fn describe(c: &Computer) -> String {
                 (true, true) => "",
             }
         ),
+        Status::Connected if c.over_internet && c.drive.is_none() => "paired, connected over the internet".into(),
         Status::Connected => match &c.drive {
             None => "paired, connected".into(),
             Some(DriveState::Opening) => "paired, connected, adding its files to Explorer…".into(),

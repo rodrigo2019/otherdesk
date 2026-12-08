@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -20,7 +20,8 @@ use otherdesk_proto::{
 };
 
 use crate::identity::DeviceId;
-use crate::node::{CONNECT_TIMEOUT, DesktopView, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, Inner, Phase, spawn};
+use crate::internet::Target;
+use crate::node::{CONNECT_TIMEOUT, DesktopView, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, Inner, Phase, Route, spawn};
 use crate::secure::{self, Channel};
 use crate::settings::StreamSettings;
 
@@ -532,25 +533,34 @@ fn watch(
     stopping: &AtomicBool,
 ) -> std::result::Result<(), String> {
     let screens = inner.screens.clone().ok_or("this computer can't show screens")?;
-    let (connected_at, known) = {
+    let online = inner.internet().is_some();
+    let (connected, known, over_internet) = {
         let st = inner.state();
-        let at = st.sessions.get(&peer).filter(|s| s.phase == Phase::Connected).map(|s| s.listens_on);
-        (at, st.paired.get(&peer).map(|p| p.addrs.clone()).unwrap_or_default())
+        let route = st.sessions.get(&peer).filter(|s| s.phase == Phase::Connected).map(|s| s.route);
+        let paired = st.paired.get(&peer);
+        (
+            route,
+            paired.map(|p| p.addrs.clone()).unwrap_or_default(),
+            online && paired.is_some_and(|p| p.internet.is_some()),
+        )
     };
     // Its screen host first, where there is one: it shows the screen
     // locked and signed out too. Then its Otherdesk, while connected.
-    let host = |at: &SocketAddr| (SocketAddr::new(at.ip(), screen_port()), HOST_TIMEOUT);
-    let tries: Vec<(SocketAddr, Duration)> = match connected_at {
-        Some(at) => vec![host(&at), (at, CONNECT_TIMEOUT)],
-        None => known.iter().map(host).collect(),
+    let tries: Vec<(Route, Target, Duration)> = match connected {
+        Some(route) => vec![(route, Target::Screen, HOST_TIMEOUT), (route, Target::Main, CONNECT_TIMEOUT)],
+        None => known
+            .iter()
+            .map(|at| (Route::Lan(*at), Target::Screen, HOST_TIMEOUT))
+            .chain(over_internet.then_some((Route::Internet, Target::Screen, HOST_TIMEOUT)))
+            .collect(),
     };
     let mut why = format!("{name} isn't connected");
     let mut opened = None;
-    for (addr, timeout) in tries {
+    for (route, target, timeout) in tries {
         if stopping.load(Ordering::SeqCst) {
             return Ok(());
         }
-        match open_stream(inner, peer, name, viewer, closer, addr, timeout, &*screens) {
+        match open_stream(inner, peer, name, viewer, closer, (route, target, timeout), &*screens) {
             Ok(ch) => {
                 opened = Some(ch);
                 break;
@@ -655,7 +665,7 @@ fn watch(
 }
 
 /// Where the screen host listens.
-fn screen_port() -> u16 {
+pub(crate) fn screen_port() -> u16 {
     #[cfg(test)]
     if let Some(port) = tests::SCREEN_PORT_HERE.get() {
         return *port;
@@ -663,22 +673,20 @@ fn screen_port() -> u16 {
     SCREEN_PORT
 }
 
-/// Connects to `addr` and asks for the screen: the connection, once the
-/// stream starts.
-#[allow(clippy::too_many_arguments)]
+/// Connects to `peer` (`to`: how, which listener and how long to wait)
+/// and asks for the screen: the connection, once the stream starts.
 fn open_stream(
     inner: &Arc<Inner>,
     peer: DeviceId,
     name: &str,
     viewer: &dyn Viewer,
     closer: &Mutex<Option<TcpStream>>,
-    addr: SocketAddr,
-    timeout: Duration,
+    to: (Route, Target, Duration),
     screens: &dyn Screens,
 ) -> std::result::Result<Channel, String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
-    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| text(&e))?;
-    tcp.set_nodelay(true).map_err(|e| text(&e))?;
+    let (route, target, timeout) = to;
+    let tcp = inner.open(peer, route, target, timeout).map_err(|e| text(&e))?;
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| text(&e))?;
     tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| text(&e))?;
     *closer.lock().unwrap_or_else(|e| e.into_inner()) = Some(tcp.try_clone().map_err(|e| text(&e))?);

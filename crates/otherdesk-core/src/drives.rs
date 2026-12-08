@@ -172,16 +172,15 @@ impl Waiting {
 
 impl DriveClient {
     pub(crate) fn connect(inner: &Arc<Inner>, peer: DeviceId) -> Result<Arc<DriveClient>, String> {
-        let addr = inner
+        let route = inner
             .state()
             .sessions
             .get(&peer)
             .filter(|s| s.phase == Phase::Connected)
-            .map(|s| s.listens_on)
+            .map(|s| s.route)
             .ok_or("that computer isn't connected")?;
-        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
+        let tcp = inner.open(peer, route, crate::internet::Target::Main, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
         let setup = |tcp: &TcpStream| -> io::Result<()> {
-            tcp.set_nodelay(true)?;
             tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
             tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))
         };

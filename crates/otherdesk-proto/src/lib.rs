@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -122,6 +122,18 @@ pub enum Message {
     /// can wake it up (Wake-on-LAN) once it is asleep or off. Sent once a
     /// paired connection is up.
     Macs(Vec<[u8; 6]>),
+    /// How to reach the sender over the internet: its iroh key (64 hex
+    /// digits) and relay server (`None` when it uses servers that look keys
+    /// up). Sent once a paired connection is up, while its internet is on;
+    /// `None` once turned off.
+    Internet(Option<InternetAddr>),
+}
+
+/// Where a computer can be reached over the internet ([`Message::Internet`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternetAddr {
+    pub key: String,
+    pub relay: Option<String>,
 }
 
 /// How a screen is streamed: a choice of the computer watching.
@@ -852,6 +864,11 @@ mod tests {
             Message::Thumbnails(Some((320, 200))),
             Message::Thumbnails(None),
             Message::Macs(vec![[0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0xff]]),
+            Message::Internet(Some(InternetAddr {
+                key: "ab".repeat(32),
+                relay: Some("https://relay.example.com".into()),
+            })),
+            Message::Internet(None),
             Message::Input(InputEvent::Shortcut(Shortcut::CtrlAltDel)),
         ];
         let mut wire = Vec::new();

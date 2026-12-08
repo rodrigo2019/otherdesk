@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use otherdesk_proto::InternetAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -21,6 +22,9 @@ pub struct PairedComputer {
     /// Its network adapters' hardware addresses, to wake it up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub macs: Vec<[u8; 6]>,
+    /// How to reach it over the internet, as it last told us.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet: Option<InternetAddr>,
 }
 
 /// Addresses kept for each computer.
@@ -61,6 +65,7 @@ impl PairedStore {
             name: String::new(),
             addrs: Vec::new(),
             macs: Vec::new(),
+            internet: None,
         });
         if entry.name == name {
             return Ok(());
@@ -88,6 +93,16 @@ impl PairedStore {
             return Ok(());
         }
         entry.macs = macs;
+        self.save()
+    }
+
+    /// Notes how to reach a paired computer over the internet.
+    pub fn set_internet(&mut self, id: &DeviceId, internet: Option<InternetAddr>) -> Result<()> {
+        let Some(entry) = self.computers.get_mut(&id.to_hex()) else { return Ok(()) };
+        if entry.internet == internet {
+            return Ok(());
+        }
+        entry.internet = internet;
         self.save()
     }
 

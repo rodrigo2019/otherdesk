@@ -22,7 +22,8 @@ param(
 # Inno Setup 6.6 or later (https://jrsoftware.org/isdl.php), and the Rust
 # targets and MSVC build tools of both (`rustup target add
 # x86_64-pc-windows-msvc aarch64-pc-windows-msvc`; Visual Studio's "MSVC
-# x64/x86" and "MSVC ARM64" build tools). The first run downloads WinFsp's
+# x64/x86" and "MSVC ARM64" build tools, and "C++ Clang tools for Windows"
+# for ARM64). The first run downloads WinFsp's
 # installer from its GitHub release into installer\deps and checks it
 # against the SHA-256 pinned below; the same one serves both.
 
@@ -84,6 +85,28 @@ function Get-WinFsp {
     return $msi
 }
 
+# ring (under iroh's TLS) compiles C for ARM64 with clang. Visual Studio's
+# "C++ Clang tools" component has one; put it on PATH when none is there.
+function Add-Clang {
+    if ($null -ne (Get-Command "clang.exe" -ErrorAction SilentlyContinue)) { return }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    $installs = @()
+    if (Test-Path -LiteralPath $vswhere) {
+        $installs = @(& $vswhere -products * -all -property installationPath)
+    }
+    $hostDir = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "ARM64\bin" } else { "x64\bin" }
+    foreach ($install in $installs) {
+        foreach ($dir in @($hostDir, "bin")) {
+            $bin = Join-Path $install "VC\Tools\Llvm\$dir"
+            if (Test-Path -LiteralPath (Join-Path $bin "clang.exe")) {
+                $env:PATH = "$bin;$env:PATH"
+                return
+            }
+        }
+    }
+    throw "clang was not found; the ARM64 build needs it. Add Visual Studio's ""C++ Clang tools for Windows"" component."
+}
+
 # Each setup's Rust target, and the machine its programs' PE header must
 # name (IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64).
 $targets = @{
@@ -106,6 +129,7 @@ $winFsp = if ($NoWinFsp) { $null } else { Get-WinFsp }
 foreach ($arch in $Architecture) {
     $triple = $targets[$arch].Triple
     if (-not $SkipBuild) {
+        if ($arch -eq "arm64") { Add-Clang }
         Push-Location $root
         try {
             Invoke-Native "cargo build ($arch)" {
