@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-pub use otherdesk_proto::{InputEvent, MouseButton};
+pub use otherdesk_proto::{InputEvent, MouseButton, Shortcut};
 
 use crate::Result;
 

@@ -22,7 +22,7 @@ pub use drives::{
     DriveMounter, DriveSource, MountedDrive, disk_space, drive_label, local_drives, set_attributes,
     shown_computers_folder, shows_other_computer, system_drive_mounter,
 };
-pub use input::{Held, InputEvent, InputInjector, InputSink, MouseButton};
+pub use input::{Held, InputEvent, InputInjector, InputSink, MouseButton, Shortcut};
 pub use lossless::{LosslessDecoder, LosslessEncoder};
 pub use screen::{
     Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, Rate, ScreenArea,

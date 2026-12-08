@@ -7,6 +7,7 @@
 
 #![allow(unsafe_code)]
 
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
@@ -15,12 +16,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
     MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNORMAL,
 };
+use windows::core::w;
 
 use super::keymap::scancode_of;
-use crate::input::{Held, InputEvent, InputInjector, MouseButton};
+use crate::input::{Held, InputEvent, InputInjector, MouseButton, Shortcut};
 use crate::screen::ScreenArea;
 use crate::{PlatformError, Result};
 
@@ -43,6 +46,7 @@ impl InputInjector for SendInputInjector {
             return Ok(());
         }
         let sent = match (event, self.area) {
+            (&InputEvent::Shortcut(shortcut), _) => do_shortcut(shortcut),
             (&InputEvent::MouseTo { x, y }, Some((area, desk))) => send(&[across(area, desk, x, y)]),
             _ => inputs(event).and_then(|inputs| send(&inputs)),
         };
@@ -100,8 +104,33 @@ impl Drop for SendInputInjector {
     }
 }
 
+/// Does what a shortcut Windows keeps to itself does: pressed by a
+/// program, Windows ignores it.
+fn do_shortcut(shortcut: Shortcut) -> Result<()> {
+    super::virtual_files::trace_line(format!("shortcut {shortcut:?}"));
+    match shortcut {
+        // SAFETY: a plain call; it locks this session.
+        Shortcut::Lock => {
+            unsafe { LockWorkStation() }.map_err(|e| PlatformError::Os(format!("Windows didn't lock: {}", e.message())))
+        }
+        Shortcut::TaskManager => {
+            // Through the shell, which asks Windows to raise it when it
+            // must, and brings it forward if it is open already.
+            // SAFETY: constant, zero-terminated strings.
+            let done = unsafe { ShellExecuteW(None, w!("open"), w!("taskmgr.exe"), None, None, SW_SHOWNORMAL) };
+            // Above 32 means it started.
+            if done.0 as usize > 32 {
+                Ok(())
+            } else {
+                Err(PlatformError::Os(format!("Task Manager didn't open ({})", done.0 as usize)))
+            }
+        }
+    }
+}
+
 fn inputs(event: &InputEvent) -> Result<Vec<INPUT>> {
     Ok(match event {
+        InputEvent::Shortcut(_) => Vec::new(),
         // Each UTF-16 unit pressed and let go as a character of its own,
         // whatever this computer's keyboard layout.
         InputEvent::Text(text) => text
@@ -114,7 +143,7 @@ fn inputs(event: &InputEvent) -> Result<Vec<INPUT>> {
 
 fn to_input(event: &InputEvent) -> Result<INPUT> {
     Ok(match *event {
-        InputEvent::Text(_) => unreachable!("handled in `inputs`"),
+        InputEvent::Text(_) | InputEvent::Shortcut(_) => unreachable!("handled in `inputs`"),
         // The main screen spans 0 to 65535 both ways in absolute moves,
         // whatever its resolution and scaling.
         InputEvent::MouseTo { x, y } => mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, i32::from(x), i32::from(y), 0),
