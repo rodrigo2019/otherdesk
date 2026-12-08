@@ -12,7 +12,9 @@ mod desktops;
 mod drives;
 mod input;
 mod lossless;
+mod net;
 mod screen;
+pub mod service;
 #[cfg(windows)]
 mod win32;
 
@@ -24,6 +26,7 @@ pub use drives::{
 };
 pub use input::{Held, InputEvent, InputInjector, InputSink, MouseButton, Shortcut};
 pub use lossless::{LosslessDecoder, LosslessEncoder};
+pub use net::mac_addresses;
 pub use screen::{
     Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, Rate, ScreenArea,
     Screens, ThumbnailSink, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12, bgra_to_nv12_pair,

@@ -19,6 +19,11 @@ pub trait InputInjector: Send {
     /// The monitor pointer moves are across from now on (0 to 65535 both
     /// ways); `None` for the main one.
     fn set_area(&mut self, _area: Option<crate::ScreenArea>) {}
+    /// The [`Shortcut`]s it can do here, as this program runs: some need
+    /// more rights than others.
+    fn shortcuts(&self) -> Vec<Shortcut> {
+        Vec::new()
+    }
 }
 
 /// Keys and buttons held down by events so far, so they can all be let go

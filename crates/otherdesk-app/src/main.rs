@@ -48,11 +48,64 @@ struct Ui {
     /// Windows draws Mica only behind the window in front; behind the others
     /// the window paints its own background.
     focused: bool,
+    /// The Otherdesk service, where there can be one; `None` until looked at.
+    service: Option<Service>,
+    /// For work done away from the window, like waiting for Windows to ask
+    /// about the service.
+    handle: Option<AppHandle<Ui>>,
+}
+
+/// The Windows service that shows this computer's lock and sign-in screens
+/// and UAC prompts to paired computers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Service {
+    Missing,
+    Stopped,
+    Running,
+    /// Windows is asking whether to allow installing or removing it.
+    Busy,
+}
+
+impl Service {
+    fn now() -> Option<Service> {
+        cfg!(windows).then(|| match (otherdesk_core::service::installed(), otherdesk_core::service::running()) {
+            (_, true) => Service::Running,
+            (true, false) => Service::Stopped,
+            (false, _) => Service::Missing,
+        })
+    }
 }
 
 impl Ui {
     fn new() -> Self {
-        Ui { node: None, net: None, error: None, logo: logo(), page: Page::Overview, advanced: false, focused: true }
+        Ui {
+            node: None,
+            net: None,
+            error: None,
+            logo: logo(),
+            page: Page::Overview,
+            advanced: false,
+            focused: true,
+            service: None,
+            handle: None,
+        }
+    }
+
+    /// Installs (or updates) the service, or removes it, with `otherdesk.exe`
+    /// next to this app, as administrator: Windows asks first.
+    fn set_service(&mut self, install: bool) {
+        let Some(handle) = self.handle.clone() else { return };
+        self.service = Some(Service::Busy);
+        self.error = None;
+        std::thread::spawn(move || {
+            let result = change_service(install);
+            handle.update(move |s: &mut Ui, _| {
+                s.service = Service::now();
+                if let Err(e) = result {
+                    s.error = Some(e);
+                }
+            });
+        });
     }
 
     fn refresh(&mut self) {
@@ -67,6 +120,30 @@ impl Ui {
         {
             self.error = Some(e.to_string());
         }
+    }
+}
+
+fn change_service(install: bool) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|me| Some(me.parent()?.join(if cfg!(windows) { "otherdesk.exe" } else { "otherdesk" })))
+        .filter(|exe| exe.is_file())
+        .ok_or(
+            "The service is otherdesk.exe, and it isn't next to this app: build it with `cargo build -p otherdesk`.",
+        )?;
+    let args = if install {
+        format!("service install --home \"{}\"", otherdesk_core::default_home().display())
+    } else {
+        "service uninstall".to_owned()
+    };
+    let doing = if install { "install" } else { "remove" };
+    match otherdesk_core::service::run_elevated(&exe, &args) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(format!(
+            "Couldn't {doing} the service. `otherdesk service {}` in a terminal run as administrator says why.",
+            if install { "install" } else { "uninstall" }
+        )),
+        Err(e) => Err(format!("Couldn't {doing} the service: {e}")),
     }
 }
 
@@ -139,6 +216,11 @@ fn main() {
 }
 
 fn start_node(handle: AppHandle<Ui>) {
+    let me = handle.clone();
+    handle.update(move |s: &mut Ui, _| {
+        s.handle = Some(me);
+        s.service = Service::now();
+    });
     let events = handle.clone();
     let notify = move |event: Event| {
         if let Event::PairingRequested { .. } = event {
@@ -235,6 +317,7 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
         id: DeviceId([byte; 32]),
         name: name.into(),
         addresses: if ip.is_empty() { vec![] } else { vec![format!("{ip}:47480").parse().unwrap()] },
+        can_wake: status == Status::Paired,
         status,
         drive: None,
     }
@@ -306,6 +389,7 @@ fn scene_pairing(s: &mut Ui) {
 fn scene_screen(s: &mut Ui) {
     scene_computers(s);
     s.page = Page::Screen;
+    s.service = Some(Service::Missing);
 }
 
 fn scene_screen_advanced(s: &mut Ui) {

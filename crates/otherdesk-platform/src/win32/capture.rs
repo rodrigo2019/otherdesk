@@ -118,6 +118,9 @@ impl DesktopCapture {
         // SAFETY: plain calls into D3D and DXGI with valid out-pointers.
         unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            // Running as SYSTEM, the lock and sign-in screens can be
+            // captured too, from their own desktop.
+            super::session::follow_input_desktop();
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(fail)?;
             let mut all = outputs(&factory);
             let main = all.iter().position(|(_, _, r)| (r.left, r.top) == (0, 0)).unwrap_or(0);
@@ -391,6 +394,9 @@ impl Capture for DesktopCapture {
                 std::thread::sleep(timeout.min(Duration::from_millis(100)));
                 return Ok(false);
             }
+            // The lock screen or a UAC prompt took over, or went: follow
+            // it, if this program may.
+            super::session::follow_input_desktop();
             if self.duplicate().is_err() {
                 self.retry_at = Some(Instant::now() + Duration::from_millis(500));
                 return Ok(false);
@@ -518,6 +524,7 @@ pub(crate) fn thumbnails(most: (u32, u32)) -> Result<Vec<Frame>> {
     // SAFETY: GDI calls on a screen DC we release and DIBs we own.
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        super::session::follow_input_desktop();
         let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| os_error("looking at the monitors", e))?;
         let rects: Vec<RECT> = outputs(&factory).into_iter().map(|(_, _, r)| r).collect();
         let screen = GetDC(None);

@@ -16,6 +16,7 @@ mod screen;
 pub mod secure;
 mod settings;
 mod store;
+mod wake;
 
 use std::path::PathBuf;
 
@@ -23,10 +24,11 @@ pub use clipboard::{Copied, human_bytes};
 pub use drives::DriveState;
 pub use identity::{DeviceId, computer_name, default_home};
 pub use node::{ClipboardActivity, Computer, DesktopView, Event, Me, Node, NodeConfig, Snapshot, Status};
-pub use otherdesk_platform::DesktopId;
+pub use otherdesk_platform::{DesktopId, service, system_screens};
 pub use otherdesk_proto::{StreamQuality, VideoCodec};
 pub use secure::PairingCode;
 pub use settings::{Settings, StreamSettings};
+pub use wake::{format_mac, wake_paired};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -54,4 +56,6 @@ pub enum Error {
     Protocol,
     #[error("that computer isn't on the network right now")]
     NotFound,
+    #[error("that computer hasn't said how to wake it up yet: connect to it once with this version of Otherdesk")]
+    CantWake,
 }

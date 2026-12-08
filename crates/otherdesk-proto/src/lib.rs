@@ -11,10 +11,15 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
+
+/// TCP port of the screen host: the copy a Windows service keeps running on
+/// the computer's console, which shows the screen even locked or with nobody
+/// signed in. It answers only `Watch`; watchers try it first.
+pub const SCREEN_PORT: u16 = 47_481;
 
 /// Largest frame we accept, so a bad peer cannot make us allocate without
 /// bound. Big enough for a full-screen screenshot on the clipboard.
@@ -113,6 +118,10 @@ pub enum Message {
     /// change ([`ScreenUpdate::Thumbnail`]); `None` stops them. Asked for
     /// only while the person looks at the monitors to pick one.
     Thumbnails(Option<(u16, u16)>),
+    /// The sender's network adapters' hardware addresses, so the receiver
+    /// can wake it up (Wake-on-LAN) once it is asleep or off. Sent once a
+    /// paired connection is up.
+    Macs(Vec<[u8; 6]>),
 }
 
 /// How a screen is streamed: a choice of the computer watching.
@@ -409,6 +418,9 @@ pub enum ScreenUpdate {
     /// A small picture of monitor `monitor` (an index into the last
     /// [`ScreenUpdate::Monitors`]), as a PNG file.
     Thumbnail { monitor: u8, png: Vec<u8> },
+    /// The shortcuts the screen's side can do for the watcher (see
+    /// [`InputEvent::Shortcut`]): sent once, before the first picture.
+    Shortcuts(Vec<Shortcut>),
 }
 
 /// One of a computer's monitors.
@@ -474,6 +486,7 @@ const UPDATE_IDLE: u8 = 4;
 const UPDATE_POINTER: u8 = 5;
 const UPDATE_MONITORS: u8 = 6;
 const UPDATE_THUMBNAIL: u8 = 7;
+const UPDATE_SHORTCUTS: u8 = 8;
 
 /// Writes a [`ScreenUpdate`]: a 4-byte length, a kind byte, then for video
 /// a 2-byte width and height, a format byte (the codec, plus 0x80 for full
@@ -519,6 +532,11 @@ pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Resu
         ScreenUpdate::Thumbnail { monitor, png } => {
             head.extend([UPDATE_THUMBNAIL, *monitor]);
             png
+        }
+        ScreenUpdate::Shortcuts(shortcuts) => {
+            head.push(UPDATE_SHORTCUTS);
+            list = shortcuts.iter().map(|s| s.code()).collect::<Vec<u8>>();
+            &list
         }
     };
     let len = head.len() + body.len();
@@ -570,6 +588,10 @@ pub fn read_update<R: Read + ?Sized>(r: &mut R) -> Result<ScreenUpdate, ProtoErr
         }
         Some(UPDATE_THUMBNAIL) if body.len() >= 2 => {
             Ok(ScreenUpdate::Thumbnail { monitor: body[1], png: body.split_off(2) })
+        }
+        // Shortcuts this build doesn't know are left out.
+        Some(UPDATE_SHORTCUTS) => {
+            Ok(ScreenUpdate::Shortcuts(body[1..].iter().filter_map(|&c| Shortcut::from_code(c)).collect()))
         }
         Some(UPDATE_POINTER) if body.len() == 2 => match body[1] {
             0 => Ok(ScreenUpdate::Pointer(None)),
@@ -694,17 +716,22 @@ pub enum Shortcut {
     TaskManager,
     /// Win+L: lock the computer.
     Lock,
+    /// Ctrl+Alt+Del: Windows' security screen (lock, switch user, sign
+    /// out, Task Manager), and how the sign-in screen is reached on
+    /// computers that ask for it.
+    CtrlAltDel,
 }
 
 impl Shortcut {
     /// Every shortcut, in the order they are offered.
-    pub const ALL: [Shortcut; 2] = [Shortcut::TaskManager, Shortcut::Lock];
+    pub const ALL: [Shortcut; 3] = [Shortcut::CtrlAltDel, Shortcut::TaskManager, Shortcut::Lock];
 
     /// What it does, for a button.
     pub fn name(self) -> &'static str {
         match self {
             Shortcut::TaskManager => "Task Manager",
             Shortcut::Lock => "Lock",
+            Shortcut::CtrlAltDel => "Security",
         }
     }
 
@@ -713,7 +740,21 @@ impl Shortcut {
         match self {
             Shortcut::TaskManager => &["Ctrl", "Shift", "Esc"],
             Shortcut::Lock => &["Win", "L"],
+            Shortcut::CtrlAltDel => &["Ctrl", "Alt", "Del"],
         }
+    }
+
+    /// Its number in [`ScreenUpdate::Shortcuts`]; never reused.
+    fn code(self) -> u8 {
+        match self {
+            Shortcut::TaskManager => 1,
+            Shortcut::Lock => 2,
+            Shortcut::CtrlAltDel => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.code() == code)
     }
 }
 
@@ -810,6 +851,8 @@ mod tests {
             Message::DrivesError("off".into()),
             Message::Thumbnails(Some((320, 200))),
             Message::Thumbnails(None),
+            Message::Macs(vec![[0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0xff]]),
+            Message::Input(InputEvent::Shortcut(Shortcut::CtrlAltDel)),
         ];
         let mut wire = Vec::new();
         for m in &messages {
@@ -861,6 +904,8 @@ mod tests {
             ScreenUpdate::Monitors { showing: 0, monitors: vec![] },
             ScreenUpdate::Thumbnail { monitor: 1, png: vec![0x89, b'P', b'N', b'G'] },
             ScreenUpdate::Thumbnail { monitor: 0, png: vec![] },
+            ScreenUpdate::Shortcuts(Shortcut::ALL.to_vec()),
+            ScreenUpdate::Shortcuts(vec![]),
         ];
         let mut wire = Vec::new();
         for u in &updates {

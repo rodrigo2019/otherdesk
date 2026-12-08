@@ -2,10 +2,13 @@
 //! scancodes so this computer's own keyboard layout applies.
 //!
 //! Windows won't let it reach windows of programs running as
-//! administrator, the lock screen or UAC prompts, unless Otherdesk runs
-//! elevated too.
+//! administrator unless Otherdesk runs elevated too, nor the lock and
+//! sign-in screens and UAC prompts unless it runs as SYSTEM: the screen
+//! host the Otherdesk service starts does, and follows Windows onto them.
 
 #![allow(unsafe_code)]
+
+use std::time::Duration;
 
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
@@ -23,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::keymap::scancode_of;
+use super::session;
 use crate::input::{Held, InputEvent, InputInjector, MouseButton, Shortcut};
 use crate::screen::ScreenArea;
 use crate::{PlatformError, Result};
@@ -45,11 +49,20 @@ impl InputInjector for SendInputInjector {
         if !self.held.track(event) {
             return Ok(());
         }
-        let sent = match (event, self.area) {
-            (&InputEvent::Shortcut(shortcut), _) => do_shortcut(shortcut),
-            (&InputEvent::MouseTo { x, y }, Some((area, desk))) => send(&[across(area, desk, x, y)]),
-            _ => inputs(event).and_then(|inputs| send(&inputs)),
-        };
+        if let &InputEvent::Shortcut(shortcut) = event {
+            return do_shortcut(shortcut);
+        }
+        // Input goes to the desktop this thread is on: keep up with the
+        // lock screen and UAC prompts coming and going.
+        session::follow_input_desktop_every(Duration::from_millis(250));
+        let inputs = match (event, self.area) {
+            (&InputEvent::MouseTo { x, y }, Some((area, desk))) => Ok(vec![across(area, desk, x, y)]),
+            _ => inputs(event),
+        }?;
+        let mut sent = send(&inputs);
+        if sent.is_err() && session::follow_input_desktop() {
+            sent = send(&inputs);
+        }
         if let InputEvent::Key { usage, pressed } = event {
             super::virtual_files::trace_line(format!("injected key {usage:#x} pressed {pressed}: {sent:?}"));
         } else if let Err(e) = &sent {
@@ -60,6 +73,20 @@ impl InputInjector for SendInputInjector {
 
     fn set_area(&mut self, area: Option<ScreenArea>) {
         self.area = area.filter(|a| (a.x, a.y) != (0, 0)).map(|a| (a, desktop()));
+    }
+
+    fn shortcuts(&self) -> Vec<Shortcut> {
+        let mut offered = Vec::new();
+        if session::can_press_ctrl_alt_del() {
+            offered.push(Shortcut::CtrlAltDel);
+        }
+        // Task Manager runs as administrator: input from a program that
+        // doesn't can't reach it.
+        if session::is_system() || session::is_elevated() {
+            offered.push(Shortcut::TaskManager);
+        }
+        offered.push(Shortcut::Lock);
+        offered
     }
 }
 
@@ -108,11 +135,20 @@ impl Drop for SendInputInjector {
 /// program, Windows ignores it.
 fn do_shortcut(shortcut: Shortcut) -> Result<()> {
     super::virtual_files::trace_line(format!("shortcut {shortcut:?}"));
-    match shortcut {
+    let lock = || {
         // SAFETY: a plain call; it locks this session.
-        Shortcut::Lock => {
-            unsafe { LockWorkStation() }.map_err(|e| PlatformError::Os(format!("Windows didn't lock: {}", e.message())))
+        unsafe { LockWorkStation() }.map_err(|e| PlatformError::Os(format!("Windows didn't lock: {}", e.message())))
+    };
+    match shortcut {
+        Shortcut::CtrlAltDel => session::press_ctrl_alt_del(),
+        // SYSTEM has no session of its own to lock: the person signed in
+        // locks theirs.
+        Shortcut::Lock if session::is_system() => {
+            session::run_as_user("rundll32.exe user32.dll,LockWorkStation", false).or_else(|_| lock())
         }
+        Shortcut::Lock => lock(),
+        // For the person signed in, not as SYSTEM.
+        Shortcut::TaskManager if session::is_system() => session::run_as_user("taskmgr.exe", true),
         Shortcut::TaskManager => {
             // Through the shell, which asks Windows to raise it when it
             // must, and brings it forward if it is open already.

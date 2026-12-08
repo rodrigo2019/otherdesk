@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use otherdesk_platform::{Clipboard, DesktopEditor, DesktopId, Desktops, DriveMounter, FileSource, Screens};
 use otherdesk_proto::{
-    DEFAULT_PORT, Message, PROTOCOL_VERSION, encode_frame, read_message, write_frame, write_message,
+    DEFAULT_PORT, Message, PROTOCOL_VERSION, SCREEN_PORT, encode_frame, read_message, write_frame, write_message,
 };
 
 use crate::clipboard::{Copied, Polled, SharedClipboard};
@@ -154,6 +154,8 @@ pub struct Computer {
     pub status: Status,
     /// Its drives, shown here, when it lets this computer open them.
     pub drive: Option<DriveState>,
+    /// It told this computer how to wake it up ([`Node::wake`]).
+    pub can_wake: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -196,6 +198,8 @@ pub(crate) struct Inner {
     desktop_editor: Option<Arc<dyn DesktopEditor>>,
     pub(crate) mounter: Option<Arc<dyn DriveMounter>>,
     pub(crate) stopped: AtomicBool,
+    /// This is the screen host ([`Node::start_screen_host`]).
+    screen_host: bool,
 }
 
 pub(crate) struct State {
@@ -247,6 +251,29 @@ impl Node {
     /// Loads (or creates) this computer's identity, starts listening and, if
     /// enabled, discovery. `notify` is called from background threads.
     pub fn start(config: NodeConfig, notify: impl Fn(Event) + Send + Sync + 'static) -> Result<Node> {
+        Self::begin(config, Box::new(notify), false)
+    }
+
+    /// Starts the screen host: the copy of Otherdesk a Windows service
+    /// keeps running as SYSTEM on the computer's own screen, so paired
+    /// computers see and use it locked, on the sign-in screen or on a UAC
+    /// prompt too. It shares `home` (identity, paired computers, settings)
+    /// with the person's Otherdesk, reading it again at each connection;
+    /// listens on [`SCREEN_PORT`] unless `config.port` says otherwise;
+    /// answers only `Watch`; and finds, dials and shares nothing else.
+    pub fn start_screen_host(config: NodeConfig) -> Result<Node> {
+        let config = NodeConfig {
+            port: Some(config.port.unwrap_or(SCREEN_PORT)),
+            discovery: false,
+            clipboard: None,
+            desktops: None,
+            mounter: None,
+            ..config
+        };
+        Self::begin(config, Box::new(|_| {}), true)
+    }
+
+    fn begin(config: NodeConfig, notify: Box<dyn Fn(Event) + Send + Sync>, screen_host: bool) -> Result<Node> {
         let me = Identity::load_or_create(&config.home, config.name)?;
         let paired = PairedStore::load(&config.home)?;
         let settings = Settings::load(&config.home)?;
@@ -273,7 +300,7 @@ impl Node {
                 mounts: HashMap::new(),
                 browsers: Vec::new(),
             }),
-            notify: Box::new(notify),
+            notify,
             next_serial: AtomicU64::new(1),
             discovery: Mutex::new(None),
             clipboard: config.clipboard.map(SharedClipboard::new),
@@ -281,10 +308,14 @@ impl Node {
             screens: config.screens,
             mounter: config.mounter,
             stopped: AtomicBool::new(false),
+            screen_host,
         });
 
         let weak = Arc::downgrade(&inner);
         spawn("otherdesk-listen", move || accept_loop(listener, weak));
+        if screen_host {
+            return Ok(Node(inner));
+        }
         let weak = Arc::downgrade(&inner);
         spawn("otherdesk-upkeep", move || upkeep_loop(weak));
         if inner.clipboard.is_some() {
@@ -350,6 +381,7 @@ impl Node {
                     addresses: found.map(|f| f.addrs.clone()).unwrap_or_default(),
                     status,
                     drive: st.mounts.get(&id).map(|m| m.state.clone()),
+                    can_wake: paired.is_some_and(|p| !p.macs.is_empty()),
                 }
             })
             .collect();
@@ -524,6 +556,13 @@ impl Node {
     }
 
     /// Stops discovery and drops every connection.
+    /// Sends Wake-on-LAN packets to a paired computer that told this one
+    /// its hardware addresses: wakes it if it sleeps (or is off) on this
+    /// network and its network adapter is set to wake on them.
+    pub fn wake(&self, id: DeviceId) -> Result<()> {
+        self.0.wake(id)
+    }
+
     pub fn shutdown(&self) {
         self.0.stopped.store(true, Ordering::SeqCst);
         drop(self.0.discovery.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -542,6 +581,32 @@ impl Inner {
 
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn wake(&self, id: DeviceId) -> Result<()> {
+        let (macs, addrs) = {
+            let st = self.state();
+            let paired = st.paired.get(&id).ok_or(Error::NotFound)?;
+            (paired.macs.clone(), paired.addrs.clone())
+        };
+        if macs.is_empty() {
+            return Err(Error::CantWake);
+        }
+        crate::wake::send(&macs, &addrs)?;
+        Ok(())
+    }
+
+    /// The screen host reads the paired computers and settings the
+    /// person's Otherdesk keeps afresh at each connection.
+    fn reload(&self) {
+        match PairedStore::load(&self.home) {
+            Ok(paired) => self.state().paired = paired,
+            Err(e) => eprintln!("otherdesk: can't read the paired computers: {e}"),
+        }
+        match Settings::load(&self.home) {
+            Ok(settings) => *lock(&self.settings) = settings,
+            Err(e) => eprintln!("otherdesk: can't read the settings: {e}"),
+        }
     }
 
     /// Never called with the state lock held: `notify` may read a snapshot.
@@ -609,8 +674,18 @@ fn complete_pairing(st: &mut State, id: DeviceId) {
     let name = session.name.clone();
     let listens_on = session.listens_on;
     st.last_addr.insert(id, listens_on);
-    if let Err(e) = st.paired.insert(id, name) {
+    if let Err(e) = st.paired.insert(id, name).and_then(|()| st.paired.remember_addr(&id, listens_on)) {
         eprintln!("otherdesk: could not save the paired computer: {e}");
+    }
+}
+
+/// What a paired computer is told once connected: whether it may open
+/// this one's drives, and how to wake this one up.
+fn greet(inner: &Inner, writer: &Mutex<SecureWriter>) {
+    send_on(writer, &Message::Drives(inner.settings().share_drives));
+    let macs = otherdesk_platform::mac_addresses();
+    if !macs.is_empty() {
+        send_on(writer, &Message::Macs(macs));
     }
 }
 
@@ -782,9 +857,14 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
         return Err(Error::Handshake("a different computer answered"));
     }
 
+    if inner.screen_host {
+        inner.reload();
+    }
     let trusted_here = inner.state().paired.contains(&remote);
     write_message(&mut ch.writer, &hello(inner, trusted_here))?;
     let (name, trusted_there, port) = match read_message(&mut ch.reader)? {
+        // The screen host only shows the screen.
+        msg if inner.screen_host && !matches!(msg, Message::Watch { .. }) => return Err(Error::Protocol),
         Message::Hello { version, name, trusted, port } if version == PROTOCOL_VERSION => (name, trusted, port),
         Message::Hello { version, .. } => return Err(Error::Version(version)),
         // A paired computer pasting files we offered.
@@ -832,7 +912,9 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
         }
         let phase = if trusted_here && trusted_there {
             st.last_addr.insert(remote, listens_on);
-            if let Err(e) = st.paired.insert(remote, name.clone()) {
+            if let Err(e) =
+                st.paired.insert(remote, name.clone()).and_then(|()| st.paired.remember_addr(&remote, listens_on))
+            {
                 eprintln!("otherdesk: could not save the paired computer: {e}");
             }
             Phase::Connected
@@ -859,7 +941,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
         (inner.notify)(Event::PairingRequested { id: remote, name });
     }
     if !pairing {
-        send_on(&writer, &Message::Drives(inner.settings().share_drives));
+        greet(inner, &writer);
     }
 
     // Ends on disconnect, timeout, a garbled message, or the other side
@@ -912,11 +994,20 @@ fn read_loop(
                     }
                 };
                 if paired {
-                    send_on(writer, &Message::Drives(inner.settings().share_drives));
+                    greet(inner, writer);
                 }
                 inner.changed();
             }
             Message::Drives(open) => crate::drives::offered(inner, remote, serial, open),
+            Message::Macs(mut macs) => {
+                macs.truncate(8);
+                let mut st = inner.state();
+                if st.sessions.get(&remote).is_some_and(|s| s.serial == serial && s.phase == Phase::Connected)
+                    && let Err(e) = st.paired.set_macs(&remote, macs)
+                {
+                    eprintln!("otherdesk: could not save how to wake a paired computer: {e}");
+                }
+            }
             Message::PairReject => return Ok(()),
             Message::Unpair => {
                 let names = {

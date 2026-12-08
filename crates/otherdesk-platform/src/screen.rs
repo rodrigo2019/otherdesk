@@ -7,7 +7,7 @@ use std::time::Duration;
 pub use otherdesk_proto::{Monitor, PointerShape, VideoCodec, VideoFormat};
 
 use crate::desktops::DesktopId;
-use crate::input::{Held, InputEvent, InputInjector, InputSink};
+use crate::input::{Held, InputEvent, InputInjector, InputSink, Shortcut};
 use crate::{PlatformError, Result};
 
 /// A picture of a screen: 4 bytes per pixel in B, G, R, A order, rows top
@@ -222,6 +222,9 @@ pub trait Viewer: Send + Sync {
     fn set_thumbnails(&self, _ask: Option<ThumbnailSink>) {}
     /// A small, recent picture of monitor `monitor`.
     fn thumbnail(&self, _monitor: usize, _frame: Frame) {}
+    /// The shortcuts the other computer can do, offered as buttons while
+    /// the window sends its input; none hides them.
+    fn shortcuts(&self, _offered: &[Shortcut]) {}
 }
 
 /// Everything screen sharing needs from the OS.
@@ -784,6 +787,7 @@ impl Screens for MemoryScreens {
             input: Mutex::new(None),
             pointer: Mutex::new(None),
             thumbnails: Mutex::default(),
+            shortcuts: Mutex::default(),
         });
         self.lock().viewers.push(v.clone());
         Ok(v)
@@ -808,6 +812,10 @@ impl InputInjector for MemoryInjector {
             self.0.lock().injected.push(event.clone());
         }
         Ok(())
+    }
+
+    fn shortcuts(&self) -> Vec<Shortcut> {
+        vec![Shortcut::Lock]
     }
 }
 
@@ -872,6 +880,7 @@ pub struct MemoryViewer {
     pointer: Mutex<Option<PointerShape>>,
     /// Where it asks for thumbnails, and the ones it got, by monitor.
     thumbnails: Mutex<(Option<ThumbnailSink>, Vec<Option<Frame>>)>,
+    shortcuts: Mutex<Vec<Shortcut>>,
 }
 
 impl MemoryViewer {
@@ -881,6 +890,11 @@ impl MemoryViewer {
 
     pub fn pointer_shape(&self) -> Option<PointerShape> {
         *self.pointer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The shortcuts offered now.
+    pub fn offered_shortcuts(&self) -> Vec<Shortcut> {
+        self.shortcuts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn status_text(&self) -> String {
@@ -934,6 +948,10 @@ impl Viewer for MemoryViewer {
             list.resize(monitor + 1, None);
         }
         list[monitor] = Some(frame);
+    }
+
+    fn shortcuts(&self, offered: &[Shortcut]) {
+        *self.shortcuts.lock().unwrap_or_else(|e| e.into_inner()) = offered.to_vec();
     }
 }
 

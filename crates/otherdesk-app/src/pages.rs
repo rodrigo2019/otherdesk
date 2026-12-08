@@ -6,13 +6,13 @@ use std::net::IpAddr;
 use otherdesk_core::{Computer, DriveState, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec};
 use rune::{Align, El, col, el, icon, row, text};
 
-use crate::Ui;
 use crate::icons;
 use crate::theme::{Palette, ty};
 use crate::widgets::{
     Act, Kind, Presence, act, button, button_with, caption, choice_row, computer_tile, group, heading, item, live_line,
     presence, section, segmented, switch_row, title,
 };
+use crate::{Service, Ui};
 
 type Page = (Option<String>, Vec<El>);
 
@@ -88,6 +88,15 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
     }
 
     let mut actions = row().gap(4.0).center_y();
+    if c.status != Status::Connected && c.can_wake {
+        actions = actions.child(button(
+            p,
+            &format!("wake/{key}"),
+            "Wake up",
+            Kind::Secondary,
+            act(move |s, _| s.with_node(|n| n.wake(id))),
+        ));
+    }
     if let Some(DriveState::Ready(path)) = &c.drive {
         actions = actions.child(button_with(
             p,
@@ -250,10 +259,49 @@ pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     if !net.watched_by.is_empty() {
         rows.push(live_line(p, "screen/watched", &icons::EYE, format!("Seen now by {}", net.watched_by.join(", "))));
     }
+    if let Some(service) = s.service {
+        rows.push(service_row(p, service));
+    }
     sections.push(section("share", None, group(p, "share", rows)));
     sections.push(desktops_section(p, net));
     sections.push(stream_section(s, p, &net.settings.stream));
     (None, sections)
+}
+
+/// The service that lets paired computers see and use this computer
+/// locked, on the sign-in screen and on UAC prompts.
+fn service_row(p: &Palette, service: Service) -> El {
+    let (detail, buttons): (&str, &[(&str, bool, Kind)]) = match service {
+        Service::Missing => (
+            "Let paired computers see and use this computer when it's locked, on the sign-in screen and on administrator prompts too. Windows asks once to allow it.",
+            &[("Install", true, Kind::Secondary)],
+        ),
+        Service::Running => (
+            "Paired computers can unlock this computer, press Ctrl+Alt+Del and answer its administrator prompts. It starts with Windows.",
+            &[("Update", true, Kind::Quiet), ("Remove", false, Kind::Quiet)],
+        ),
+        Service::Stopped => {
+            ("Installed, but not running.", &[("Start", true, Kind::Secondary), ("Remove", false, Kind::Quiet)])
+        }
+        Service::Busy => ("Waiting for Windows…", &[]),
+    };
+    let mut actions = row().gap(4.0).center_y();
+    for &(label, install, kind) in buttons {
+        actions = actions.child(button(
+            p,
+            &format!("service/{}", label.to_lowercase()),
+            label,
+            kind,
+            act(move |s, _| s.set_service(install)),
+        ));
+    }
+    item(
+        "screen/service",
+        None,
+        title(p, "Also on the lock screen and UAC prompts"),
+        Some(text(detail).w_full().wrap().font(ty::CAPTION).color(p.text2)),
+        Some(actions),
+    )
 }
 
 /// Which virtual desktop shows which computer.

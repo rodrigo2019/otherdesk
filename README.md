@@ -113,27 +113,81 @@ window is in front it takes every key, so no shortcut acts here: Alt+Tab,
 the Windows key and the rest all go to the other computer. The way out is
 switching desktops, with `Ctrl+Win+←/→` or a four-finger swipe on the
 touchpad, and leaving lets go of every key and button on the other side.
-Only `Win+L` and `Ctrl+Alt+Del` are kept by Windows for itself. The pointer over the picture is
+Only `Win+L`, `Ctrl+Shift+Esc` and `Ctrl+Alt+Del` are kept by Windows for
+itself: the tab at the top of the window has a button for each (see below).
+The pointer over the picture is
 your own, with the shape the other computer's has (arrow, text, hand,
 resize…), so it moves without the video's delay; the real one is left out
 of the picture while it is where you put it, and shows in it when someone
 moves it over there or a program gives it a shape of its own. Windows
-doesn't let this reach the
-other computer's lock screen, UAC prompts or programs running as
-administrator, unless Otherdesk runs as administrator there.
+doesn't let this reach the other computer's lock screen, UAC prompts or
+programs running as administrator (Task Manager among them) unless the
+Otherdesk service is installed there (see below).
 
 The main monitor of the other computer shows first. When it has more than
 one, a small tab sits at the top middle of the window: point at it and it
 opens into a button for each monitor (its number and size, a star on the
 main one); click one to see it instead. The pointer and clicks then land on
-that monitor.
+that monitor. The same tab, shown whenever your mouse and keyboard
+work the other computer, has a button for each shortcut Windows keeps here:
+Lock (`Win+L`), Task Manager (`Ctrl+Shift+Esc`) and, with the service,
+Security (`Ctrl+Alt+Del`).
 
 Each computer decides whether paired computers may see its screen (the switch
 at the top of the Screen section; CLI: `screen on|off`) and shows who is
-watching. Nothing can be seen while the other computer is locked or showing a
-UAC prompt: the window says so. CLI: `desktops` lists the desktops,
+watching. CLI: `desktops` lists the desktops,
 `desktop new 1` makes one for computer 1, `desktop 2 1` makes desktop 2 show
 computer 1, `desktop 2 none` undoes it and `desktop 2 remove` removes it.
+
+### Locked, signing in, UAC prompts: the service
+
+Windows keeps the lock and sign-in screens, UAC prompts and programs run as
+administrator away from ordinary programs. To reach them, install the
+Otherdesk service on the computer whose screen is shown: **Install** under
+"Also on the lock screen and UAC prompts" in the Screen section, or, in a
+terminal run as administrator:
+
+```powershell
+otherdesk service install
+```
+
+Windows asks once. The service starts with Windows and keeps a *screen host*
+running as SYSTEM on the computer's own screen (port 47481, opened in the
+firewall), which follows it onto the lock screen and UAC prompts; the
+other computer uses it whenever it answers, and the app otherwise. With it:
+
+- the screen shows on the sign-in screen after a restart, before anyone signs in;
+- you can type the password, unlock, and answer UAC prompts;
+- the tab at the top of the window gains **Ctrl+Alt+Del**, and Task Manager
+  opens as administrator and can be used.
+
+`otherdesk service status` says whether it runs; `otherdesk service
+uninstall` removes it. It runs a copy of `otherdesk.exe` in
+`C:\Program Files\Otherdesk`, so install it again after updating
+Otherdesk. What it does is written to `C:\ProgramData\Otherdesk\service.log`
+and `screen-host.log`. Ctrl+Alt+Del needs the "software Ctrl+Alt+Del"
+policy, which installing turns on (and removing turns off again, if it did).
+
+### Waking a computer up
+
+A paired computer that's off or asleep can be woken over the network
+(Wake-on-LAN): **Wake up** next to it under Paired computers, `wake N` in
+`otherdesk run`, or `otherdesk wake NAME`. Opening its desktop also wakes it,
+and shows its screen when it's back. Each computer tells the computers
+paired with it how to wake it (its network cards' addresses) when they
+connect, so it must have connected once with this version first. It must
+also allow it:
+
+- in its BIOS/UEFI, "Wake on LAN" (or "Power on by PCI-E") on;
+- in Device Manager, its network card's Power Management: "Allow this device
+  to wake the computer" and "Only allow a magic packet"; under Advanced,
+  "Wake on Magic Packet" on;
+- for waking from off rather than asleep: Fast Startup off (Control Panel,
+  Power Options, "Choose what the power buttons do");
+- a cable: most Wi-Fi cards can't be woken.
+
+The packets go to the whole local network, so both computers must be on the
+same one.
 
 ### How sharp, how fast
 
@@ -268,7 +322,9 @@ nothing is copied ahead of time.
 - [x] Pick which of the other computer's monitors to see
 - [x] The other computer's files in Explorer, next to This PC, its drives as disks (Windows, with WinFsp)
 - [ ] Adapt video quality to the network
-- [ ] Sound; the lock screen and UAC prompts (needs a service)
+- [x] The lock and sign-in screens, UAC prompts and Ctrl+Alt+Del, with a Windows service
+- [x] Wake a paired computer over the network (Wake-on-LAN)
+- [ ] Sound
 - [ ] Linux and macOS
 
 ## How it is built

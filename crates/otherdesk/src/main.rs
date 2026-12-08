@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -11,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
     Computer, DesktopId, DeviceId, DriveState, Event, Node, NodeConfig, Settings, Status, StreamQuality,
-    StreamSettings, VideoCodec, human_bytes,
+    StreamSettings, VideoCodec, computer_name, default_home, human_bytes, service, system_screens, wake_paired,
 };
 
 #[derive(Parser)]
@@ -40,6 +41,47 @@ enum Command {
         #[arg(long, hide = true)]
         local: bool,
     },
+    /// The Windows service that lets paired computers see and use this one
+    /// locked, on the sign-in screen and on UAC prompts too.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Wake a paired computer up (Wake-on-LAN), by name.
+    Wake {
+        /// Its name, or how it starts.
+        computer: String,
+    },
+    /// What the service runs on the computer's screen, as SYSTEM.
+    #[command(hide = true)]
+    ScreenHost {
+        /// The Otherdesk folder of the person who installed the service.
+        #[arg(long)]
+        home: PathBuf,
+        #[arg(long)]
+        port: Option<u16>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Install it (or update it to this version) and start it; needs an
+    /// administrator's prompt.
+    Install {
+        /// Whose Otherdesk folder it uses (default: yours).
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+    /// Stop and remove it; needs an administrator's prompt.
+    Uninstall,
+    /// Whether it is installed and running.
+    Status,
+    /// What Windows runs.
+    #[command(hide = true)]
+    Run {
+        #[arg(long)]
+        home: PathBuf,
+    },
 }
 
 const HELP: &str = "\
@@ -60,6 +102,7 @@ commands:
   screen on|off      let paired computers see this one's screen
   drives on|off      let paired computers open this one's files (all of them)
   open N             open computer N's files in Explorer
+  wake N             wake computer N up (Wake-on-LAN)
   quality Q          how other screens stream here: best (wired LAN), balanced, saver or lossless
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
@@ -70,6 +113,66 @@ commands:
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Run { port, name, no_clipboard, local } => run(port, name, no_clipboard, local),
+        Command::Service { action } => service_command(action),
+        Command::Wake { computer } => match wake_paired(&default_home(), &computer) {
+            Ok(name) => {
+                println!("sent {name} the packets that wake it up");
+                Ok(())
+            }
+            Err(otherdesk_core::Error::NotFound) => {
+                bail!("no paired computer is called `{computer}` (or more than one starts that way)")
+            }
+            Err(e) => Err(e).with_context(|| format!("can't wake {computer}")),
+        },
+        Command::ScreenHost { home, port } => screen_host(home, port),
+    }
+}
+
+fn service_command(action: ServiceAction) -> Result<()> {
+    match action {
+        ServiceAction::Install { home } => {
+            let home = home.unwrap_or_else(default_home);
+            service::install(&home).context("could not install the service (run it as administrator)")?;
+            println!("installed and started; it uses {}", home.display());
+        }
+        ServiceAction::Uninstall => {
+            service::uninstall().context("could not remove the service (run it as administrator)")?;
+            println!("removed");
+        }
+        ServiceAction::Status => {
+            let state = match (service::installed(), service::running()) {
+                (_, true) => "installed and running",
+                (true, false) => "installed, not running",
+                (false, _) => "not installed",
+            };
+            println!("service: {state}");
+            if let Some(dir) = service::log_dir() {
+                println!("  logs in {}", dir.display());
+            }
+        }
+        ServiceAction::Run { home } => service::run(home)?,
+    }
+    Ok(())
+}
+
+/// Shows this computer's screen to paired computers until stopped (the
+/// service ends it).
+fn screen_host(home: PathBuf, port: Option<u16>) -> Result<()> {
+    let config = NodeConfig {
+        name: computer_name(),
+        home: home.clone(),
+        port,
+        discovery: false,
+        local_only: false,
+        clipboard: None,
+        screens: Some(system_screens().context("this computer's screen can't be shared")?),
+        desktops: None,
+        mounter: None,
+    };
+    let node = Node::start_screen_host(config).context("could not start the screen host")?;
+    eprintln!("screen host for {} listening on port {}", home.display(), node.port());
+    loop {
+        std::thread::park();
     }
 }
 
@@ -157,6 +260,11 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 _ => Err(anyhow::anyhow!("expected `drives on` or `drives off`")),
             },
             (Some("open"), Some(n)) => pick(&node, n).and_then(|id| Ok(node.show_drive(id)?)),
+            (Some("wake"), Some(n)) => pick(&node, n).and_then(|id| {
+                node.wake(id)?;
+                println!("sent the packets that wake it up");
+                Ok(())
+            }),
             (Some(what @ ("quality" | "delay" | "codec" | "resolution")), Some(value)) => {
                 stream_setting(node.settings().stream, what, value).and_then(|stream| {
                     node.set_settings(Settings { stream, ..node.settings() })?;
@@ -331,6 +439,7 @@ fn describe(c: &Computer) -> String {
             Some(DriveState::Ready(path)) => format!("paired, connected, its files in {path}"),
             Some(DriveState::Failed(why)) => format!("paired, connected, its files can't be shown: {why}"),
         },
+        Status::Paired if c.can_wake => "paired, not connected (`wake N` wakes it)".into(),
         Status::Paired => "paired, not connected".into(),
     }
 }

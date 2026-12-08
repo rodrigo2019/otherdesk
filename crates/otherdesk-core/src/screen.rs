@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -15,7 +15,8 @@ use otherdesk_platform::{
     VideoCodec, VideoFormat, VideoOptions, Viewer, enlarge_to_fit, video_size,
 };
 use otherdesk_proto::{
-    Message, PROTOCOL_VERSION, ScreenUpdate, StreamQuality, read_message, read_update, write_message, write_update,
+    Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate, StreamQuality, read_message, read_update, write_message,
+    write_update,
 };
 
 use crate::identity::DeviceId;
@@ -30,6 +31,14 @@ const LINGER: Duration = Duration::from_secs(30);
 const CHECK_EVERY: Duration = Duration::from_millis(250);
 /// Wait before trying again after a stream failed.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long to wait for the screen host to answer: on the local network
+/// it does at once, if it is there.
+const HOST_TIMEOUT: Duration = Duration::from_millis(1200);
+/// How often a computer not connected is sent Wake-on-LAN packets while
+/// its desktop shows.
+const WAKE_EVERY: Duration = Duration::from_secs(60);
+/// How long a computer may take to wake up before it is said not to.
+const WAKING_FOR: Duration = Duration::from_secs(150);
 /// A quiet screen still sends something this often.
 const IDLE_EVERY: Duration = Duration::from_secs(2);
 /// A still picture is encoded again this many times after it stops
@@ -166,6 +175,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
     let from = Arc::new(FromWatcher { keyframe: AtomicBool::new(true), ..Default::default() });
     *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
     let mut injector = screens.injector().ok();
+    let shortcuts = injector.as_ref().map(|i| i.shortcuts()).unwrap_or_default();
     // Started the first time the watcher asks; ends with the stream.
     let mut thumbnailer = false;
     let thumbnail_screens = screens.clone();
@@ -226,7 +236,9 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
         });
     }
     let mut writer = ch.writer;
-    let _ = stream(&*screens, capture, &mut writer, &from, &request);
+    if write_update(&mut writer, &ScreenUpdate::Shortcuts(shortcuts)).is_ok() {
+        let _ = stream(&*screens, capture, &mut writer, &from, &request);
+    }
     writer.shutdown();
 
     inner.state().watchers.retain(|(s, _)| *s != serial);
@@ -520,50 +532,34 @@ fn watch(
     stopping: &AtomicBool,
 ) -> std::result::Result<(), String> {
     let screens = inner.screens.clone().ok_or("this computer can't show screens")?;
-    let addr = inner
-        .state()
-        .sessions
-        .get(&peer)
-        .filter(|s| s.phase == Phase::Connected)
-        .map(|s| s.listens_on)
-        .ok_or_else(|| format!("{name} isn't connected"))?;
-    let text = |e: &dyn std::fmt::Display| e.to_string();
-    let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| text(&e))?;
-    tcp.set_nodelay(true).map_err(|e| text(&e))?;
-    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| text(&e))?;
-    tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| text(&e))?;
-    *closer.lock().unwrap_or_else(|e| e.into_inner()) = Some(tcp.try_clone().map_err(|e| text(&e))?);
-    let mut ch = secure::connect(tcp, &inner.me).map_err(|e| text(&e))?;
-    if ch.remote != peer {
-        return Err("a different computer answered".into());
-    }
-    let (width, height) = viewer.screen_size().unwrap_or((u32::MAX, u32::MAX));
-    let size = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
-    let wanted = inner.settings().stream;
-    let mut codecs = screens.decoders();
-    // The one chosen first; otherwise H.264, whose decoder shows each
-    // picture as it arrives (Windows' HEVC one holds one back).
-    let first = wanted.codec.unwrap_or(VideoCodec::H264);
-    codecs.sort_by_key(|&c| c != first);
-    let watch = Message::Watch {
-        width: size(width),
-        height: size(height),
-        quality: wanted.quality,
-        in_flight: wanted.in_flight,
-        codecs,
-        match_screen: wanted.match_resolution,
+    let (connected_at, known) = {
+        let st = inner.state();
+        let at = st.sessions.get(&peer).filter(|s| s.phase == Phase::Connected).map(|s| s.listens_on);
+        (at, st.paired.get(&peer).map(|p| p.addrs.clone()).unwrap_or_default())
     };
-    write_message(&mut ch.writer, &watch).map_err(|e| text(&e))?;
-    match read_message(&mut ch.reader).map_err(|e| text(&e))? {
-        Message::Hello { version, .. } if version == PROTOCOL_VERSION => {}
-        Message::Hello { .. } => return Err(format!("{name} runs an incompatible Otherdesk")),
-        _ => return Err(format!("{name} answered something unexpected")),
+    // Its screen host first, where there is one: it shows the screen
+    // locked and signed out too. Then its Otherdesk, while connected.
+    let host = |at: &SocketAddr| (SocketAddr::new(at.ip(), screen_port()), HOST_TIMEOUT);
+    let tries: Vec<(SocketAddr, Duration)> = match connected_at {
+        Some(at) => vec![host(&at), (at, CONNECT_TIMEOUT)],
+        None => known.iter().map(host).collect(),
+    };
+    let mut why = format!("{name} isn't connected");
+    let mut opened = None;
+    for (addr, timeout) in tries {
+        if stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match open_stream(inner, peer, name, viewer, closer, addr, timeout, &*screens) {
+            Ok(ch) => {
+                opened = Some(ch);
+                break;
+            }
+            Err(e) => why = e,
+        }
     }
-    match read_message(&mut ch.reader).map_err(|e| text(&e))? {
-        Message::ScreenStart => {}
-        Message::ScreenError(e) => return Err(e),
-        _ => return Err(format!("{name} answered something unexpected")),
-    }
+    let mut ch = opened.ok_or(why)?;
+    let text = |e: &dyn std::fmt::Display| e.to_string();
     ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT)).map_err(|e| text(&e))?;
     // Made for the format the pictures come in.
     let mut decoder: Option<(Box<dyn Decoder>, VideoFormat)> = None;
@@ -602,6 +598,7 @@ fn watch(
             self.0.set_pick(None);
             self.0.set_thumbnails(None);
             self.0.monitors(&[], 0);
+            self.0.shortcuts(&[]);
         }
     }
     let _input = TakeInput(viewer);
@@ -651,9 +648,72 @@ fn watch(
                     viewer.thumbnail(usize::from(monitor), frame);
                 }
             }
+            ScreenUpdate::Shortcuts(offered) => viewer.shortcuts(&offered),
         }
     }
     Ok(())
+}
+
+/// Where the screen host listens.
+fn screen_port() -> u16 {
+    #[cfg(test)]
+    if let Some(port) = tests::SCREEN_PORT_HERE.get() {
+        return *port;
+    }
+    SCREEN_PORT
+}
+
+/// Connects to `addr` and asks for the screen: the connection, once the
+/// stream starts.
+#[allow(clippy::too_many_arguments)]
+fn open_stream(
+    inner: &Arc<Inner>,
+    peer: DeviceId,
+    name: &str,
+    viewer: &dyn Viewer,
+    closer: &Mutex<Option<TcpStream>>,
+    addr: SocketAddr,
+    timeout: Duration,
+    screens: &dyn Screens,
+) -> std::result::Result<Channel, String> {
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| text(&e))?;
+    tcp.set_nodelay(true).map_err(|e| text(&e))?;
+    tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| text(&e))?;
+    tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).map_err(|e| text(&e))?;
+    *closer.lock().unwrap_or_else(|e| e.into_inner()) = Some(tcp.try_clone().map_err(|e| text(&e))?);
+    let mut ch = secure::connect(tcp, &inner.me).map_err(|e| text(&e))?;
+    if ch.remote != peer {
+        return Err("a different computer answered".into());
+    }
+    let (width, height) = viewer.screen_size().unwrap_or((u32::MAX, u32::MAX));
+    let size = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
+    let wanted = inner.settings().stream;
+    let mut codecs = screens.decoders();
+    // The one chosen first; otherwise H.264, whose decoder shows each
+    // picture as it arrives (Windows' HEVC one holds one back).
+    let first = wanted.codec.unwrap_or(VideoCodec::H264);
+    codecs.sort_by_key(|&c| c != first);
+    let watch = Message::Watch {
+        width: size(width),
+        height: size(height),
+        quality: wanted.quality,
+        in_flight: wanted.in_flight,
+        codecs,
+        match_screen: wanted.match_resolution,
+    };
+    write_message(&mut ch.writer, &watch).map_err(|e| text(&e))?;
+    match read_message(&mut ch.reader).map_err(|e| text(&e))? {
+        Message::Hello { version, .. } if version == PROTOCOL_VERSION => {}
+        Message::Hello { .. } => return Err(format!("{name} runs an incompatible Otherdesk")),
+        _ => return Err(format!("{name} answered something unexpected")),
+    }
+    match read_message(&mut ch.reader).map_err(|e| text(&e))? {
+        Message::ScreenStart => {}
+        Message::ScreenError(e) => return Err(e),
+        _ => return Err(format!("{name} answered something unexpected")),
+    }
+    Ok(ch)
 }
 
 /// A desktop tied to a computer: its window, and the stream into it.
@@ -665,6 +725,9 @@ struct View {
     left_at: Option<Instant>,
     retry_at: Option<Instant>,
     told: String,
+    /// Since when, and when last, it was sent Wake-on-LAN packets while
+    /// not connected.
+    waking: Option<(Instant, Instant)>,
 }
 
 struct Stream {
@@ -755,6 +818,7 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
                             left_at: None,
                             retry_at: None,
                             told: String::new(),
+                            waking: None,
                         },
                     );
                 }
@@ -766,7 +830,15 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
         let stream_settings = node.settings().stream;
         for (desktop, view) in &mut views {
             let name = computer_name(&node, view.computer);
-            let connected = node.state().sessions.get(&view.computer).is_some_and(|s| s.phase == Phase::Connected);
+            let (connected, known, can_wake) = {
+                let st = node.state();
+                let paired = st.paired.get(&view.computer);
+                (
+                    st.sessions.get(&view.computer).is_some_and(|s| s.phase == Phase::Connected),
+                    paired.is_some_and(|p| !p.addrs.is_empty()),
+                    paired.is_some_and(|p| !p.macs.is_empty()),
+                )
+            };
             let visible = current.as_ref() == Some(desktop);
             if visible {
                 view.left_at = None;
@@ -784,16 +856,37 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
                 view.retry_at = None;
             }
             let lingering = view.left_at.is_some_and(|t| now - t < LINGER);
-            match (&view.stream, connected && (visible || lingering)) {
+            // Not connected, it may still be there, asleep (woken while it
+            // shows) or with nobody signed in (its screen host answers).
+            if connected || !visible {
+                view.waking = None;
+            } else if can_wake && view.waking.is_none_or(|(_, last)| now - last >= WAKE_EVERY) {
+                let since = view.waking.map_or(now, |(since, _)| since);
+                view.waking = Some((since, now));
+                if let Err(e) = node.wake(view.computer) {
+                    eprintln!("otherdesk: can't wake {name}: {e}");
+                }
+            }
+            if !connected && view.stream.is_none() {
+                view.status(match view.waking {
+                    Some((since, _)) if now - since < WAKING_FOR => format!("Waking {name} up…"),
+                    Some(_) => format!("{name} isn't connected, and didn't wake up"),
+                    None => format!("{name} isn't connected"),
+                });
+            }
+            match (&view.stream, (connected || known) && (visible || lingering)) {
                 (Some(s), false) => {
                     s.stop();
                     view.stream = None;
                 }
                 (None, true) if visible && view.retry_at.is_none_or(|t| now >= t) => {
-                    view.status(format!("Connecting to {name}…"));
-                    view.stream = Some(start_stream(&node, view, &name));
+                    // Not connected, it's a quiet try at its screen host:
+                    // what the window says stays.
+                    if connected {
+                        view.status(format!("Connecting to {name}…"));
+                    }
+                    view.stream = Some(start_stream(&node, view, &name, !connected));
                 }
-                (None, _) if !connected => view.status(format!("{name} isn't connected")),
                 _ => {}
             }
         }
@@ -816,7 +909,9 @@ fn computer_name(inner: &Inner, id: DeviceId) -> String {
         .unwrap_or_else(|| id.short())
 }
 
-fn start_stream(inner: &Arc<Inner>, view: &mut View, name: &str) -> Stream {
+/// Starts streaming `view`'s computer into it; a failure says why in the
+/// window unless `quietly`.
+fn start_stream(inner: &Arc<Inner>, view: &mut View, name: &str, quietly: bool) -> Stream {
     let stream = Stream {
         settings: inner.settings().stream,
         closer: Arc::default(),
@@ -830,7 +925,7 @@ fn start_stream(inner: &Arc<Inner>, view: &mut View, name: &str) -> Stream {
     spawn("otherdesk-screen", move || {
         let result = watch(&inner, peer, &name, &*viewer, &closer, &stopping);
         drop(inner);
-        if !stopping.load(Ordering::SeqCst) {
+        if !stopping.load(Ordering::SeqCst) && !(quietly && result.is_err()) {
             let why = match result {
                 Ok(()) => "the connection ended".to_owned(),
                 Err(e) => e,
@@ -845,10 +940,16 @@ fn start_stream(inner: &Arc<Inner>, view: &mut View, name: &str) -> Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::Status;
+    use crate::node::tests::status_of;
     use crate::node::tests::{pair, wait_for};
     use crate::node::{Node, NodeConfig};
     use crate::settings::Settings;
-    use otherdesk_platform::{Frame, InputEvent, MemoryDesktops, MemoryScreens, MemoryViewer, MouseButton};
+    use otherdesk_platform::{Frame, InputEvent, MemoryDesktops, MemoryScreens, MemoryViewer, MouseButton, Shortcut};
+
+    /// Where the screen host of the test that starts one listens: watchers
+    /// in every test try it first, and go on when another computer answers.
+    pub(super) static SCREEN_PORT_HERE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
 
     fn node_with_screens(
         home: &std::path::Path,
@@ -933,6 +1034,48 @@ mod tests {
             screens_b.injected().last() == Some(&InputEvent::Key { usage: 0xE1, pressed: false })
         });
         assert!(!viewer.input(InputEvent::MouseTo { x: 0, y: 0 }), "the window no longer sends input");
+    }
+
+    #[test]
+    fn the_screen_host_shows_the_screen_while_its_otherdesk_is_gone() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (screens_a, screens_b, screens_host) = (MemoryScreens::new(), MemoryScreens::new(), MemoryScreens::new());
+        let (desks_a, desks_b) = (MemoryDesktops::new(&["Main", "Laptop"]), MemoryDesktops::new(&["Main"]));
+        let a = node_with_screens(ha.path(), "desk-a", &screens_a, &desks_a);
+        let b = node_with_screens(hb.path(), "desk-b", &screens_b, &desks_b);
+        pair(&a, &b);
+        let b_id = b.id();
+        // B's person signs out: its Otherdesk goes, its screen host stays.
+        b.shutdown();
+        drop(b);
+        wait_for("A to lose B", || status_of(&a, b_id) == Some(Status::Paired));
+        let host = Node::start_screen_host(NodeConfig {
+            name: "desk-b".into(),
+            home: hb.path().to_owned(),
+            port: Some(0),
+            discovery: false,
+            local_only: true,
+            clipboard: None,
+            screens: Some(Arc::new(screens_host.clone())),
+            desktops: None,
+            mounter: None,
+        })
+        .unwrap();
+        SCREEN_PORT_HERE.set(host.port()).unwrap();
+        let green = Frame::filled(64, 32, [0, 255, 0, 255]);
+        screens_host.set_screen(green.clone());
+
+        let laptop = desks_a.id(1);
+        a.set_desktop(&laptop, Some(b_id)).unwrap();
+        desks_a.switch_to(1);
+        wait_for("a window on that desktop", || viewer_on(&screens_a, &laptop).is_some());
+        let viewer = viewer_on(&screens_a, &laptop).unwrap();
+        wait_for("B's screen, from its host", || viewer.frame() == Some(green.clone()));
+        wait_for("the host's shortcuts", || viewer.offered_shortcuts() == [Shortcut::Lock]);
+        let key = InputEvent::Key { usage: 0x04, pressed: true };
+        assert!(viewer.input(key.clone()));
+        wait_for("the key on the host", || screens_host.injected() == [key.clone()]);
+        host.shutdown();
     }
 
     #[test]

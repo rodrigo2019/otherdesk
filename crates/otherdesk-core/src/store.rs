@@ -1,6 +1,7 @@
 //! The computers this one is paired with, kept in `paired.json`.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,18 @@ use crate::identity::DeviceId;
 pub struct PairedComputer {
     /// The name it last told us.
     pub name: String,
+    /// Where it listened when last connected, latest first: where to find
+    /// its screen host while it isn't connected (locked out, or nobody
+    /// signed in), and where to send Wake-on-LAN packets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<SocketAddr>,
+    /// Its network adapters' hardware addresses, to wake it up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macs: Vec<[u8; 6]>,
 }
+
+/// Addresses kept for each computer.
+const ADDRS_KEPT: usize = 4;
 
 pub(crate) struct PairedStore {
     path: PathBuf,
@@ -43,12 +55,39 @@ impl PairedStore {
         self.computers.iter().filter_map(|(hex, c)| Some((DeviceId::from_hex(hex)?, c)))
     }
 
+    /// Adds a computer, or renames one, keeping what else it knows of it.
     pub fn insert(&mut self, id: DeviceId, name: String) -> Result<()> {
-        let entry = PairedComputer { name };
-        if self.computers.get(&id.to_hex()) == Some(&entry) {
+        let entry = self.computers.entry(id.to_hex()).or_insert_with(|| PairedComputer {
+            name: String::new(),
+            addrs: Vec::new(),
+            macs: Vec::new(),
+        });
+        if entry.name == name {
             return Ok(());
         }
-        self.computers.insert(id.to_hex(), entry);
+        entry.name = name;
+        self.save()
+    }
+
+    /// Notes where a paired computer listens now.
+    pub fn remember_addr(&mut self, id: &DeviceId, addr: SocketAddr) -> Result<()> {
+        let Some(entry) = self.computers.get_mut(&id.to_hex()) else { return Ok(()) };
+        if entry.addrs.first() == Some(&addr) {
+            return Ok(());
+        }
+        entry.addrs.retain(|a| *a != addr);
+        entry.addrs.insert(0, addr);
+        entry.addrs.truncate(ADDRS_KEPT);
+        self.save()
+    }
+
+    /// Notes a paired computer's hardware addresses.
+    pub fn set_macs(&mut self, id: &DeviceId, macs: Vec<[u8; 6]>) -> Result<()> {
+        let Some(entry) = self.computers.get_mut(&id.to_hex()) else { return Ok(()) };
+        if entry.macs == macs {
+            return Ok(());
+        }
+        entry.macs = macs;
         self.save()
     }
 

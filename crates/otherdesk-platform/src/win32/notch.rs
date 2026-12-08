@@ -215,10 +215,11 @@ impl Notch {
         with(|s| s.set_monitors(monitors, showing, wanted));
     }
 
-    /// Whether the other computer takes our keys, so shortcuts can go.
-    /// With neither monitors to pick nor shortcuts, the notch hides.
-    pub fn set_keys(&self, on: bool) {
-        with(|s| s.set_keys(on));
+    /// The shortcuts to offer: the ones the other computer can do, while
+    /// it takes our keys; none otherwise. With neither monitors to pick nor
+    /// shortcuts, the notch hides.
+    pub fn set_keys(&self, keys: Vec<Shortcut>) {
+        with(|s| s.set_keys(keys));
     }
 
     /// A new thumbnail of monitor `monitor`.
@@ -619,8 +620,8 @@ struct State {
     showing: usize,
     /// There are monitors to pick from, and someone to tell the choice to.
     picking: bool,
-    /// The other computer takes our keys: shortcuts can go.
-    keys_on: bool,
+    /// The shortcuts offered, if any.
+    keys: Vec<Shortcut>,
     /// Either: the notch shows.
     wanted: bool,
     shown: bool,
@@ -669,7 +670,7 @@ impl State {
             monitors: Vec::new(),
             showing: 0,
             picking: false,
-            keys_on: false,
+            keys: Vec::new(),
             wanted: false,
             shown: false,
             layout: Layout::new(&[], &[], 1.0, f32::MAX),
@@ -719,9 +720,10 @@ impl State {
         self.refresh(true);
     }
 
-    fn set_keys(&mut self, on: bool) {
-        if on != self.keys_on {
-            self.keys_on = on;
+    fn set_keys(&mut self, keys: Vec<Shortcut>) {
+        if keys != self.keys {
+            self.keys = keys;
+            self.key_labels = None;
             self.refresh(false);
         }
     }
@@ -729,7 +731,7 @@ impl State {
     /// Shows or hides the notch and lays it out for what it offers now;
     /// `restart` asks a new stream for thumbnails again.
     fn refresh(&mut self, restart: bool) {
-        self.wanted = self.picking || self.keys_on;
+        self.wanted = self.picking || !self.keys.is_empty();
         if !self.wanted {
             self.close_now();
         }
@@ -760,7 +762,7 @@ impl State {
             (r, GetDpiForWindow(self.owner).max(96))
         };
         let scale = dpi as f32 / 96.0;
-        let keys = if self.keys_on { self.key_widths(scale) } else { Vec::new() };
+        let keys = self.key_widths(scale);
         let cards: &[Monitor] = if self.picking { &self.monitors } else { &[] };
         let layout = Layout::new(cards, &keys, scale, (r.right - r.left) as f32);
         let spots = layout.cards.len() + layout.keys.len();
@@ -1003,7 +1005,7 @@ impl State {
         let cards = self.layout.cards.len();
         if self.spot_at(x, y) == Some(i) {
             if i >= cards {
-                if let Some(&shortcut) = Shortcut::ALL.get(i - cards) {
+                if let Some(&shortcut) = self.keys.get(i - cards) {
                     (self.hooks.shortcut)(shortcut);
                 }
             } else if i != self.showing {
@@ -1150,7 +1152,8 @@ impl State {
     fn key_widths(&mut self, scale: f32) -> Vec<f32> {
         if self.key_labels.as_ref().is_none_or(|(s, _)| *s != scale) {
             let fonts = Fonts::new(scale);
-            let labels = Shortcut::ALL
+            let labels = self
+                .keys
                 .iter()
                 .map(|k| KeyLabel {
                     name: fonts.text(k.name(), true),
@@ -2113,10 +2116,10 @@ mod tests {
         s.monitors = monitors();
         s.thumbs = vec![None, None];
         // The second monitor and the Lock button under the pointer.
-        s.hovers = vec![Tween::still(0.0), Tween::still(1.0), Tween::still(0.0), Tween::still(1.0)];
+        s.hovers = [0.0, 1.0, 0.0, 0.0, 1.0].map(Tween::still).to_vec();
         s.hover = Some(1);
         s.picking = true;
-        s.keys_on = true;
+        s.keys = Shortcut::ALL.to_vec();
         s.wanted = true;
         s.animations = true;
         for scale in [1.0, 1.5] {

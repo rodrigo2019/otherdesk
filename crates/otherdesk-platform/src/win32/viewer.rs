@@ -68,7 +68,7 @@ use super::notch::{self, Notch};
 use crate::Result;
 use crate::clipboard::os_error;
 use crate::desktops::DesktopId;
-use crate::input::{Held, InputEvent, InputSink, MouseButton};
+use crate::input::{Held, InputEvent, InputSink, MouseButton, Shortcut};
 use crate::screen::{Frame, Monitor, PickSink, PointerShape, ThumbnailSink, Viewer};
 
 const WM_UPDATE: u32 = WM_APP + 1;
@@ -87,6 +87,9 @@ struct Slot {
     frame: Option<Frame>,
     status: Option<String>,
     input: Option<InputSink>,
+    /// The shortcuts the other computer can do, offered while it takes
+    /// our input.
+    shortcuts: Vec<Shortcut>,
     /// Keys and buttons we told the other side are down.
     held: Held,
     /// The pointer standing in for the other computer's.
@@ -169,6 +172,13 @@ impl Viewer for WindowViewer {
         let on = sink.is_some();
         let was = std::mem::replace(&mut self.slot().input, sink).is_some();
         if on != was {
+            self.post(WM_INPUT_CHANGED);
+        }
+    }
+
+    fn shortcuts(&self, offered: &[Shortcut]) {
+        let before = std::mem::replace(&mut self.slot().shortcuts, offered.to_vec());
+        if before != offered {
             self.post(WM_INPUT_CHANGED);
         }
     }
@@ -492,8 +502,11 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 Some(LRESULT(0))
             }
             WM_INPUT_CHANGED => {
-                let on = lock(&w.slot).input.is_some();
-                w.notch.set_keys(on);
+                let keys = {
+                    let slot = lock(&w.slot);
+                    if slot.input.is_some() { slot.shortcuts.clone() } else { Vec::new() }
+                };
+                w.notch.set_keys(keys);
                 Some(LRESULT(0))
             }
             WM_THUMBNAILS => {
