@@ -117,42 +117,6 @@ pub trait Capture: Send {
     fn area(&self) -> Option<ScreenArea> {
         None
     }
-    /// Shows the monitor it captures at the size of the watcher's screen
-    /// (`most`), or as close as the monitor offers, so pictures go 1:1;
-    /// `None` puts the size it had back. Asking again for the same changes
-    /// nothing; dropping the capture puts the size back too.
-    fn match_size(&mut self, _most: Option<(u32, u32)>) {}
-}
-
-/// A size a monitor can show, at `hz` pictures a second.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) struct DisplayMode {
-    pub width: u32,
-    pub height: u32,
-    pub hz: u32,
-}
-
-/// The mode among `modes` to show a monitor at so a watcher whose screen
-/// is `most` sees it 1:1: the biggest of the shape it has now that fits.
-/// `None` when that is no better than `current` (which fits already, and
-/// nothing bigger does).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn closest_mode(current: DisplayMode, modes: &[DisplayMode], most: (u32, u32)) -> Option<DisplayMode> {
-    let (cw, ch) = (u64::from(current.width), u64::from(current.height));
-    let fits = |m: &DisplayMode| m.width <= most.0 && m.height <= most.1;
-    // The same shape, within a pixel either way.
-    let same_shape = |m: &DisplayMode| (u64::from(m.width) * ch).abs_diff(u64::from(m.height) * cw) <= cw.max(ch);
-    let area = |m: &DisplayMode| u64::from(m.width) * u64::from(m.height);
-    let best = modes.iter().filter(|m| fits(m) && same_shape(m)).max_by_key(|m| {
-        // Biggest first, then the refresh it has now, then the fastest.
-        (area(m), m.hz == current.hz, m.hz)
-    })?;
-    let size = |m: &DisplayMode| (m.width, m.height);
-    if size(best) == size(&current) || (fits(&current) && area(best) <= area(&current)) {
-        return None;
-    }
-    Some(*best)
 }
 
 /// A monitor's place on this computer's desktop, in pixels.
@@ -283,9 +247,6 @@ pub trait Screens: Send + Sync {
 pub fn system_screens() -> Result<Arc<dyn Screens>> {
     #[cfg(windows)]
     {
-        // An Otherdesk that ended suddenly may have left a monitor at a
-        // watcher's size.
-        crate::win32::display_mode::put_back_left_over();
         Ok(Arc::new(crate::win32::WindowsScreens))
     }
     #[cfg(not(windows))]
@@ -753,8 +714,6 @@ struct MemoryScreensState {
     viewers: Vec<Arc<MemoryViewer>>,
     injected: Vec<InputEvent>,
     encoders: Vec<VideoOptions>,
-    sizes: Vec<Option<(u32, u32)>>,
-    viewer_screen: Option<(u32, u32)>,
 }
 
 impl MemoryScreens {
@@ -774,17 +733,6 @@ impl MemoryScreens {
         self.lock().encoders.clone()
     }
 
-    /// The screen viewers opened from now on show pictures on.
-    pub fn set_viewer_screen(&self, size: (u32, u32)) {
-        self.lock().viewer_screen = Some(size);
-    }
-
-    /// The sizes captures were asked to show the screen at so far, oldest
-    /// first (`None`: back to its own), each change once.
-    pub fn sizes_asked(&self) -> Vec<Option<(u32, u32)>> {
-        self.lock().sizes.clone()
-    }
-
     /// Input replayed on this "screen" so far.
     pub fn injected(&self) -> Vec<InputEvent> {
         self.lock().injected.clone()
@@ -802,7 +750,7 @@ impl MemoryScreens {
 
 impl Screens for MemoryScreens {
     fn capture(&self, _monitor: Option<usize>) -> Result<Box<dyn Capture>> {
-        Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None, size: None }))
+        Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None }))
     }
 
     fn encoder(&self, _width: u32, _height: u32, options: &VideoOptions) -> Result<Box<dyn Encoder>> {
@@ -822,7 +770,6 @@ impl Screens for MemoryScreens {
             input: Mutex::new(None),
             pointer: Mutex::new(None),
             thumbnails: Mutex::default(),
-            screen: self.lock().viewer_screen,
         });
         self.lock().viewers.push(v.clone());
         Ok(v)
@@ -861,23 +808,9 @@ struct MemoryCapture {
     screens: MemoryScreens,
     seen: u64,
     frame: Option<Frame>,
-    size: Option<(u32, u32)>,
-}
-
-impl Drop for MemoryCapture {
-    fn drop(&mut self) {
-        self.match_size(None);
-    }
 }
 
 impl Capture for MemoryCapture {
-    fn match_size(&mut self, most: Option<(u32, u32)>) {
-        if most != self.size {
-            self.size = most;
-            self.screens.lock().sizes.push(most);
-        }
-    }
-
     fn next(&mut self, timeout: Duration) -> Result<bool> {
         let st = self.screens.lock();
         if st.changes == self.seen {
@@ -921,7 +854,6 @@ pub struct MemoryViewer {
     pointer: Mutex<Option<PointerShape>>,
     /// Where it asks for thumbnails, and the ones it got, by monitor.
     thumbnails: Mutex<(Option<ThumbnailSink>, Vec<Option<Frame>>)>,
-    screen: Option<(u32, u32)>,
 }
 
 impl MemoryViewer {
@@ -968,10 +900,6 @@ impl Viewer for MemoryViewer {
 
     fn set_input(&self, sink: Option<InputSink>) {
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) = sink;
-    }
-
-    fn screen_size(&self) -> Option<(u32, u32)> {
-        self.screen
     }
 
     fn pointer(&self, shape: Option<PointerShape>) {
@@ -1045,33 +973,6 @@ mod tests {
         let grey = |x: usize| back.bgra[x * 4 + 1];
         assert!(grey(0) < 5 && grey(2) > 250 && grey(3) > 250, "{:?}", &back.bgra[..16]);
         assert!((155..185).contains(&grey(1)), "{:?}", &back.bgra[..16]);
-    }
-
-    #[test]
-    fn a_monitor_takes_the_biggest_mode_of_its_shape_the_watcher_shows_whole() {
-        let m = |width, height, hz| DisplayMode { width, height, hz };
-        let full_hd = m(1920, 1080, 144);
-        // What NVIDIA offers on a Full HD monitor with DSR on.
-        let modes = [
-            m(1280, 720, 60),
-            m(1680, 1050, 60),
-            m(1920, 1080, 60),
-            m(1920, 1080, 144),
-            m(2560, 1440, 144),
-            m(2880, 1620, 60),
-            m(2880, 1620, 144),
-            m(3840, 2160, 144),
-        ];
-        // A 2880x1800 notebook: 2880x1620 is all of it across, at the
-        // refresh the monitor has now.
-        assert_eq!(closest_mode(full_hd, &modes, (2880, 1800)), Some(m(2880, 1620, 144)));
-        assert_eq!(closest_mode(full_hd, &modes, (2560, 1600)), Some(m(2560, 1440, 144)));
-        // Nothing bigger fits: it stays.
-        assert_eq!(closest_mode(full_hd, &modes, (1920, 1200)), None);
-        assert_eq!(closest_mode(full_hd, &modes[..4], (2880, 1800)), None);
-        // A smaller watcher gets the monitor smaller, never another shape.
-        assert_eq!(closest_mode(full_hd, &modes, (1366, 768)), Some(m(1280, 720, 60)));
-        assert_eq!(closest_mode(full_hd, &modes[1..], (1366, 768)), None);
     }
 
     #[test]

@@ -21,11 +21,6 @@ pub struct Settings {
     /// Let paired computers see this one's screen (and, later, use its
     /// mouse and keyboard).
     pub share_screen: bool,
-    /// While a paired computer watches, show this screen at the size of
-    /// the watcher's (or as close as the graphics card offers, NVIDIA DSR
-    /// and AMD VSR offering bigger ones), so the picture arrives 1:1; its
-    /// own size comes back when the watcher leaves.
-    pub match_watcher_size: bool,
     /// Virtual desktops that show another computer: desktop ID (as the OS
     /// names it) → the computer's device ID, in hex.
     pub desktops: BTreeMap<String, String>,
@@ -59,7 +54,6 @@ impl Default for Settings {
             share_files: true,
             max_files_bytes: None,
             share_screen: true,
-            match_watcher_size: false,
             desktops: BTreeMap::new(),
             stream: StreamSettings::default(),
         }
@@ -114,7 +108,6 @@ mod tests {
             share_files: false,
             max_files_bytes: Some(1 << 30),
             share_screen: false,
-            match_watcher_size: true,
             desktops: [("{D1}".to_owned(), "ab".repeat(32))].into(),
             stream: StreamSettings { quality: StreamQuality::Saver, in_flight: 1, codec: Some(VideoCodec::Av1) },
         };

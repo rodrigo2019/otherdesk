@@ -286,17 +286,6 @@ fn screen_section(net: &Snapshot, t: tok::Theme, dark: bool) -> El {
             s.with_node(|n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))
         })],
     ));
-    if shared {
-        let matched = net.settings.match_watcher_size;
-        rows.push(setting_row(
-            "screen/size",
-            "While watched, use the watcher's screen size (sharp text; needs NVIDIA DSR or AMD VSR to go bigger)",
-            t,
-            vec![button("screen/size/toggle", if matched { "On" } else { "Off" }, matched, t, dark, move |s, _| {
-                s.with_node(|n| n.set_settings(Settings { match_watcher_size: !matched, ..n.settings() }))
-            })],
-        ));
-    }
     if !net.watched_by.is_empty() {
         rows.push(line("screen/watched", format!("Seen now by {}", net.watched_by.join(", ")), tok::accent(4, dark)));
     }

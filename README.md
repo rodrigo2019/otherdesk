@@ -179,25 +179,6 @@ What makes it sharp:
   Catmull-Rom filter, to exactly the size it shows at, instead of being
   left to Windows' bilinear stretch, which blurs text. It can't add detail
   the smaller screen doesn't have: text there is drawn with fewer pixels.
-- **The watcher's own size.** For that, turn on **While watched, use the
-  watcher's screen size** on the computer being watched (CLI: `fit on`).
-  While a paired computer watches, its monitor switches to the biggest size
-  of the same shape that fits the watcher's screen, so pictures arrive 1:1;
-  its own size comes back when the watcher leaves, when the setting goes
-  off, or when Otherdesk starts again after ending suddenly. The change is
-  never saved, so a restart brings the monitor's own size back too. A Full
-  HD monitor only offers bigger sizes with the graphics card's
-  supersampling turned on: NVIDIA Control Panel → Manage 3D settings → DSR
-  factors (2.25x gives 2880×1620), or AMD Virtual Super Resolution. Set
-  Windows' scale for that size once (150% at 2880×1620) so things keep
-  their size.
-
-A simulation of a Full HD screen of text watched on a 2880×1800 notebook
-(`simulate_watching` in `codec_bench.rs`) shows where sharpness goes:
-compressed at Best and shown at its own size it can't be told from the
-original (56 dB still, 45 dB scrolling), while enlarging it 1.5× softens
-every letter, by any filter. Drawn at 2880×1620 to begin with, it is as
-sharp as the notebook's own screen.
 
 Measured on a 2880×1800 screen of text sent at 1728×1080 (Snapdragon X
 encoder, Microsoft's software decoder), against the screen shrunk exactly;

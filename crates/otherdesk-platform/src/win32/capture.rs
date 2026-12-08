@@ -62,10 +62,6 @@ pub(crate) struct DesktopCapture {
     monitors: Vec<Monitor>,
     showing: usize,
     area: ScreenArea,
-    /// The size the watcher asked the monitor to show, and the change
-    /// that shows it (put back when dropped).
-    asked_size: Option<(u32, u32)>,
-    mode: Option<super::display_mode::ModeChange>,
 }
 
 // SAFETY: the COM objects and GDI handles are only used through `&mut self`
@@ -140,8 +136,6 @@ impl DesktopCapture {
                 monitors,
                 showing,
                 area,
-                asked_size: None,
-                mode: None,
             };
             // Locked or on a UAC prompt: `next` keeps trying.
             if let Err(e) = capture.duplicate() {
@@ -182,16 +176,7 @@ impl DesktopCapture {
                 self.pointer = None;
             }
             let desc = self.output.GetDesc()?;
-            let r = desc.DesktopCoordinates;
-            self.origin = POINT { x: r.left, y: r.top };
-            // The monitor may show another size than before (asked to
-            // match the watcher's screen, say).
-            let (w, h) = ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32);
-            self.area = ScreenArea { x: r.left, y: r.top, width: w, height: h };
-            if let Some(m) = self.monitors.get_mut(self.showing) {
-                m.width = u16::try_from(w).unwrap_or(u16::MAX);
-                m.height = u16::try_from(h).unwrap_or(u16::MAX);
-            }
+            self.origin = POINT { x: desc.DesktopCoordinates.left, y: desc.DesktopCoordinates.top };
             self.dup = Some(dup);
             Ok(())
         }
@@ -362,19 +347,6 @@ impl Capture for DesktopCapture {
 
     fn area(&self) -> Option<ScreenArea> {
         Some(self.area)
-    }
-
-    fn match_size(&mut self, most: Option<(u32, u32)>) {
-        if most == self.asked_size {
-            return;
-        }
-        self.asked_size = most;
-        // Back to its own size first, then to the new one.
-        self.mode = None;
-        // SAFETY: a plain query of the output we capture.
-        if let (Some(most), Ok(desc)) = (most, unsafe { self.output.GetDesc() }) {
-            self.mode = super::display_mode::change(&desc.DeviceName, most);
-        }
     }
 
     fn frame(&self) -> Option<&Frame> {
