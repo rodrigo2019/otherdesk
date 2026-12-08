@@ -35,6 +35,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $winFspUrl = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
 $winFspSha256 = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19"
 
+. (Join-Path $PSScriptRoot "clang.ps1")
+
 function Invoke-Native([string]$Description, [scriptblock]$Command) {
     # Windows PowerShell turns a program's stderr (cargo's progress) into
     # errors that "Stop" would end the script on: the exit code decides.
@@ -83,28 +85,6 @@ function Get-WinFsp {
         throw "$msi has SHA-256 $hash, not $winFspSha256; deleted it."
     }
     return $msi
-}
-
-# ring (under iroh's TLS) compiles C for ARM64 with clang. Visual Studio's
-# "C++ Clang tools" component has one; put it on PATH when none is there.
-function Add-Clang {
-    if ($null -ne (Get-Command "clang.exe" -ErrorAction SilentlyContinue)) { return }
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    $installs = @()
-    if (Test-Path -LiteralPath $vswhere) {
-        $installs = @(& $vswhere -products * -all -property installationPath)
-    }
-    $hostDir = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "ARM64\bin" } else { "x64\bin" }
-    foreach ($install in $installs) {
-        foreach ($dir in @($hostDir, "bin")) {
-            $bin = Join-Path $install "VC\Tools\Llvm\$dir"
-            if (Test-Path -LiteralPath (Join-Path $bin "clang.exe")) {
-                $env:PATH = "$bin;$env:PATH"
-                return
-            }
-        }
-    }
-    throw "clang was not found; the ARM64 build needs it. Add Visual Studio's ""C++ Clang tools for Windows"" component."
 }
 
 # Each setup's Rust target, and the machine its programs' PE header must

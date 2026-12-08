@@ -22,6 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "clang.ps1")
 
 function Invoke-Native([string]$Description, [scriptblock]$Command) {
     # Windows PowerShell turns a program's stderr (cargo's progress) into
@@ -82,6 +83,8 @@ try {
     if (-not $notes) {
         throw "docs\USER_CHANGELOG.md has no notes for $version."
     }
+    # The tests build for this computer, which on ARM64 needs clang too.
+    if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { Add-Clang }
     Invoke-Native "The release notes check" { cargo test --locked -p otherdesk-app whats_new }
     Invoke-Native "The updater's tests" { cargo test --locked -p otherdesk-update }
 
