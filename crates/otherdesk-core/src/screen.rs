@@ -48,6 +48,10 @@ const MOST_IN_FLIGHT: u8 = 3;
 const MOVING: Duration = Duration::from_millis(600);
 /// How many of the watcher's latest pointer positions count as its own.
 const POINTER_TRAIL: usize = 8;
+/// How often turning on or off showing this screen at the watcher's size
+/// takes effect while it watches.
+const SIZE_CHECK_EVERY: Duration = Duration::from_secs(1);
+
 /// How often thumbnails of the monitors are taken while the watcher asks.
 const THUMBNAIL_EVERY: Duration = Duration::from_millis(350);
 /// The biggest thumbnail a watcher may ask for, and accept.
@@ -224,7 +228,8 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
         });
     }
     let mut writer = ch.writer;
-    let _ = stream(&*screens, capture, &mut writer, &from, &request);
+    let match_size = || inner.settings().match_watcher_size;
+    let _ = stream(&*screens, capture, &mut writer, &from, &request, &match_size);
     writer.shutdown();
 
     inner.state().watchers.retain(|(s, _)| *s != serial);
@@ -237,6 +242,7 @@ fn stream(
     out: &mut crate::secure::SecureWriter,
     from: &FromWatcher,
     request: &Request,
+    match_size: &dyn Fn() -> bool,
 ) -> crate::Result<()> {
     let (videos, fps) = video_for(request.quality, &request.codecs);
     let in_flight = u64::from(request.in_flight.clamp(1, MOST_IN_FLIGHT));
@@ -255,6 +261,11 @@ fn stream(
     let mut dirty = false;
     let mut trail = Vec::with_capacity(POINTER_TRAIL);
     let mut monitors_told = None;
+    // When the setting to show this screen at the watcher's size was last
+    // looked at; `None` to look now.
+    let mut size_checked: Option<Instant> = None;
+    // The watcher's screen, if it told it (a made-up huge one if not).
+    let watcher_size = Some(request.most).filter(|&(w, h)| w < 16384 && h < 16384);
     while !from.done.load(Ordering::SeqCst) {
         let thumbnails = std::mem::take(&mut *from.thumbnails_ready.lock().unwrap_or_else(|e| e.into_inner()));
         for (monitor, png) in thumbnails {
@@ -264,12 +275,20 @@ fn stream(
         if let Some(i) = asked.filter(|&i| i != capture.showing()) {
             // Kept on the one showing if the other can't be captured.
             if let Ok(other) = screens.capture(Some(i)) {
+                // The one left goes back to its own size.
                 capture = other;
-                *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
                 from.keyframe.store(true, Ordering::SeqCst);
                 dirty = true;
+                size_checked = None;
             }
         }
+        if size_checked.is_none_or(|t| t.elapsed() >= SIZE_CHECK_EVERY) {
+            capture.match_size(watcher_size.filter(|_| match_size()));
+            size_checked = Some(Instant::now());
+        }
+        // Input lands where the monitor is now: another one, or the same
+        // at another size.
+        *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
         let monitors = (capture.monitors(), capture.showing());
         if monitors_told.as_ref() != Some(&monitors) {
             let (list, showing) = &monitors;
@@ -944,6 +963,35 @@ mod tests {
         a.set_settings(Settings { stream: StreamSettings::default(), ..a.settings() }).unwrap();
         let (max_options, _) = video_for(StreamQuality::Max, &[VideoCodec::H264]);
         wait_for("B to encode as A now asks", || screens_b.encoders().last() == Some(&max_options[0]));
+    }
+
+    #[test]
+    fn the_screen_shows_the_watchers_size_while_it_watches_if_set_to() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (screens_a, screens_b) = (MemoryScreens::new(), MemoryScreens::new());
+        let (desks_a, desks_b) = (MemoryDesktops::new(&["Main", "Laptop"]), MemoryDesktops::new(&["Main"]));
+        let a = node_with_screens(ha.path(), "desk-a", &screens_a, &desks_a);
+        let b = node_with_screens(hb.path(), "desk-b", &screens_b, &desks_b);
+        pair(&a, &b);
+        screens_a.set_viewer_screen((2880, 1800));
+        screens_b.set_screen(Frame::filled(64, 32, [255, 0, 0, 255]));
+        let laptop = desks_a.id(1);
+        a.set_desktop(&laptop, Some(b.id())).unwrap();
+        desks_a.switch_to(1);
+        wait_for("the picture", || viewer_on(&screens_a, &laptop).is_some_and(|v| v.frame().is_some()));
+        // Off by default: B keeps its size.
+        assert_eq!(screens_b.sizes_asked(), []);
+
+        let set = |on| b.set_settings(Settings { match_watcher_size: on, ..b.settings() }).unwrap();
+        set(true);
+        wait_for("B to show A's size", || screens_b.sizes_asked() == [Some((2880, 1800))]);
+        set(false);
+        wait_for("B to show its own again", || screens_b.sizes_asked() == [Some((2880, 1800)), None]);
+        set(true);
+        wait_for("A's size again", || screens_b.sizes_asked().len() == 3);
+        // A stops watching: B goes back to its own size.
+        a.set_desktop(&laptop, None).unwrap();
+        wait_for("B's own size when A leaves", || screens_b.sizes_asked().last() == Some(&None));
     }
 
     #[test]

@@ -58,6 +58,7 @@ commands:
   desktop D none     make desktop D a normal desktop again
   desktop D remove   remove desktop D
   screen on|off      let paired computers see this one's screen
+  fit on|off         while watched, show this screen at the watcher's size (for DSR/VSR sizes)
   quality Q          how other screens stream here: best (wired LAN), balanced, saver or lossless
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
@@ -146,6 +147,13 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 }
                 _ => Err(anyhow::anyhow!("expected `screen on` or `screen off`")),
             },
+            (Some("fit"), Some(on)) => match on {
+                "on" | "off" => {
+                    let new = Settings { match_watcher_size: on == "on", ..node.settings() };
+                    node.set_settings(new).map(|()| settings(&node)).map_err(Into::into)
+                }
+                _ => Err(anyhow::anyhow!("expected `fit on` or `fit off`")),
+            },
             (Some(what @ ("quality" | "delay" | "codec")), Some(value)) => {
                 stream_setting(node.settings().stream, what, value).and_then(|stream| {
                     node.set_settings(Settings { stream, ..node.settings() })?;
@@ -199,6 +207,9 @@ fn settings(node: &Node) {
     println!("files: {}", if s.share_files { "on" } else { "off" });
     println!("limit: {}", s.max_files_bytes.map_or("none".into(), human_bytes));
     println!("screen: {}", if s.share_screen { "shared with paired computers" } else { "not shared" });
+    if s.match_watcher_size {
+        println!("  shown at the watcher's screen size while watched");
+    }
     let quality = match s.stream.quality {
         StreamQuality::Max => "best",
         StreamQuality::Balanced => "balanced",
