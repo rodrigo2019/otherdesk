@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use otherdesk_core::{
-    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, Event, Me, Node, NodeConfig, PairingCode,
-    Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec,
+    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, Me, Node, NodeConfig,
+    PairingCode, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec,
 };
 use rune::tok::{self, radius, space, type_};
 use rune::{
@@ -144,6 +144,7 @@ fn page(s: &Ui, t: tok::Theme, dark: bool) -> El {
     page = page.child(clipboard_section(net, t, dark));
     page = page.child(screen_section(net, t, dark));
     page = page.child(stream_section(&net.settings.stream, t, dark));
+    page = page.child(files_section(net, t, dark));
 
     let nearby: Vec<El> = net
         .computers
@@ -374,6 +375,62 @@ fn screen_section(net: &Snapshot, t: tok::Theme, dark: bool) -> El {
     section("screen", "Screen", t, rows, "")
 }
 
+/// Letting paired computers open this one's files, and theirs in This PC.
+fn files_section(net: &Snapshot, t: tok::Theme, dark: bool) -> El {
+    let line = |key: &'static str, s: String, color| text(s).key(key).w_full().wrap().font(type_::BODY).color(color);
+    let mut rows = Vec::new();
+    let shared = net.settings.share_drives;
+    rows.push(setting_row(
+        "drives",
+        "Let paired computers open this computer's files",
+        t,
+        vec![button("drives/toggle", if shared { "On" } else { "Off" }, shared, t, dark, move |s, _| {
+            s.with_node(|n| n.set_settings(Settings { share_drives: !shared, ..n.settings() }))
+        })],
+    ));
+    if shared {
+        rows.push(line(
+            "drives/what",
+            "They can open, change and delete anything you can on this computer.".into(),
+            t.text_secondary,
+        ));
+    }
+    if !net.browsed_by.is_empty() {
+        rows.push(line("drives/open", format!("Open now on {}", net.browsed_by.join(", ")), tok::accent(4, dark)));
+    }
+
+    if !net.can_show_drives {
+        rows.push(line("drives/none", "Other computers' files can't be shown on this one.".into(), t.text_secondary));
+        return section("files", "Files", t, rows, "");
+    }
+    for c in net.computers.iter().filter(|c| c.status == Status::Connected) {
+        let computer = c.id;
+        let key = computer.to_hex();
+        let (detail, action) = match &c.drive {
+            None => ("Doesn't share its files".to_owned(), None),
+            Some(DriveState::Opening) => ("Adding it to This PC…".to_owned(), None),
+            Some(DriveState::Ready(path)) => (
+                format!("In This PC as {path}"),
+                Some(button(&format!("drive/open/{key}"), "Open", true, t, dark, move |s, _| {
+                    s.with_node(|n| n.show_drive(computer))
+                })),
+            ),
+            Some(DriveState::Failed(why)) => {
+                let hint = if why.contains("WinFsp") { ": install it from winfsp.dev, then try again" } else { "" };
+                (
+                    format!("Can't show its files: {why}{hint}"),
+                    Some(button(&format!("drive/retry/{key}"), "Try again", false, t, dark, move |s, _| {
+                        s.with_node(|n| n.show_drive(computer))
+                    })),
+                )
+            }
+        };
+        let detail = text(detail).w_full().wrap().font(type_::BODY).color(t.text_secondary);
+        rows.push(computer_row(c, t, detail, action.unwrap_or_else(el)));
+    }
+    section("files", "Files", t, rows, "")
+}
+
 /// How the screens of other computers are streamed to this one: asked of
 /// the other computer each time a stream starts, so a change shows at once.
 fn stream_section(stream: &StreamSettings, t: tok::Theme, dark: bool) -> El {
@@ -418,6 +475,19 @@ fn stream_section(stream: &StreamSettings, t: tok::Theme, dark: bool) -> El {
         _ => "Two pictures can wait: smoothest motion, a little more delay.",
     };
     rows.push(choices("latency", "Delay", Some(about), latency, t));
+
+    let resolution = [("match", "Match this screen", true), ("keep", "Keep theirs", false)]
+        .into_iter()
+        .map(|(key, label, match_resolution)| {
+            pick(format!("resolution/{key}"), label, StreamSettings { match_resolution, ..stream })
+        })
+        .collect();
+    let about = if stream.match_resolution {
+        "While its screen shows here, the other computer switches to the display mode closest to this screen, and back after: every pixel sent is one here, with no black bars."
+    } else {
+        "The other computer keeps its own resolution; its picture is made smaller to fit this screen if it has to."
+    };
+    rows.push(choices("resolution", "Resolution", Some(about), resolution, t));
 
     let codec = [
         ("auto", "Automatic", None),
@@ -707,6 +777,7 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
         name: name.into(),
         addresses: if ip.is_empty() { vec![] } else { vec![format!("{ip}:47480").parse().unwrap()] },
         status,
+        drive: None,
     }
 }
 
@@ -719,6 +790,8 @@ fn scene_empty(s: &mut Ui) {
         watched_by: vec![],
         desktops: vec![],
         can_make_desktops: true,
+        browsed_by: vec![],
+        can_show_drives: true,
     });
 }
 
@@ -726,7 +799,10 @@ fn scene_computers(s: &mut Ui) {
     s.net = Some(Snapshot {
         me: sample_me(),
         computers: vec![
-            sample("LAPTOP", 0x51, "192.168.100.31", Status::Connected),
+            Computer {
+                drive: Some(DriveState::Ready("Z:".into())),
+                ..sample("LAPTOP", 0x51, "192.168.100.31", Status::Connected)
+            },
             sample("MEDIA-PC", 0x62, "", Status::Paired),
             sample("STUDIO", 0x73, "192.168.100.44", Status::Found),
             sample("WORKSTATION", 0x84, "192.168.100.52", Status::Connecting),
@@ -738,7 +814,12 @@ fn scene_computers(s: &mut Ui) {
             refused: None,
             at: Instant::now(),
         }),
-        settings: Settings { share_files: true, max_files_bytes: Some(1 << 30), ..Settings::default() },
+        settings: Settings {
+            share_files: true,
+            max_files_bytes: Some(1 << 30),
+            share_drives: true,
+            ..Settings::default()
+        },
         watched_by: vec!["LAPTOP".into()],
         desktops: vec![
             DesktopView { id: DesktopId("{1}".into()), name: "Desktop 1".into(), current: true, computer: None },
@@ -750,6 +831,8 @@ fn scene_computers(s: &mut Ui) {
             },
         ],
         can_make_desktops: true,
+        browsed_by: vec!["LAPTOP".into()],
+        can_show_drives: true,
     });
 }
 

@@ -179,6 +179,21 @@ What makes it sharp:
   Catmull-Rom filter, to exactly the size it shows at, instead of being
   left to Windows' bilinear stretch, which blurs text. It can't add detail
   the smaller screen doesn't have: text there is drawn with fewer pixels.
+- **The other computer's resolution matched to this screen.** While its
+  screen shows here, the other computer switches its monitor to the display
+  mode of its own that shows best on this one: the same size if it has it
+  (a 2880×1800 notebook watched on a 1920×1080 screen runs at 1920×1080),
+  otherwise the one with the most pixels that fit. Each pixel sent is then
+  one pixel here, with no black bars and nothing made smaller. It only
+  switches when that beats shrinking the picture, the change is never
+  saved, and its own mode comes back when the stream ends (or if Otherdesk
+  quits, or the computer restarts). **Resolution** in the same section
+  turns it off (CLI: `resolution match|keep`).
+- **HDR shown right.** A monitor in HDR is captured as Windows composes it,
+  in 16-bit floating point, and brought back to ordinary colors using the
+  SDR content brightness set in its display settings: windows look the
+  same as they do there, not washed out. Things brighter than that (HDR
+  video, games) are clipped to white.
 
 Measured on a 2880×1800 screen of text sent at 1728×1080 (Snapdragon X
 encoder, Microsoft's software decoder), against the screen shrunk exactly;
@@ -201,7 +216,29 @@ less data but Microsoft's decoder holds each picture back by one, AV1 needs
 the least but encodes slower; a codec either computer lacks falls back to
 H.264. CLI: `quality best|balanced|saver|lossless`.
 
-The two computers must run the same version of Otherdesk (protocol 11).
+The two computers must run the same version of Otherdesk (protocol 12).
+
+## Another computer's files in This PC
+
+A paired computer can show up in Explorer's **This PC** as a drive of its
+own, named after it, next to your disks, the way a phone does with Phone
+Link. Inside are its drives (`C`, `D`…) as folders, and you can open, copy,
+change, rename and delete anything there, as the person signed in on that
+computer could.
+
+That is a lot to hand over, so each computer decides: it is off until you
+turn on **Let paired computers open this computer's files** in the **Files**
+section on the computer whose files they are (CLI: `drives on|off`). Turning
+it off takes the drive away from the others at once. The Files section shows
+which computers have yours open, and next to each connected computer, where
+its files are here (**Open** shows them in Explorer; CLI: `open N`).
+
+Showing the drive needs [WinFsp](https://winfsp.dev), a free driver that lets
+programs add drives to Windows, installed on the computer that *looks*; the
+computer whose files they are needs nothing extra. Without WinFsp, Otherdesk
+says so in the Files section and works as before. Files travel over the same
+encrypted connection as everything else, read and written as you use them, so
+nothing is copied ahead of time.
 
 ## Roadmap
 
@@ -217,6 +254,7 @@ The two computers must run the same version of Otherdesk (protocol 11).
 - [x] Show the peer's screen on its desktop (Windows)
 - [x] Mouse and keyboard on the peer's screen (Windows)
 - [x] Pick which of the other computer's monitors to see
+- [x] The other computer's files in This PC, as a drive (Windows, with WinFsp)
 - [ ] Adapt video quality to the network
 - [ ] Sound; the lock screen and UAC prompts (needs a service)
 - [ ] Linux and macOS
@@ -227,9 +265,9 @@ The two computers must run the same version of Otherdesk (protocol 11).
 |---|---|
 | [`otherdesk-app`](crates/otherdesk-app) | Tray icon and settings window, built with [Rune](https://github.com/anomalyco/rune) |
 | [`otherdesk`](crates/otherdesk) | The same without a window: `otherdesk run` |
-| [`otherdesk-core`](crates/otherdesk-core) | The engine: identity, encrypted connections, discovery, pairing, clipboard and screen sharing |
+| [`otherdesk-core`](crates/otherdesk-core) | The engine: identity, encrypted connections, discovery, pairing, clipboard, screen and file sharing |
 | [`otherdesk-proto`](crates/otherdesk-proto) | Messages peers exchange, and how they are framed on the wire |
-| [`otherdesk-platform`](crates/otherdesk-platform) | What Otherdesk needs from the OS: clipboard, screen capture and video, virtual desktops (done for Windows), input |
+| [`otherdesk-platform`](crates/otherdesk-platform) | What Otherdesk needs from the OS: clipboard, screen capture and video, virtual desktops, drives (done for Windows), input |
 
 Only `otherdesk-app` depends on Rune. Rune is pre-release and pinned to one
 revision in the root `Cargo.toml`; to bump it, change that revision everywhere

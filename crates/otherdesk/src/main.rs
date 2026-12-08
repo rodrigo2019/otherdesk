@@ -10,8 +10,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
-    Computer, DesktopId, DeviceId, Event, Node, NodeConfig, Settings, Status, StreamQuality, StreamSettings,
-    VideoCodec, human_bytes,
+    Computer, DesktopId, DeviceId, DriveState, Event, Node, NodeConfig, Settings, Status, StreamQuality,
+    StreamSettings, VideoCodec, human_bytes,
 };
 
 #[derive(Parser)]
@@ -58,9 +58,12 @@ commands:
   desktop D none     make desktop D a normal desktop again
   desktop D remove   remove desktop D
   screen on|off      let paired computers see this one's screen
+  drives on|off      let paired computers open this one's files (all of them)
+  open N             open computer N's files in Explorer
   quality Q          how other screens stream here: best (wired LAN), balanced, saver or lossless
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
+  resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
   settings           show the settings
   quit";
 
@@ -146,7 +149,15 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 }
                 _ => Err(anyhow::anyhow!("expected `screen on` or `screen off`")),
             },
-            (Some(what @ ("quality" | "delay" | "codec")), Some(value)) => {
+            (Some("drives"), Some(on)) => match on {
+                "on" | "off" => {
+                    let new = Settings { share_drives: on == "on", ..node.settings() };
+                    node.set_settings(new).map(|()| settings(&node)).map_err(Into::into)
+                }
+                _ => Err(anyhow::anyhow!("expected `drives on` or `drives off`")),
+            },
+            (Some("open"), Some(n)) => pick(&node, n).and_then(|id| Ok(node.show_drive(id)?)),
+            (Some(what @ ("quality" | "delay" | "codec" | "resolution")), Some(value)) => {
                 stream_setting(node.settings().stream, what, value).and_then(|stream| {
                     node.set_settings(Settings { stream, ..node.settings() })?;
                     settings(&node);
@@ -199,6 +210,7 @@ fn settings(node: &Node) {
     println!("files: {}", if s.share_files { "on" } else { "off" });
     println!("limit: {}", s.max_files_bytes.map_or("none".into(), human_bytes));
     println!("screen: {}", if s.share_screen { "shared with paired computers" } else { "not shared" });
+    println!("drives: {}", if s.share_drives { "paired computers may open them" } else { "not shared" });
     let quality = match s.stream.quality {
         StreamQuality::Max => "best",
         StreamQuality::Balanced => "balanced",
@@ -212,10 +224,11 @@ fn settings(node: &Node) {
         Some(VideoCodec::Av1) => "av1",
         Some(VideoCodec::Lossless) => "lossless",
     };
-    println!("streaming here: quality {quality}, delay {}, codec {codec}", s.stream.in_flight);
+    let resolution = if s.stream.match_resolution { "match" } else { "keep" };
+    println!("streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}", s.stream.in_flight);
 }
 
-/// `stream` with one of `quality`, `delay` or `codec` changed.
+/// `stream` with one of `quality`, `delay`, `codec` or `resolution` changed.
 fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result<StreamSettings> {
     match (what, value) {
         ("quality", "best" | "max" | "lan") => stream.quality = StreamQuality::Max,
@@ -227,8 +240,10 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("codec", "h264") => stream.codec = Some(VideoCodec::H264),
         ("codec", "hevc") => stream.codec = Some(VideoCodec::Hevc),
         ("codec", "av1") => stream.codec = Some(VideoCodec::Av1),
+        ("resolution", "match" | "keep") => stream.match_resolution = value == "match",
         ("quality", _) => bail!("expected `quality best`, `balanced`, `saver` or `lossless`"),
         ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
+        ("resolution", _) => bail!("expected `resolution match` or `resolution keep`"),
         _ => bail!("expected `codec auto`, `codec h264`, `codec hevc` or `codec av1`"),
     }
     Ok(stream)
@@ -300,7 +315,7 @@ fn pick(node: &Node, n: &str) -> Result<DeviceId> {
 fn describe(c: &Computer) -> String {
     match c.status {
         Status::Found => format!("on the network ({})", addrs(c)),
-        Status::Connecting => "connecting…".into(),
+        Status::Connecting => "connectingâ€¦".into(),
         Status::Pairing { code, confirmed_here, confirmed_there } => format!(
             "pairing, code {code}{}",
             match (confirmed_here, confirmed_there) {
@@ -310,7 +325,12 @@ fn describe(c: &Computer) -> String {
                 (true, true) => "",
             }
         ),
-        Status::Connected => "paired, connected".into(),
+        Status::Connected => match &c.drive {
+            None => "paired, connected".into(),
+            Some(DriveState::Opening) => "paired, connected, adding its files to This PCâ€¦".into(),
+            Some(DriveState::Ready(path)) => format!("paired, connected, its files in {path}"),
+            Some(DriveState::Failed(why)) => format!("paired, connected, its files can't be shown: {why}"),
+        },
         Status::Paired => "paired, not connected".into(),
     }
 }
@@ -325,6 +345,7 @@ struct Seen {
     computers: HashMap<DeviceId, Computer>,
     clipboard_at: Option<Instant>,
     watched_by: Vec<String>,
+    browsed_by: Vec<String>,
 }
 
 /// Prints a line for each computer whose status changed since last time, and
@@ -334,7 +355,7 @@ fn report_changes(node: &Node, seen: &Mutex<Seen>) {
     let now: HashMap<DeviceId, Computer> = snapshot.computers.into_iter().map(|c| (c.id, c)).collect();
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     for (id, c) in &now {
-        if seen.computers.get(id).map(|old| old.status) != Some(c.status) {
+        if seen.computers.get(id).map(|old| (old.status, &old.drive)) != Some((c.status, &c.drive)) {
             println!("{}: {}", c.name, describe(c));
         }
     }
@@ -350,6 +371,13 @@ fn report_changes(node: &Node, seen: &Mutex<Seen>) {
             false => println!("screen: watched by {}", snapshot.watched_by.join(", ")),
         }
         seen.watched_by = snapshot.watched_by;
+    }
+    if seen.browsed_by != snapshot.browsed_by {
+        match snapshot.browsed_by.is_empty() {
+            true => println!("drives: nobody has them open"),
+            false => println!("drives: open on {}", snapshot.browsed_by.join(", ")),
+        }
+        seen.browsed_by = snapshot.browsed_by;
     }
     if let Some(clip) = snapshot.clipboard
         && seen.clipboard_at != Some(clip.at)
