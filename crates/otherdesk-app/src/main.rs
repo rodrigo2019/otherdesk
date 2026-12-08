@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use otherdesk_core::{
-    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, InternetStatus, Me, Node,
-    NodeConfig, PairingCode, Settings, Snapshot, Status,
+    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, InternetStatus, Link, Me,
+    Node, NodeConfig, PairingCode, Settings, Snapshot, Status,
 };
 use otherdesk_update::{Download, Release, State as UpdateState, Updates};
 use rune::{
@@ -391,7 +391,7 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
         can_wake: status == Status::Paired,
         status,
         drive: None,
-        over_internet: false,
+        link: (status == Status::Connected).then_some(Link::Local),
     }
 }
 
@@ -418,6 +418,7 @@ fn scene_computers(s: &mut Ui) {
                 ..sample("LAPTOP", 0x51, "192.168.100.31", Status::Connected)
             },
             sample("MEDIA-PC", 0x62, "", Status::Paired),
+            Computer { link: Some(Link::Relay), ..sample("OFFICE", 0x95, "", Status::Connected) },
             sample("STUDIO", 0x73, "192.168.100.44", Status::Found),
             sample("WORKSTATION", 0x84, "192.168.100.52", Status::Connecting),
         ],

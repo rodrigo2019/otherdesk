@@ -25,7 +25,7 @@ pub use clipboard::{Copied, human_bytes};
 pub use drives::DriveState;
 pub use identity::{DeviceId, computer_name, default_home};
 pub use node::{
-    ClipboardActivity, Computer, DesktopView, Event, InternetStatus, Me, Node, NodeConfig, Snapshot, Status,
+    ClipboardActivity, Computer, DesktopView, Event, InternetStatus, Link, Me, Node, NodeConfig, Snapshot, Status,
 };
 pub use otherdesk_platform::{DesktopId, service, system_screens};
 pub use otherdesk_proto::{StreamQuality, VideoCodec};

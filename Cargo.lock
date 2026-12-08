@@ -4138,6 +4138,7 @@ dependencies = [
  "if-addrs 0.16.0",
  "iroh",
  "mdns-sd",
+ "n0-future",
  "otherdesk-platform",
  "otherdesk-proto",
  "png",
