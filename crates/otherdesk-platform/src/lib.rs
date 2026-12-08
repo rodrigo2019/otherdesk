@@ -10,6 +10,7 @@
 mod clipboard;
 mod desktops;
 mod drives;
+pub mod http;
 mod input;
 mod lossless;
 mod net;

@@ -29,6 +29,7 @@ use otherdesk_core::{
     ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, Me, Node, NodeConfig,
     PairingCode, Settings, Snapshot, Status,
 };
+use otherdesk_update::{Download, Release, State as UpdateState, Updates};
 use rune::{
     App, AppHandle, AppSpec, Key, KeyEvent, Pixels, Titlebar, Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
     Tx, WindowBackdrop, WindowOptions,
@@ -54,6 +55,10 @@ struct Ui {
     /// For work done away from the window, like waiting for Windows to ask
     /// about the service.
     handle: Option<AppHandle<Ui>>,
+    /// Checking GitHub for a newer Otherdesk; `None` in sample scenes.
+    updates: Option<Updates>,
+    /// What the checks last found.
+    update: UpdateState,
 }
 
 /// The Windows service that shows this computer's lock and sign-in screens
@@ -89,7 +94,23 @@ impl Ui {
             focused: true,
             service: None,
             handle: None,
+            updates: None,
+            update: UpdateState::default(),
         }
+    }
+
+    /// "Restart to update": starts the downloaded setup and quits, so it can
+    /// replace this app. Windows asks first; setup starts Otherdesk again.
+    fn restart_to_update(&mut self) {
+        let (Some(updates), Some(handle)) = (self.updates.clone(), self.handle.clone()) else { return };
+        self.error = None;
+        std::thread::spawn(move || match updates.start_setup() {
+            Ok(()) => handle.quit(),
+            Err(e) => {
+                let message = format!("Couldn't update Otherdesk: {e}.");
+                handle.update(move |s: &mut Ui, _| s.error = Some(message));
+            }
+        });
     }
 
     /// Installs (or updates) the service, or removes it, with `otherdesk.exe`
@@ -176,6 +197,8 @@ fn main() {
             ("clipboard", scene_clipboard),
             ("files", scene_files),
             ("this-computer", scene_this_computer),
+            ("update-ready", scene_update_ready),
+            ("update-available", scene_update_available),
         ],
         families: theme::ty::FAMILIES,
         min_size: Some((640.0, 480.0)),
@@ -218,6 +241,7 @@ fn main() {
             Err(err) => eprintln!("otherdesk: no tray icon: {err}"),
         }
         start_node(handle.clone());
+        start_updates(handle.clone());
     });
 
     app.run();
@@ -247,6 +271,19 @@ fn start_node(handle: AppHandle<Ui>) {
             handle.update(move |s: &mut Ui, _| s.error = Some(message));
         }
     }
+}
+
+/// Asks GitHub for a newer Otherdesk now and then, in the background.
+fn start_updates(handle: AppHandle<Ui>) {
+    // The handle is used from the checking thread; a mutex makes it shareable.
+    let notify = Mutex::new(handle.clone());
+    let updates = Updates::start(&otherdesk_core::default_home(), move |state| {
+        notify.lock().unwrap_or_else(|e| e.into_inner()).update(move |s: &mut Ui, _| s.update = state);
+    });
+    handle.update(move |s: &mut Ui, _| {
+        s.update = updates.state();
+        s.updates = Some(updates);
+    });
 }
 
 fn make_tray(handle: AppHandle<Ui>) -> Result<Tray, TrayError> {
@@ -419,4 +456,29 @@ fn scene_files(s: &mut Ui) {
 fn scene_this_computer(s: &mut Ui) {
     scene_computers(s);
     s.page = Page::ThisComputer;
+}
+
+fn sample_release() -> Release {
+    Release {
+        version: "0.2.0".into(),
+        page: format!("{}/releases/tag/v0.2.0", otherdesk_update::REPOSITORY),
+        setup: None,
+    }
+}
+
+fn scene_update_ready(s: &mut Ui) {
+    scene_computers(s);
+    s.update = UpdateState {
+        automatic: true,
+        checked: true,
+        release: Some(sample_release()),
+        download: Download::Ready { path: "Otherdesk-0.2.0-x64-setup.exe".into(), sha256: String::new() },
+        ..UpdateState::default()
+    };
+}
+
+fn scene_update_available(s: &mut Ui) {
+    scene_computers(s);
+    s.page = Page::ThisComputer;
+    s.update = UpdateState { checked: true, release: Some(sample_release()), ..UpdateState::default() };
 }

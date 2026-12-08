@@ -68,6 +68,27 @@ pub fn run_elevated(exe: &Path, args: &str) -> Result<u32> {
     }
 }
 
+/// Starts `exe` with `args` without waiting, as double-clicking it would:
+/// the OS asks the person first when it needs administrator.
+pub fn start(exe: &Path, args: &str) -> Result<()> {
+    #[cfg(windows)]
+    return crate::win32::service::start(exe, args);
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, args);
+        Err(PlatformError::Unsupported)
+    }
+}
+
+/// Where setup installs Otherdesk (`%ProgramFiles%\Otherdesk`), the folder
+/// the service runs from.
+pub fn installed_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return crate::win32::service::installed_exe().parent().map(Path::to_path_buf);
+    #[cfg(not(windows))]
+    None
+}
+
 /// Where the service and the screen host write what they do.
 pub fn log_dir() -> Option<PathBuf> {
     #[cfg(windows)]

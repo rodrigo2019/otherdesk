@@ -170,6 +170,9 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Otherdesk (command line)"" dir=in action=allow program=""{app}\{#MyCliExe}"" enable=yes"; Flags: runhidden
 ; As the person who started setup, not as administrator.
 Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; "Restart to update" in the app runs this setup with /SILENT /RELAUNCH=1
+; (crates\otherdesk-update): the app quit for it, so it comes back.
+Filename: "{app}\{#MyAppExe}"; Flags: nowait runasoriginaluser; Check: RelaunchAfterUpdate
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#MyAppExe} /F"; Flags: runhidden; RunOnceId: "CloseApp"
@@ -192,6 +195,11 @@ var
 begin
   // WinFsp writes its folder in the 32-bit registry view.
   Result := not (RegQueryStringValue(HKLM32, 'SOFTWARE\WinFsp', 'InstallDir', Dir) and DirExists(Dir));
+end;
+
+function RelaunchAfterUpdate(): Boolean;
+begin
+  Result := WizardSilent() and (ExpandConstant('{param:RELAUNCH|0}') = '1');
 end;
 
 function ServiceInstalled(): Boolean;

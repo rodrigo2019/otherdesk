@@ -40,6 +40,22 @@ Running a newer setup updates it in place, service included. Uninstalling
 (from the Start menu folder, or Settings → Apps) removes it and the service, leaving your identity and paired
 computers in `%APPDATA%\Otherdesk`.
 
+### Updates
+
+The app looks for a newer release on GitHub when it starts and every hour
+after that (**Check now** under *This computer* → *Updates* asks at once).
+An installed copy downloads the new setup by itself, checks its size and
+SHA-256 against GitHub's, and then offers **Restart to update**: Windows asks
+to let setup make changes, setup runs with its progress showing and the
+choices made last time, and Otherdesk starts again. **Not now** hides that
+version until a newer one comes out. A copy that isn't the installed one
+(`cargo run`, a copy elsewhere) offers **Download** instead, which opens the
+release page.
+
+The setup isn't signed yet, so Windows shows it as from an unknown publisher.
+
+### Building the setup
+
 Building the setup needs [Inno Setup](https://jrsoftware.org/isdl.php) 6.6 or
 later:
 
@@ -51,6 +67,21 @@ It builds both setups, each for its own processor whatever this computer's is
 (`-Architecture x64` or `arm64` for one), downloads WinFsp's installer once into
 `installer\deps` (checked against a pinned SHA-256) and writes the setups to
 `dist\installer`. `installer\art\generate.py` draws the wizard's images.
+
+### Releasing
+
+Raise `version` under `[workspace.package]` in the root `Cargo.toml`, commit,
+then tag that version and push the tag:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) checks that
+the tag matches `Cargo.toml`, builds the setup on Windows and publishes the
+release with `Otherdesk-<version>-x64-setup.exe` and its `.sha256`. A tag with
+a suffix (`v0.2.0-rc1`) makes a pre-release, which the app doesn't offer.
 
 ## Try it
 
@@ -369,6 +400,7 @@ nothing is copied ahead of time.
 | [`otherdesk`](crates/otherdesk) | The same without a window: `otherdesk run` |
 | [`otherdesk-core`](crates/otherdesk-core) | The engine: identity, encrypted connections, discovery, pairing, clipboard, screen and file sharing |
 | [`otherdesk-proto`](crates/otherdesk-proto) | Messages peers exchange, and how they are framed on the wire |
+| [`otherdesk-update`](crates/otherdesk-update) | Updates from GitHub releases: the newest one, its setup downloaded and checked, and the hand-off to it |
 | [`otherdesk-platform`](crates/otherdesk-platform) | What Otherdesk needs from the OS: clipboard, screen capture and video, virtual desktops, drives (done for Windows), input |
 
 Only `otherdesk-app` depends on Rune. Rune is pre-release and pinned to one

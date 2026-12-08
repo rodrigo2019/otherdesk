@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 otherdesk-core.workspace = true
+otherdesk-update.workspace = true
 png.workspace = true
 rune.workspace = true
 

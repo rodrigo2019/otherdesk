@@ -44,7 +44,7 @@ use windows::Win32::System::Threading::{
     TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 use windows::core::{PCWSTR, PWSTR, s, w};
 
 use super::session::{Owned, SAS_EVENT};
@@ -394,6 +394,33 @@ pub(crate) fn run_elevated(exe: &Path, args: &str) -> Result<u32> {
         let mut code = 0;
         GetExitCodeProcess(process.0, &mut code).map_err(|e| os("waiting for it", e))?;
         Ok(code)
+    }
+}
+
+/// Starts `exe` with `args` as Explorer would, without waiting: Windows
+/// asks the person first when the program needs administrator.
+pub(crate) fn start(exe: &Path, args: &str) -> Result<()> {
+    let file = wide(&exe.display().to_string());
+    let params = wide(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: strings that outlive the call; no process handle is asked for.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ShellExecuteExW(&mut info).map_err(|e| {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                PlatformError::Os("not allowed".into())
+            } else {
+                os(&format!("starting {}", exe.display()), e)
+            }
+        })
     }
 }
 

@@ -6,6 +6,7 @@
 //! sheet over, whatever page is open.
 
 use otherdesk_core::{Computer, PairingCode, Snapshot, Status};
+use otherdesk_update::Offer;
 use rune::tok::motion;
 use rune::{Align, ChromeInsets, Color, Cx, El, ScrollSpec, Transition, col, el, icon, row, text};
 
@@ -172,6 +173,7 @@ fn nav_item(s: &Ui, p: &Palette, page: Page, selected: bool, compact: bool) -> E
         (Some(net), Page::Overview) if pairing(net).is_some() => Some(p.accent),
         (Some(net), Page::Screen) if !net.watched_by.is_empty() => Some(p.amber),
         (Some(net), Page::Files) if !net.browsed_by.is_empty() => Some(p.amber),
+        (_, Page::ThisComputer) if s.update.offer().is_some() => Some(p.accent),
         _ => None,
     };
     if let Some(color) = mark {
@@ -223,6 +225,64 @@ fn error_line(p: &Palette, error: &str) -> El {
         .child(text(error.to_owned()).grow(1.0).min_w(0.0).wrap().font(ty::BODY).color(p.text))
 }
 
+/// A newer Otherdesk: "Restart to update" once it's downloaded and checked,
+/// "Download" when this copy can't install it by itself. "Not now" puts
+/// this version away.
+fn update_strip(p: &Palette, offer: &Offer) -> El {
+    let (words, action) = if offer.ready {
+        (
+            format!("Otherdesk {} is ready. Restart Otherdesk to start using it.", offer.version),
+            button(p, "update/restart", "Restart to update", Kind::Primary, act(|s, _| s.restart_to_update())),
+        )
+    } else {
+        let page = offer.page.clone();
+        (
+            format!("Otherdesk {} is available.", offer.version),
+            button(
+                p,
+                "update/download",
+                "Download",
+                Kind::Secondary,
+                act(move |_, tx| {
+                    let _ = tx.open_url(&page);
+                }),
+            ),
+        )
+    };
+    row()
+        .key("update")
+        .role("status")
+        .w_full()
+        .pl(14.0)
+        .pr(8.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .continuous_corners()
+        .fill(p.accent.alpha(0.08))
+        .border(1.0, p.accent.alpha(0.22))
+        .child(icon(&icons::UPDATE, 16.0).color(p.accent).a11y_hidden())
+        .child(text(words).grow(1.0).min_w(0.0).wrap().font(ty::BODY).color(p.text))
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(button(
+                    p,
+                    "update/dismiss",
+                    "Not now",
+                    Kind::Quiet,
+                    act(|s, _| {
+                        if let Some(updates) = &s.updates {
+                            updates.dismiss();
+                        }
+                    }),
+                ))
+                .child(action),
+        )
+}
+
 fn page(s: &Ui, p: &Palette, net: &Snapshot) -> El {
     let (subtitle, sections) = match s.page {
         Page::Overview => pages::overview(s, p, net),
@@ -251,6 +311,9 @@ fn page(s: &Ui, p: &Palette, net: &Snapshot) -> El {
     }
 
     let mut content = col().key("sections").w_full().max_w(760.0).px(36.0).pt(10.0).pb(40.0).gap(30.0);
+    if let Some(offer) = s.update.offer() {
+        content = content.child(update_strip(p, &offer));
+    }
     if let Some(error) = &s.error {
         content = content.child(error_line(p, error));
     }

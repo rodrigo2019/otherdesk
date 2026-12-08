@@ -60,6 +60,12 @@ pub static FOLDER_OPEN: Icon = stroked!(
 
 pub static PLUS: Icon = stroked!("od-plus", r#"<path d="M12 5v14M5 12h14"/>"#);
 
+/// An arrow coming down into a tray: a newer Otherdesk.
+pub static UPDATE: Icon = stroked!(
+    "od-update",
+    r#"<path d="M12 4v10.5M7.8 10.3l4.2 4.2 4.2-4.2"/><path d="M4.5 15.5v2.3A2.2 2.2 0 0 0 6.7 20h10.6a2.2 2.2 0 0 0 2.2-2.2v-2.3"/>"#
+);
+
 pub static CHECK: Icon = stroked!("od-check", r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#);
 
 pub static WIFI: Icon = stroked!(

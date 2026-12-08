@@ -4,6 +4,7 @@
 use std::net::IpAddr;
 
 use otherdesk_core::{Computer, DriveState, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec};
+use otherdesk_update::Download;
 use rune::{Align, El, col, el, icon, row, text};
 
 use crate::icons;
@@ -700,7 +701,7 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
 
 // This computer
 
-pub fn this_computer(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+pub fn this_computer(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     let me = &net.me;
     // IPv4 is what people recognise; show IPv6 only when there's nothing else.
     let v4: Vec<String> = me.addresses.iter().filter(|a| a.is_ipv4()).map(IpAddr::to_string).collect();
@@ -738,7 +739,87 @@ pub fn this_computer(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
     ];
     (
         Some("How other computers running Otherdesk see this one.".into()),
-        vec![section("me", None, group(p, "me", fields))],
+        vec![section("me", None, group(p, "me", fields)), updates_section(s, p)],
+    )
+}
+
+/// This build's version, what GitHub last said and what can be done about it.
+fn updates_section(s: &Ui, p: &Palette) -> El {
+    let u = &s.update;
+    let newer = u.release.as_ref();
+    let caption_words = match (newer, &u.download) {
+        _ if u.checking => "Checking for updates…".to_owned(),
+        (Some(r), Download::Downloading { received, total }) => {
+            let percent = (received.saturating_mul(100) / (*total).max(1)).min(99);
+            format!("Downloading Otherdesk {}… {percent}%", r.version)
+        }
+        (Some(r), Download::Ready { .. }) => {
+            format!("Otherdesk {} is downloaded. Restart Otherdesk to start using it.", r.version)
+        }
+        (Some(r), Download::Failed(e)) => {
+            format!("Otherdesk {} is available. It couldn't be downloaded here: {e}.", r.version)
+        }
+        // About to download it by itself.
+        (Some(r), Download::Idle) if u.automatic && r.verifiable_setup().is_some() => {
+            format!("Otherdesk {} is available.", r.version)
+        }
+        (Some(r), Download::Idle) => format!("Otherdesk {} is available. Download it and run its setup.", r.version),
+        (None, _) => match &u.error {
+            Some(e) => format!("Couldn't check for updates: {e}."),
+            None if u.checked => "Up to date.".to_owned(),
+            None => "Otherdesk looks for updates on GitHub by itself.".to_owned(),
+        },
+    };
+    let open_page = |key: &str, label: &str, kind: Kind, page: String| {
+        button(
+            p,
+            key,
+            label,
+            kind,
+            act(move |_, tx| {
+                let _ = tx.open_url(&page);
+            }),
+        )
+    };
+    let actions = row().gap(4.0).center_y();
+    let actions = match (newer, &u.download) {
+        (Some(r), Download::Ready { .. }) => actions
+            .child(open_page("updates/notes", "What's new", Kind::Quiet, r.page.clone()))
+            .child(button(p, "updates/restart", "Restart to update", Kind::Primary, act(|s, _| s.restart_to_update()))),
+        (Some(r), Download::Downloading { .. }) => {
+            actions.child(open_page("updates/notes", "What's new", Kind::Quiet, r.page.clone()))
+        }
+        // The release page has the notes and the setup.
+        (Some(r), Download::Idle | Download::Failed(_)) => {
+            actions.child(open_page("updates/download", "Download", Kind::Secondary, r.page.clone()))
+        }
+        (None, _) if !u.checking => actions.child(button(
+            p,
+            "updates/check",
+            "Check now",
+            Kind::Secondary,
+            act(|s, _| {
+                if let Some(updates) = &s.updates {
+                    updates.check_now();
+                }
+            }),
+        )),
+        _ => actions,
+    };
+    section(
+        "updates",
+        Some(heading(p, "updates", "Updates", None)),
+        group(
+            p,
+            "updates",
+            vec![item(
+                "updates/version",
+                Some(icon(&icons::UPDATE, 18.0).color(p.text2).a11y_hidden()),
+                title(p, format!("Otherdesk {}", otherdesk_update::CURRENT)),
+                Some(text(caption_words).w_full().wrap().font(ty::CAPTION).color(p.text2)),
+                Some(actions),
+            )],
+        ),
     )
 }
 

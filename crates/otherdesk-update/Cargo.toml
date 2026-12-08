@@ -1,0 +1,17 @@
+[package]
+name = "otherdesk-update"
+description = "Otherdesk's updates: the newest release on GitHub, its setup downloaded and checked, and the hand-off to it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+otherdesk-platform.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

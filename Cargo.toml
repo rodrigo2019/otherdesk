@@ -14,6 +14,7 @@ description = "Turn a virtual desktop into another computer: shared clipboard, m
 otherdesk-proto = { path = "crates/otherdesk-proto" }
 otherdesk-platform = { path = "crates/otherdesk-platform" }
 otherdesk-core = { path = "crates/otherdesk-core" }
+otherdesk-update = { path = "crates/otherdesk-update" }
 anyhow = "1"
 arboard = "3.7"
 base64 = "0.22"
@@ -35,6 +36,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",

@@ -1,0 +1,76 @@
+# Publishes a release when a version tag is pushed:
+#
+#     git tag v0.2.0
+#     git push origin v0.2.0
+#
+# The tag is `v` and the version in the root Cargo.toml ([workspace.package]).
+# The release gets the setup, Otherdesk-<version>-x64-setup.exe, and its
+# SHA-256 in Otherdesk-<version>-x64-setup.exe.sha256. The app finds it
+# through GitHub's latest release (crates/otherdesk-update): installed
+# copies download it, check it and offer "Restart to update". A tag with a
+# suffix (v0.2.0-rc1) makes a pre-release, which the app doesn't offer.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against Cargo.toml
+        id: version
+        run: |
+          $inPackage = $false
+          $version = $null
+          foreach ($line in Get-Content Cargo.toml) {
+              if ($line -match '^\[(.+)\]') { $inPackage = $Matches[1] -eq "workspace.package" }
+              elseif ($inPackage -and $line -match '^version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+          }
+          if ("v$version" -ne "${{ github.ref_name }}") {
+              throw "The tag is ${{ github.ref_name }} but Cargo.toml says ${version}: tag v$version instead, or change the version first."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Install Rust
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Inno Setup
+        run: choco install innosetup --version=6.7.1 -y --no-progress
+
+      - name: Test the updater
+        run: cargo test --locked -p otherdesk-update
+
+      - name: Build the setup
+        run: .\scripts\installer.ps1
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $setup = Get-Item "dist\installer\Otherdesk-$version-x64-setup.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup.FullName).Hash.ToLowerInvariant()
+          $sha = "$($setup.FullName).sha256"
+          [IO.File]::WriteAllText($sha, "$hash  $($setup.Name)`n")
+          $flags = @("--title", "Otherdesk $version", "--generate-notes", "--verify-tag")
+          if ($version.Contains("-")) { $flags += "--prerelease" }
+          gh release create "${{ github.ref_name }}" $setup.FullName $sha @flags
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed." }
