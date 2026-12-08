@@ -11,3 +11,6 @@ repository.workspace = true
 otherdesk-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+
+[build-dependencies]
+winresource = "0.1"

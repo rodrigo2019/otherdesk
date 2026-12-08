@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+What people using the app see of each version is in
+[docs/USER_CHANGELOG.md](docs/USER_CHANGELOG.md), which the app shows as What's New.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-08
+
+### Added
+
+- Computers running Otherdesk find each other on the local network and pair over an encrypted connection after both confirm the same 6-digit code. Paired computers reconnect on their own, also after the network drops.
+- The clipboard is shared between paired computers: text, images, and files and folders of any size, sent when pasted, with an optional size limit.
+- A virtual desktop can be bound to a paired computer: switching to it shows that computer's screen, full size, with the mouse and keyboard working on it. The notch at the top of the screen switches between its monitors and sends the shortcuts Windows keeps to itself.
+- Screens stream with quality presets (Best, Balanced, Saver and Lossless), H.264, HEVC or AV1, HDR in its real colors, and can match the watching screen's shape.
+- A paired computer's drives show in Explorer next to This PC, as disks, when WinFsp is installed and the other computer allows it.
+- The Otherdesk service lets paired computers use a computer while it is locked, on the sign-in screen, on administrator prompts and with Ctrl+Alt+Del.
+- Paired computers can be woken up over the network (Wake-on-LAN), from the app or with `otherdesk wake`.
+- A Windows setup for each processor (x64 and ARM64) installs the app, the command line, the service and WinFsp, and updates an installed copy in place.
+- The app checks GitHub for a newer release when it starts and every hour. An installed copy downloads the setup for its processor, checks its size and SHA-256, and offers Restart to update; any other copy offers Download.
+- Pushing a `vX.Y.Z` tag publishes a GitHub release with both setups, their SHA-256 and that version's What's New as its notes.
+- The app shows its version under This computer, and What's New shows what changed once after an update.
+
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/rodrigo2019/otherdesk/releases/tag/v0.1.0

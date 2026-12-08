@@ -781,7 +781,12 @@ fn updates_section(s: &Ui, p: &Palette) -> El {
             }),
         )
     };
-    let actions = row().gap(4.0).center_y();
+    let mut actions = row().gap(4.0).center_y();
+    // What changed in the version running; a newer one's notes are on its
+    // release page.
+    if newer.is_none() && s.notes.is_some() {
+        actions = actions.child(button(p, "whats-new/open", "What's new", Kind::Quiet, act(|s, _| s.whats_new = true)));
+    }
     let actions = match (newer, &u.download) {
         (Some(r), Download::Ready { .. }) => actions
             .child(open_page("updates/notes", "What's new", Kind::Quiet, r.page.clone()))

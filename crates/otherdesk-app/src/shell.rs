@@ -14,6 +14,7 @@ use crate::Ui;
 use crate::icons;
 use crate::pages;
 use crate::theme::{Palette, ty};
+use crate::whats_new;
 use crate::widgets::{Kind, Presence, act, button, presence};
 
 /// The window draws its own titlebar instead of Windows' (see `main`), this
@@ -160,7 +161,12 @@ fn nav_item(s: &Ui, p: &Palette, page: Page, selected: bool, compact: bool) -> E
         .continuous_corners()
         .hover(if selected { Color::TRANSPARENT } else { p.hover })
         .press(p.press)
-        .on_press_tx(move |s: &mut Ui, _| s.page = page)
+        .on_press_tx(move |s: &mut Ui, _| {
+            s.page = page;
+            if s.whats_new {
+                whats_new::close(s);
+            }
+        })
         .child(icon(page.icon(), 16.0).color(ink).a11y_hidden());
     if compact {
         item = item.center().help(page.name());
@@ -187,6 +193,7 @@ fn nav_item(s: &Ui, p: &Palette, page: Page, selected: bool, compact: bool) -> E
 fn sheet(s: &Ui, p: &Palette) -> El {
     let body = match (&s.net, s.net.as_ref().and_then(pairing)) {
         (_, Some((c, code, here, there))) => pairing_takeover(s, p, c, code, here, there),
+        (Some(_), None) if s.whats_new => whats_new::view(s, p),
         (Some(net), None) => page(s, p, net),
         (None, None) => starting(s, p),
     };

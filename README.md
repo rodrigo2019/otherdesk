@@ -85,6 +85,17 @@ release with `Otherdesk-<version>-x64-setup.exe`,
 downloads the one for its processor. A tag with
 a suffix (`v0.2.0-rc1`) makes a pre-release, which the app doesn't offer.
 
+## Versions
+
+The version is `[workspace.package] version` in the root `Cargo.toml`, and
+everything follows it: both programs' file details, `otherdesk --version`, the
+setups' names, the app's **Updates** under **This computer**, and what the updater compares with GitHub's latest release. What
+changed is in [CHANGELOG.md](CHANGELOG.md) for developers and in
+[docs/USER_CHANGELOG.md](docs/USER_CHANGELOG.md) for people using it, which
+the app shows as **What's new** once after an update and on GitHub as the
+release's notes. [.claude/skills/version-update](.claude/skills/version-update/SKILL.md)
+is how to make a version, up to the tag that publishes it.
+
 ## Try it
 
 You need [rustup](https://rustup.rs); it installs the Rust version this repo pins
@@ -340,7 +351,7 @@ less data but Microsoft's decoder holds each picture back by one, AV1 needs
 the least but encodes slower; a codec either computer lacks falls back to
 H.264. CLI: `quality best|balanced|saver|lossless`.
 
-The two computers must run the same version of Otherdesk (protocol 12).
+The two computers must run the same protocol version of Otherdesk (protocol 14).
 
 ## Another computer's files in Explorer
 

@@ -134,8 +134,9 @@ Name: "winfsp"; Description: "{cm:TaskWinFsp}"; GroupDescription: "{cm:GroupOthe
 #endif
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
-; Both are self-contained (the C runtime is built in). ignoreversion: they
-; carry no version resource setup could compare.
+; Both are self-contained (the C runtime is built in) and carry the
+; version in their resources. ignoreversion: always replaced, so a local
+; build with the same version number still goes in.
 [Files]
 Source: "{#MyBuild}\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBuild}\{#MyCliExe}"; DestDir: "{app}"; Flags: ignoreversion

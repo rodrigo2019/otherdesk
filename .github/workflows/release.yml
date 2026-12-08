@@ -8,7 +8,8 @@
 # Otherdesk-<version>-arm64-setup.exe, each with its SHA-256 in a .sha256
 # next to it. The app finds them through GitHub's latest release
 # (crates/otherdesk-update): installed copies download the one for their
-# processor, check it and offer "Restart to update". A tag with a
+# processor, check it and offer "Restart to update", and the release's
+# notes are that version's entry in docs/USER_CHANGELOG.md. A tag with a
 # suffix (v0.2.0-rc1) makes a pre-release, which the app doesn't offer.
 
 name: Release
@@ -59,6 +60,11 @@ jobs:
       - name: Test the updater
         run: cargo test --locked -p otherdesk-update
 
+      # Fails when docs/USER_CHANGELOG.md or CHANGELOG.md has nothing for
+      # this version: the app would have no What's New to show.
+      - name: Check the release notes
+        run: cargo test --locked -p otherdesk-app whats_new
+
       # Both, each for its own target; the runner's Visual Studio has the
       # MSVC x64 and ARM64 build tools.
       - name: Build the setups
@@ -77,7 +83,23 @@ jobs:
               [IO.File]::WriteAllText($sha, "$hash  $($setup.Name)`n")
               $files += $setup.FullName, $sha
           }
-          $flags = @("--title", "Otherdesk $version", "--generate-notes", "--verify-tag")
+          # The notes are this version's What's New (docs/USER_CHANGELOG.md),
+          # what the app shows after updating; GitHub's own list otherwise.
+          $notes = @()
+          $inside = $false
+          foreach ($line in Get-Content -Encoding utf8 docs\USER_CHANGELOG.md) {
+              if ($line -match '^## Version (\S+)') { $inside = $Matches[1] -eq $version; continue }
+              if ($inside -and $line -eq "---") { break }
+              if ($inside) { $notes += $line }
+          }
+          $flags = @("--title", "Otherdesk $version", "--verify-tag")
+          if ($notes.Count -gt 0) {
+              $file = Join-Path $env:RUNNER_TEMP "notes.md"
+              [IO.File]::WriteAllText($file, (($notes -join "`n").Trim() + "`n"))
+              $flags += "--notes-file", $file
+          } else {
+              $flags += "--generate-notes"
+          }
           if ($version.Contains("-")) { $flags += "--prerelease" }
           gh release create "${{ github.ref_name }}" @files @flags
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed." }

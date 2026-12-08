@@ -2747,6 +2747,7 @@ dependencies = [
  "anyhow",
  "clap",
  "otherdesk-core",
+ "winresource",
 ]
 
 [[package]]
@@ -2757,6 +2758,7 @@ dependencies = [
  "otherdesk-update",
  "png",
  "rune",
+ "tempfile",
  "winresource",
 ]
 

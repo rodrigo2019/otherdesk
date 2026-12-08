@@ -20,6 +20,7 @@ mod icons;
 mod pages;
 mod shell;
 mod theme;
+mod whats_new;
 mod widgets;
 
 use std::sync::{Arc, Mutex};
@@ -59,6 +60,13 @@ struct Ui {
     updates: Option<Updates>,
     /// What the checks last found.
     update: UpdateState,
+    /// What's New is open in the sheet: once after an update, or from This
+    /// computer.
+    whats_new: bool,
+    /// This version's release notes, read once from the built-in file.
+    notes: Option<whats_new::Release>,
+    /// A sample scene (`--scene`, `--snap`): nothing it does is saved.
+    sample: bool,
 }
 
 /// The Windows service that shows this computer's lock and sign-in screens
@@ -96,6 +104,9 @@ impl Ui {
             handle: None,
             updates: None,
             update: UpdateState::default(),
+            whats_new: false,
+            notes: whats_new::notes_for(whats_new::VERSION),
+            sample: std::env::args().any(|a| a == "--scene" || a == "--snap"),
         }
     }
 
@@ -170,12 +181,19 @@ fn change_service(install: bool) -> Result<(), String> {
 }
 
 /// Ctrl/Cmd+W closes the window (Otherdesk stays in the tray), Ctrl/Cmd+Q
-/// quits, Ctrl/Cmd+1 to 5 open the pages in the sidebar's order.
+/// quits, Ctrl/Cmd+1 to 5 open the pages in the sidebar's order, Escape
+/// closes What's New.
 fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Command('w') => tx.close_window(),
         Key::Command('q') => tx.quit(),
-        Key::Command(c @ '1'..='5') => s.page = Page::ALL[c as usize - '1' as usize],
+        Key::Command(c @ '1'..='5') => {
+            s.page = Page::ALL[c as usize - '1' as usize];
+            if s.whats_new {
+                whats_new::close(s);
+            }
+        }
+        Key::Escape if s.whats_new => whats_new::close(s),
         _ => return false,
     }
     true
@@ -199,6 +217,7 @@ fn main() {
             ("this-computer", scene_this_computer),
             ("update-ready", scene_update_ready),
             ("update-available", scene_update_available),
+            ("whats-new", scene_whats_new),
         ],
         families: theme::ty::FAMILIES,
         min_size: Some((640.0, 480.0)),
@@ -230,6 +249,11 @@ fn main() {
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         if sample || slot.is_some() {
             return;
+        }
+        // Before the node starts: on a first launch it creates the identity
+        // that tells a first install from an update.
+        if whats_new::decide(&otherdesk_core::default_home()) {
+            handle.update(|s: &mut Ui, _| s.whats_new = true);
         }
         match make_tray(handle.clone()) {
             Ok(t) => {
@@ -481,4 +505,9 @@ fn scene_update_available(s: &mut Ui) {
     scene_computers(s);
     s.page = Page::ThisComputer;
     s.update = UpdateState { checked: true, release: Some(sample_release()), ..UpdateState::default() };
+}
+
+fn scene_whats_new(s: &mut Ui) {
+    scene_computers(s);
+    s.whats_new = true;
 }
