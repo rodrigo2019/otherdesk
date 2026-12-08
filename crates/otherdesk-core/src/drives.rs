@@ -128,6 +128,17 @@ pub(crate) fn forget(inner: &Inner, peer: DeviceId, serial: Option<u64>) {
     }
 }
 
+/// A computer no longer paired, known here by `names`: its drives go, and
+/// so does what stays of it between connections (its place in Explorer).
+pub(crate) fn unpaired(inner: &Inner, peer: DeviceId, names: Vec<String>) {
+    forget(inner, peer, None);
+    if let Some(mounter) = &inner.mounter {
+        for name in names {
+            mounter.forget(&name);
+        }
+    }
+}
+
 /// Removes every drive shown here.
 pub(crate) fn forget_all(inner: &Inner) {
     let gone: Vec<Mount> = inner.state().mounts.drain().map(|(_, m)| m).collect();
@@ -491,7 +502,21 @@ fn file_path(path: &str) -> Result<PathBuf, FsError> {
     if !any {
         return Err(FsError::Denied);
     }
+    if shows_computers(&local) {
+        return Err(FsError::NotFound);
+    }
     Ok(local)
+}
+
+/// Whether `path` is where other computers' files are shown on this one,
+/// or in there: those are theirs to share, not ours, and two computers that
+/// open each other's files would otherwise go round in circles.
+fn shows_computers(path: &std::path::Path) -> bool {
+    otherdesk_platform::shown_computers_folder().is_some_and(|folder| {
+        let lower = |p: &std::path::Path| p.to_string_lossy().to_lowercase().trim_end_matches(['\\', '/']).to_owned();
+        let (path, folder) = (lower(path), lower(&folder));
+        path == folder || path.strip_prefix(&folder).is_some_and(|rest| rest.starts_with(['\\', '/']))
+    })
 }
 
 fn name_of(path: &str) -> String {
@@ -504,18 +529,21 @@ fn stat(path: &str) -> Result<FsInfo, FsError> {
     }
     if !path.contains('/') {
         let (name, root) = roots().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(path)).ok_or(FsError::NotFound)?;
-        return Ok(fs::metadata(&root).map(|m| info_of(name.clone(), &m)).unwrap_or_else(|_| folder(name)));
+        return Ok(drive_info(name, &root));
     }
     Ok(info_of(name_of(path), &fs::metadata(file_path(path)?).map_err(fs_error)?))
+}
+
+/// A drive as a folder of the top level, with its name.
+fn drive_info(name: String, root: &std::path::Path) -> FsInfo {
+    let info = fs::metadata(root).map(|m| info_of(name.clone(), &m)).unwrap_or_else(|_| folder(name));
+    FsInfo { label: otherdesk_platform::drive_label(root), ..info }
 }
 
 fn list(path: &str) -> Result<Vec<FsInfo>, FsError> {
     if path.is_empty() {
         // Drives without a disk in them still show, as empty folders.
-        return Ok(roots()
-            .into_iter()
-            .map(|(name, root)| fs::metadata(&root).map(|m| info_of(name.clone(), &m)).unwrap_or_else(|_| folder(name)))
-            .collect());
+        return Ok(roots().into_iter().map(|(name, root)| drive_info(name, &root)).collect());
     }
     let dir = if path.contains('/') {
         file_path(path)?
@@ -525,6 +553,11 @@ fn list(path: &str) -> Result<Vec<FsInfo>, FsError> {
     let mut out = Vec::new();
     for entry in fs::read_dir(&dir).map_err(fs_error)? {
         let Ok(entry) = entry else { continue };
+        let Ok(kind) = entry.file_type() else { continue };
+        // Another computer shown here, reached by any way (links included).
+        if kind.is_dir() && is_link(&entry) && otherdesk_platform::shows_other_computer(&entry.path()) {
+            continue;
+        }
         // A name that isn't valid Unicode couldn't be asked for again.
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
         let Ok(mut meta) = entry.metadata() else { continue };
@@ -539,8 +572,22 @@ fn list(path: &str) -> Result<Vec<FsInfo>, FsError> {
     Ok(out)
 }
 
+/// A link, junction or mounted volume: only these can lead to another
+/// computer.
+fn is_link(entry: &fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        entry.metadata().is_ok_and(|m| m.file_attributes() & 0x400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        entry.file_type().is_ok_and(|t| t.is_symlink())
+    }
+}
+
 fn folder(name: String) -> FsInfo {
-    FsInfo { name, dir: true, size: 0, attributes: 0x10, created: 0, accessed: 0, modified: 0 }
+    FsInfo { name, dir: true, size: 0, attributes: 0x10, created: 0, accessed: 0, modified: 0, label: None }
 }
 
 #[cfg(windows)]
@@ -555,6 +602,7 @@ fn info_of(name: String, meta: &Metadata) -> FsInfo {
         created: meta.creation_time(),
         accessed: meta.last_access_time(),
         modified: meta.last_write_time(),
+        label: None,
     }
 }
 
@@ -577,6 +625,7 @@ fn info_of(name: String, meta: &Metadata) -> FsInfo {
         created: time(meta.created()),
         accessed: time(meta.accessed()),
         modified: time(meta.modified()),
+        label: None,
     }
 }
 
@@ -1018,7 +1067,15 @@ mod tests {
 
         share_drives(&b, false);
         wait_for("the drive to go", || drive_of(&a, &b).is_none());
-        assert!(!std::path::Path::new(&format!("{letter}\\")).exists(), "{letter} is gone");
+        let gone = std::path::Path::new(&letter);
+        // Shown in a folder, an empty one stays while the two are paired,
+        // for its entry next to This PC to open.
+        assert!(fs::read_dir(gone).map_or(true, |mut d| d.next().is_none()), "{letter} is empty");
+        assert!(!otherdesk_platform::shows_other_computer(gone), "{letter} is unmounted");
+
+        // Unpaired, nothing is left of it.
+        a.unpair(b.id()).unwrap();
+        wait_for("the folder to go", || !gone.exists());
     }
 
     #[test]

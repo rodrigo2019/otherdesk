@@ -19,7 +19,8 @@ mod win32;
 pub use clipboard::{ClipData, Clipboard, FileSource, Image, MemoryClipboard, VirtualFile, system_clipboard};
 pub use desktops::{Desktop, DesktopEditor, DesktopId, Desktops, MemoryDesktops, system_desktops};
 pub use drives::{
-    DriveMounter, DriveSource, MountedDrive, disk_space, local_drives, set_attributes, system_drive_mounter,
+    DriveMounter, DriveSource, MountedDrive, disk_space, drive_label, local_drives, set_attributes,
+    shown_computers_folder, shows_other_computer, system_drive_mounter,
 };
 pub use input::{Held, InputEvent, InputInjector, InputSink, MouseButton};
 pub use lossless::{LosslessDecoder, LosslessEncoder};

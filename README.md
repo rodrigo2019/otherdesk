@@ -218,18 +218,27 @@ H.264. CLI: `quality best|balanced|saver|lossless`.
 
 The two computers must run the same version of Otherdesk (protocol 12).
 
-## Another computer's files in This PC
+## Another computer's files in Explorer
 
-A paired computer can show up in Explorer's **This PC** as a drive of its
-own, named after it, next to your disks, the way a phone does with Phone
-Link. Inside are its drives (`C`, `D`…) as folders, and you can open, copy,
-change, rename and delete anything there, as the person signed in on that
-computer could.
+A paired computer can show up in Explorer's navigation pane, named after it,
+at the same level as **This PC**, the way OneDrive does. Inside are its
+drives as disks, with their names and a disk's icon (`OS (C:)`, `Data (D:)`…),
+and you can open, copy, change, rename and delete anything there, as the
+person signed in on that computer could.
+
+The entry stays for as long as the two computers are paired, empty while the
+other one isn't connected, and goes when you unpair them. Explorer reads its
+navigation pane when it starts, so a computer you just paired shows there
+from the next time Explorer starts (signing out and in, or restarting
+Explorer); until then, **Open** in the Files section opens it all the same.
+The files are in `%LOCALAPPDATA%\Otherdesk\Computers\<name>`. If that folder
+can't be used, the computer shows in **This PC** as a drive letter instead
+(`Z:`, counting down).
 
 That is a lot to hand over, so each computer decides: it is off until you
 turn on **Let paired computers open this computer's files** in the **Files**
 section on the computer whose files they are (CLI: `drives on|off`). Turning
-it off takes the drive away from the others at once. The Files section shows
+it off takes its files away from the others at once. The Files section shows
 which computers have yours open, and next to each connected computer, where
 its files are here (**Open** shows them in Explorer; CLI: `open N`).
 
@@ -254,7 +263,7 @@ nothing is copied ahead of time.
 - [x] Show the peer's screen on its desktop (Windows)
 - [x] Mouse and keyboard on the peer's screen (Windows)
 - [x] Pick which of the other computer's monitors to see
-- [x] The other computer's files in This PC, as a drive (Windows, with WinFsp)
+- [x] The other computer's files in Explorer, next to This PC, its drives as disks (Windows, with WinFsp)
 - [ ] Adapt video quality to the network
 - [ ] Sound; the lock screen and UAC prompts (needs a service)
 - [ ] Linux and macOS

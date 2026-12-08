@@ -92,7 +92,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
         actions = actions.child(button_with(
             p,
             &format!("drive/open/{key}"),
-            &format!("Open {path}"),
+            if is_letter(path) { format!("Open {path}") } else { "Open files".to_owned() }.as_str(),
             Some(&icons::FOLDER_OPEN),
             Kind::Secondary,
             act(move |s, _| s.with_node(|n| n.show_drive(id))),
@@ -590,9 +590,9 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
                 let key = computer.to_hex();
                 let (detail, action) = match &c.drive {
                     None => ("Doesn't share its files".to_owned(), None),
-                    Some(DriveState::Opening) => ("Adding it to This PC…".to_owned(), None),
+                    Some(DriveState::Opening) => ("Adding it to Explorer…".to_owned(), None),
                     Some(DriveState::Ready(path)) => (
-                        format!("In This PC as {path}"),
+                        where_drive_is(&c.name, path),
                         Some(button_with(
                             p,
                             &format!("drive/open/{key}"),
@@ -643,7 +643,7 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
             p,
             "theirs",
             "Other computers' files",
-            Some("A connected computer that shares its files shows up in This PC as a drive."),
+            Some("A connected computer that shares its files shows up in Explorer, next to This PC, with its drives inside."),
         )),
         theirs,
     ));
@@ -692,4 +692,16 @@ pub fn this_computer(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
         Some("How other computers running Otherdesk see this one.".into()),
         vec![section("me", None, group(p, "me", fields))],
     )
+}
+
+/// Whether a computer's files are shown as a drive letter, like `Z:`,
+/// rather than in a folder of their own.
+fn is_letter(path: &str) -> bool {
+    let path = path.trim_end_matches('\\');
+    path.len() == 2 && path.ends_with(':')
+}
+
+/// Where Explorer shows a computer's files, said for people.
+fn where_drive_is(name: &str, path: &str) -> String {
+    if is_letter(path) { format!("In This PC as {path}") } else { format!("In Explorer as {name}, next to This PC") }
 }

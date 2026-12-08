@@ -507,16 +507,18 @@ impl Node {
 
     /// Forgets a paired computer, on both sides if it's connected.
     pub fn unpair(&self, id: DeviceId) -> Result<()> {
-        let writer = {
+        let (writer, names) = {
             let mut st = self.0.state();
+            let names = names_of(&st, id);
             st.paired.remove(&id)?;
             st.last_addr.remove(&id);
-            st.sessions.get(&id).map(|s| s.writer.clone())
+            (st.sessions.get(&id).map(|s| s.writer.clone()), names)
         };
         if let Some(w) = writer {
             send_on(&w, &Message::Unpair);
             lock(&w).shutdown();
         }
+        crate::drives::unpaired(&self.0, id, names);
         self.0.changed();
         Ok(())
     }
@@ -815,6 +817,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
     let serial = inner.next_serial.fetch_add(1, Ordering::SeqCst);
     let initiator = if dialed { inner.me.id } else { remote };
     let writer = Arc::new(Mutex::new(ch.writer));
+    let mut forgotten = None;
     let pairing = {
         let mut st = inner.state();
         st.dialing.remove(&remote);
@@ -836,6 +839,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
         } else {
             // One side forgot the other: start over on both.
             if trusted_here {
+                forgotten = Some(names_of(&st, remote));
                 let _ = st.paired.remove(&remote);
                 st.last_addr.remove(&remote);
             }
@@ -847,6 +851,9 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, dialed: bool, expected: Op
         );
         matches!(phase, Phase::Pairing { .. })
     };
+    if let Some(names) = forgotten {
+        crate::drives::unpaired(inner, remote, names);
+    }
     inner.changed();
     if pairing && !dialed {
         (inner.notify)(Event::PairingRequested { id: remote, name });
@@ -912,9 +919,14 @@ fn read_loop(
             Message::Drives(open) => crate::drives::offered(inner, remote, serial, open),
             Message::PairReject => return Ok(()),
             Message::Unpair => {
-                let mut st = inner.state();
-                st.paired.remove(&remote)?;
-                st.last_addr.remove(&remote);
+                let names = {
+                    let mut st = inner.state();
+                    let names = names_of(&st, remote);
+                    st.paired.remove(&remote)?;
+                    st.last_addr.remove(&remote);
+                    names
+                };
+                crate::drives::unpaired(inner, remote, names);
                 return Ok(());
             }
             Message::Clipboard(content) => {
@@ -1097,6 +1109,15 @@ impl Read for Incoming {
         self.left -= n as u64;
         Ok(n)
     }
+}
+
+/// The names computer `id` is known by here: as paired, and as connected.
+fn names_of(st: &State, id: DeviceId) -> Vec<String> {
+    let mut names: Vec<String> = st.paired.get(&id).map(|p| p.name.clone()).into_iter().collect();
+    if let Some(s) = st.sessions.get(&id).filter(|s| !names.contains(&s.name)) {
+        names.push(s.name.clone());
+    }
+    names
 }
 
 #[cfg(test)]

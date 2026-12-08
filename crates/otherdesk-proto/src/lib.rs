@@ -285,6 +285,11 @@ pub struct FsInfo {
     pub created: u64,
     pub accessed: u64,
     pub modified: u64,
+    /// A drive's own name (its volume label, like `OS`), for the folders of
+    /// the top level only; `None` everywhere else, and from computers that
+    /// don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// Why a request failed.
@@ -842,14 +847,16 @@ mod tests {
             created: 1,
             accessed: 2,
             modified: 3,
+            label: None,
         };
         let requests = [
             (FsRequest { id: 1, op: FsOp::List { path: "C/Users".into() } }, vec![]),
             (FsRequest { id: 2, op: FsOp::Write { handle: 7, offset: None, len: 3, within: false } }, vec![1, 2, 3]),
             (FsRequest { id: 3, op: FsOp::Rename { from: "C/a".into(), to: "C/b".into(), replace: true } }, vec![]),
         ];
+        let drive = FsInfo { name: "C".into(), dir: true, label: Some("OS".into()), ..info.clone() };
         let replies = [
-            (FsReply { id: 1, result: Ok(FsOk::List(vec![info.clone()])) }, vec![]),
+            (FsReply { id: 1, result: Ok(FsOk::List(vec![info.clone(), drive])) }, vec![]),
             (FsReply { id: 2, result: Ok(FsOk::Data { len: 4 }) }, vec![9, 8, 7, 6]),
             (FsReply { id: 3, result: Err(FsError::Other("não".into())) }, vec![]),
             (FsReply { id: 4, result: Ok(FsOk::Written { len: 3, info }) }, vec![]),
@@ -870,6 +877,16 @@ mod tests {
         for r in &replies {
             assert_eq!(&read_fs_reply(&mut reader).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn a_drive_label_is_optional_both_ways() {
+        // From a computer that doesn't send labels.
+        let old = r#"{"name":"C","dir":true,"size":0,"attributes":16,"created":0,"accessed":0,"modified":0}"#;
+        let info: FsInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(info.label, None);
+        // And none is sent for files, which older computers expect.
+        assert!(!serde_json::to_string(&info).unwrap().contains("label"));
     }
 
     #[test]
