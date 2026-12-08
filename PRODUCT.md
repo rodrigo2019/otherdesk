@@ -58,7 +58,7 @@ between computers that have compared a 6-digit pairing code.
 - Virtual desktops can be made by Otherdesk on Windows 11 23H2+; elsewhere people
   make them and pick which computer each shows.
 - Showing another computer's drive needs WinFsp on the computer that looks.
-- Both computers must run the same Otherdesk version (protocol 12).
+- Both computers must run the same Otherdesk version (protocol 15).
 - Not yet: adaptive quality, sound, lock screen/UAC, Linux and macOS.
 
 ## Brand Commitments

@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use otherdesk_core::{
-    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, Me, Node, NodeConfig,
-    PairingCode, Settings, Snapshot, Status,
+    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, InternetStatus, Me, Node,
+    NodeConfig, PairingCode, Settings, Snapshot, Status,
 };
 use otherdesk_update::{Download, Release, State as UpdateState, Updates};
 use rune::{
@@ -379,6 +379,7 @@ fn sample_me() -> Me {
         port: 47_480,
         addresses: vec!["192.168.100.20".parse().unwrap(), "2001:db8::8".parse().unwrap()],
         clipboard: true,
+        internet: InternetStatus::Off,
     }
 }
 
@@ -390,6 +391,7 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
         can_wake: status == Status::Paired,
         status,
         drive: None,
+        over_internet: false,
     }
 }
 

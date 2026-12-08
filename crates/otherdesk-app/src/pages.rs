@@ -3,7 +3,9 @@
 
 use std::net::IpAddr;
 
-use otherdesk_core::{Computer, DriveState, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec};
+use otherdesk_core::{
+    Computer, DriveState, InternetStatus, Settings, Snapshot, Status, StreamQuality, StreamSettings, VideoCodec,
+};
 use otherdesk_update::Download;
 use rune::{Align, El, col, el, icon, row, text};
 
@@ -75,6 +77,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
     let id = c.id;
     let key = id.to_hex();
     let (state, words) = match c.status {
+        Status::Connected if c.over_internet => (Presence::Here, "Connected over the internet"),
         Status::Connected => (Presence::Here, "Connected"),
         _ if c.addresses.is_empty() => (Presence::Away, "Not on the network"),
         _ => (Presence::Away, "Not connected"),
@@ -736,11 +739,27 @@ pub fn this_computer(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
         field("id", "ID", me.id.short(), true),
         field("addresses", "Addresses", addresses, true),
         field("port", "Port", me.port.to_string(), true),
+        field("internet", "Internet", internet_words(&me.internet, net.settings.internet.as_deref()), false),
     ];
     (
         Some("How other computers running Otherdesk see this one.".into()),
         vec![section("me", None, group(p, "me", fields)), updates_section(s, p)],
     )
+}
+
+/// Whether paired computers reach this one over the internet, in words.
+fn internet_words(status: &InternetStatus, server: Option<&str>) -> String {
+    let server = match server {
+        Some("n0") => "number 0's test servers".to_owned(),
+        Some(url) => url.trim_start_matches("https://").trim_end_matches('/').to_owned(),
+        None => String::new(),
+    };
+    match status {
+        InternetStatus::Off => "Off: local network only".into(),
+        InternetStatus::Connecting => format!("Connecting to {server}…"),
+        InternetStatus::Online => format!("On, through {server}"),
+        InternetStatus::Failed(why) => format!("Not working: {why}"),
+    }
 }
 
 /// This build's version, what GitHub last said and what can be done about it.

@@ -9,6 +9,10 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Added
+
+- Paired computers reach each other over the internet, peer to peer with [iroh](https://iroh.computer) (QUIC, hole punching, a relay when that fails), with Otherdesk's own encryption on top. Pairing still happens on the local network; afterwards each tells the other how to reach it, and they reconnect over the internet when the network doesn't find them. Clipboard, files, drives and screens all work this way. Set the relay with `otherdesk internet URL` (or `n0` for n0's public servers, `off` to stop); `internet` in settings.json keeps it. Protocol 15.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added
