@@ -10,8 +10,9 @@ use crate::version::is_plain;
 /// The repository releases are published to, from `Cargo.toml`.
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
-/// The architecture this build was compiled for, as setup's name spells it.
-/// An x64 build running emulated on ARM64 asks for x64.
+/// The architecture this build was compiled for, as the setup's name spells
+/// it: each setup installs only on its own kind of processor, so this is the
+/// one an installed copy needs.
 pub const ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
 
 /// What GitHub may answer with, at most: a release with its notes.

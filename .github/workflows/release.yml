@@ -4,10 +4,11 @@
 #     git push origin v0.2.0
 #
 # The tag is `v` and the version in the root Cargo.toml ([workspace.package]).
-# The release gets the setup, Otherdesk-<version>-x64-setup.exe, and its
-# SHA-256 in Otherdesk-<version>-x64-setup.exe.sha256. The app finds it
-# through GitHub's latest release (crates/otherdesk-update): installed
-# copies download it, check it and offer "Restart to update". A tag with a
+# The release gets both setups, Otherdesk-<version>-x64-setup.exe and
+# Otherdesk-<version>-arm64-setup.exe, each with its SHA-256 in a .sha256
+# next to it. The app finds them through GitHub's latest release
+# (crates/otherdesk-update): installed copies download the one for their
+# processor, check it and offer "Restart to update". A tag with a
 # suffix (v0.2.0-rc1) makes a pre-release, which the app doesn't offer.
 
 name: Release
@@ -48,7 +49,7 @@ jobs:
       - name: Install Rust
         run: |
           $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          rustup toolchain install $channel --profile minimal
+          rustup toolchain install $channel --profile minimal --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
 
@@ -58,7 +59,9 @@ jobs:
       - name: Test the updater
         run: cargo test --locked -p otherdesk-update
 
-      - name: Build the setup
+      # Both, each for its own target; the runner's Visual Studio has the
+      # MSVC x64 and ARM64 build tools.
+      - name: Build the setups
         run: .\scripts\installer.ps1
 
       - name: Publish the release
@@ -66,11 +69,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = "${{ steps.version.outputs.version }}"
-          $setup = Get-Item "dist\installer\Otherdesk-$version-x64-setup.exe"
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup.FullName).Hash.ToLowerInvariant()
-          $sha = "$($setup.FullName).sha256"
-          [IO.File]::WriteAllText($sha, "$hash  $($setup.Name)`n")
+          $files = @()
+          foreach ($arch in @("x64", "arm64")) {
+              $setup = Get-Item "dist\installer\Otherdesk-$version-$arch-setup.exe"
+              $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup.FullName).Hash.ToLowerInvariant()
+              $sha = "$($setup.FullName).sha256"
+              [IO.File]::WriteAllText($sha, "$hash  $($setup.Name)`n")
+              $files += $setup.FullName, $sha
+          }
           $flags = @("--title", "Otherdesk $version", "--generate-notes", "--verify-tag")
           if ($version.Contains("-")) { $flags += "--prerelease" }
-          gh release create "${{ github.ref_name }}" $setup.FullName $sha @flags
+          gh release create "${{ github.ref_name }}" @files @flags
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed." }

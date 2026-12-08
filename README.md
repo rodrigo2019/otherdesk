@@ -79,8 +79,10 @@ git push origin v0.2.0
 ```
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) checks that
-the tag matches `Cargo.toml`, builds the setup on Windows and publishes the
-release with `Otherdesk-<version>-x64-setup.exe` and its `.sha256`. A tag with
+the tag matches `Cargo.toml`, builds both setups on Windows and publishes the
+release with `Otherdesk-<version>-x64-setup.exe`,
+`Otherdesk-<version>-arm64-setup.exe` and a `.sha256` for each; the app
+downloads the one for its processor. A tag with
 a suffix (`v0.2.0-rc1`) makes a pre-release, which the app doesn't offer.
 
 ## Try it
