@@ -6,6 +6,7 @@
 //!
 //! ```sh
 //! cargo run -p otherdesk-app                                                   # tray + window
+//! cargo run -p otherdesk-app -- --tray                                         # tray only (starting with Windows)
 //! cargo run -p otherdesk-app -- --list-scenes                                  # sample states
 //! cargo run -p otherdesk-app -- --snap target/ui.png --scene pairing --scale 2 # render headless
 //! ```
@@ -197,6 +198,9 @@ fn main() {
     // A sample scene opened in a real window stays a sample: no network to
     // overwrite it and no second tray icon next to a running Otherdesk.
     let sample = std::env::args().any(|a| a == "--scene");
+    // Started with Windows: only the tray icon, until it's clicked or a
+    // computer asks to pair.
+    let tray_only = std::env::args().any(|a| a == "--tray");
     let handle = app.handle();
     let slot = tray.clone();
     let app = app.on_ready(move |_| {
@@ -205,7 +209,12 @@ fn main() {
             return;
         }
         match make_tray(handle.clone()) {
-            Ok(t) => *slot = Some(t),
+            Ok(t) => {
+                *slot = Some(t);
+                if tray_only {
+                    handle.close();
+                }
+            }
             Err(err) => eprintln!("otherdesk: no tray icon: {err}"),
         }
         start_node(handle.clone());

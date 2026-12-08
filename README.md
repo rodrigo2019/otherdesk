@@ -19,6 +19,35 @@ the clipboard is shared between them.
 > screen on a virtual desktop, with your mouse and keyboard working on it.
 > See the [roadmap](#roadmap).
 
+## Install
+
+On Windows, run `Otherdesk-<version>-x64-setup.exe` on each computer. It asks
+for administrator once and installs, each a box you can untick:
+
+- **Otherdesk** in Program Files, in the Start menu, through the firewall, and
+  `otherdesk` on PATH for the command line;
+- **the Otherdesk service**, so paired computers can use this one locked, on
+  the sign-in screen and on administrator prompts (see
+  [the service](#locked-signing-in-uac-prompts-the-service));
+- **starting with Windows**, in the tray;
+- **[WinFsp](https://winfsp.dev)**, for other computers' files in Explorer,
+  offered only where it isn't installed yet.
+
+Running a newer setup updates it in place, service included; Settings → Apps
+removes it, leaving your identity and paired computers in
+`%APPDATA%\Otherdesk`.
+
+Building the setup needs [Inno Setup](https://jrsoftware.org/isdl.php) 6.6 or
+later:
+
+```powershell
+.\scripts\installer.ps1
+```
+
+It builds the release, downloads WinFsp's installer once into
+`installer\deps` (checked against a pinned SHA-256) and writes the setup to
+`dist\installer`. `installer\art\generate.py` draws the wizard's images.
+
 ## Try it
 
 You need [rustup](https://rustup.rs); it installs the Rust version this repo pins
@@ -151,7 +180,8 @@ terminal run as administrator:
 otherdesk service install
 ```
 
-Windows asks once. The service starts with Windows and keeps a *screen host*
+Windows asks once. The setup installs it too, unless its box is unticked.
+The service starts with Windows and keeps a *screen host*
 running as SYSTEM on the computer's own screen (port 47481, opened in the
 firewall), which follows it onto the lock screen and UAC prompts; the
 other computer uses it whenever it answers, and the app otherwise. With it:
@@ -300,7 +330,7 @@ which computers have yours open, and next to each connected computer, where
 its files are here (**Open** shows them in Explorer; CLI: `open N`).
 
 Showing the drive needs [WinFsp](https://winfsp.dev), a free driver that lets
-programs add drives to Windows, installed on the computer that *looks*; the
+programs add drives to Windows (the setup installs it), on the computer that *looks*; the
 computer whose files they are needs nothing extra. Without WinFsp, Otherdesk
 says so in the Files section and works as before. Files travel over the same
 encrypted connection as everything else, read and written as you use them, so

@@ -1,0 +1,282 @@
+﻿; Otherdesk's setup: the app (otherdesk-app.exe) and the command line and
+; service (otherdesk.exe) in Program Files, and, each a box on the Tasks
+; page, the Otherdesk service, WinFsp for other computers' files in
+; Explorer, starting with Windows and a desktop icon. Built by
+; scripts\installer.ps1, which passes the version and the WinFsp installer.
+;
+; Saved as UTF-8 with a byte-order mark: without one ISCC reads it as ANSI
+; and the Portuguese messages arrive garbled.
+
+; WizardStyle=modern dynamic and the scaled wizard images need 6.6.
+#if Ver < EncodeVer(6, 6, 0)
+  #error Inno Setup 6.6 or later is needed; this is Inno Setup {#DecodeVer(Ver)}.
+#endif
+
+; The version has one home: [workspace.package] version in the root
+; Cargo.toml, which scripts\installer.ps1 passes as /DMyAppVersion=X.Y.Z.
+#ifndef MyAppVersion
+  #error MyAppVersion is not defined. Build with scripts\installer.ps1.
+#endif
+
+#define MyAppName "Otherdesk"
+#define MyAppExe "otherdesk-app.exe"
+#define MyCliExe "otherdesk.exe"
+#define MyBuild SourcePath + "\..\target\release"
+#define MyArt SourcePath + "\art"
+; The service's name (crates\otherdesk-platform\src\win32\service.rs).
+#define MyService "Otherdesk"
+
+[Setup]
+AppId={{D6F102F8-410D-4585-A327-D218022FA4A8}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher=Otherdesk
+AppPublisherURL=https://github.com/rodrigo2019/otherdesk
+VersionInfoVersion={#MyAppVersion}
+; The service runs as SYSTEM, so the program lives where only
+; administrators can change it -- and exactly there: the service looks for
+; itself in %ProgramFiles%\Otherdesk (installed_exe in service.rs).
+PrivilegesRequired=admin
+DefaultDirName={autopf}\{#MyAppName}
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+UninstallDisplayName={#MyAppName}
+UninstallDisplayIcon={app}\{#MyAppExe}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+OutputDir={#SourcePath}\..\dist\installer
+OutputBaseFilename=Otherdesk-{#MyAppVersion}-x64-setup
+Compression=lzma2/ultra64
+SolidCompression=yes
+; An update closes the running app (the tray icon) to replace it; the
+; finish page starts it again.
+CloseApplications=force
+RestartApplications=no
+; The folder with otherdesk.exe goes on PATH: `otherdesk wake NAME` in any
+; new terminal.
+ChangesEnvironment=yes
+; The look: Windows 11's wizard, light or dark with the system, with
+; Otherdesk's panel and mark at every display scale (installer\art, drawn
+; by generate.py).
+WizardStyle=modern dynamic
+DisableWelcomePage=no
+WizardImageFile={#MyArt}\side-100.bmp,{#MyArt}\side-150.bmp,{#MyArt}\side-200.bmp,{#MyArt}\side-250.bmp
+WizardSmallImageFile={#MyArt}\small-100.bmp,{#MyArt}\small-150.bmp,{#MyArt}\small-200.bmp,{#MyArt}\small-250.bmp
+WizardImageFileDynamicDark={#MyArt}\side-100.bmp,{#MyArt}\side-150.bmp,{#MyArt}\side-200.bmp,{#MyArt}\side-250.bmp
+WizardSmallImageFileDynamicDark={#MyArt}\small-100.bmp,{#MyArt}\small-150.bmp,{#MyArt}\small-200.bmp,{#MyArt}\small-250.bmp
+WizardImageAlphaFormat=defined
+WizardImageStretch=no
+SetupIconFile={#SourcePath}\..\assets\brand\otherdesk.ico
+
+; Setup speaks the Windows display language when it is one of these.
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+
+[Messages]
+english.WelcomeLabel1=Welcome to Otherdesk
+english.WelcomeLabel2=This installs [name/ver] on your computer.%n%nOtherdesk turns a virtual desktop into another computer: its screen, mouse and keyboard, a shared clipboard and its files in Explorer.
+brazilianportuguese.WelcomeLabel1=Bem-vindo ao Otherdesk
+brazilianportuguese.WelcomeLabel2=Isto instala o [name/ver] no seu computador.%n%nO Otherdesk transforma uma área de trabalho virtual em outro computador: a tela, o mouse e o teclado dele, uma área de transferência compartilhada e os arquivos dele no Explorer.
+english.FinishedHeadingLabel=Otherdesk is ready
+brazilianportuguese.FinishedHeadingLabel=O Otherdesk está pronto
+
+[CustomMessages]
+english.GroupThisComputer=This computer:
+brazilianportuguese.GroupThisComputer=Este computador:
+english.TaskService=Let paired computers use it locked, on the sign-in screen and on administrator prompts (Otherdesk service)
+brazilianportuguese.TaskService=Deixar computadores pareados usá-lo bloqueado, na tela de entrada e nos avisos de administrador (serviço do Otherdesk)
+english.TaskStartup=Start Otherdesk with Windows
+brazilianportuguese.TaskStartup=Iniciar o Otherdesk com o Windows
+english.GroupOtherComputers=Other computers:
+brazilianportuguese.GroupOtherComputers=Outros computadores:
+english.TaskWinFsp=Show their files in Explorer, next to This PC (installs WinFsp)
+brazilianportuguese.TaskWinFsp=Mostrar os arquivos deles no Explorer, ao lado de Este Computador (instala o WinFsp)
+english.InstallingWinFsp=Installing WinFsp...
+brazilianportuguese.InstallingWinFsp=Instalando o WinFsp...
+english.StartingService=Starting the Otherdesk service...
+brazilianportuguese.StartingService=Iniciando o serviço do Otherdesk...
+english.RemovingService=Removing the Otherdesk service...
+brazilianportuguese.RemovingService=Removendo o serviço do Otherdesk...
+english.WinFspFailed=WinFsp could not be installed (code %1). Otherdesk works without it, but other computers' files won't show in Explorer. Install it later from winfsp.dev.
+brazilianportuguese.WinFspFailed=Não foi possível instalar o WinFsp (código %1). O Otherdesk funciona sem ele, mas os arquivos dos outros computadores não aparecerão no Explorer. Instale-o depois em winfsp.dev.
+english.ServiceFailed=The Otherdesk service could not be started (code %1). Otherdesk works without it, but not on the lock screen. What happened is in C:\ProgramData\Otherdesk\service.log.
+brazilianportuguese.ServiceFailed=Não foi possível iniciar o serviço do Otherdesk (código %1). O Otherdesk funciona sem ele, mas não na tela de bloqueio. O que aconteceu está em C:\ProgramData\Otherdesk\service.log.
+
+[Tasks]
+Name: "service"; Description: "{cm:TaskService}"; GroupDescription: "{cm:GroupThisComputer}"
+Name: "startup"; Description: "{cm:TaskStartup}"; GroupDescription: "{cm:GroupThisComputer}"
+#ifdef WinFspMsi
+; Offered only where WinFsp isn't installed yet.
+Name: "winfsp"; Description: "{cm:TaskWinFsp}"; GroupDescription: "{cm:GroupOtherComputers}"; Check: WinFspMissing
+#endif
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+; Both are self-contained (the C runtime is built in). ignoreversion: they
+; carry no version resource setup could compare.
+[Files]
+Source: "{#MyBuild}\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyBuild}\{#MyCliExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourcePath}\..\LICENSE-MIT"; DestDir: "{app}\licenses"; DestName: "LICENSE-MIT.txt"; Flags: ignoreversion
+Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}\licenses"; DestName: "LICENSE-APACHE.txt"; Flags: ignoreversion
+#ifdef WinFspMsi
+; WinFsp's own unmodified installer (GPLv3 with the FLOSS exception),
+; run once and deleted.
+Source: "{#WinFspMsi}"; DestDir: "{tmp}"; DestName: "winfsp.msi"; Flags: deleteafterinstall; Tasks: winfsp
+#endif
+
+[Icons]
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
+; In the tray, no window: it opens from the icon, or when someone asks to pair.
+Name: "{autostartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Parameters: "--tray"; Tasks: startup
+
+[Run]
+; Without these Windows asks, the first time each one listens, whether to
+; let it through the firewall -- or silently blocks the computers looking
+; for it. The service adds the screen host's own rule (port 47481).
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Otherdesk"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Otherdesk"" dir=in action=allow program=""{app}\{#MyAppExe}"" enable=yes"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Otherdesk (command line)"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Otherdesk (command line)"" dir=in action=allow program=""{app}\{#MyCliExe}"" enable=yes"; Flags: runhidden
+; As the person who started setup, not as administrator.
+Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#MyAppExe} /F"; Flags: runhidden; RunOnceId: "CloseApp"
+; Stops and removes the service and its firewall rule, and puts back the
+; Ctrl+Alt+Del policy if installing it changed that.
+Filename: "{app}\{#MyCliExe}"; Parameters: "service uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "Service"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Otherdesk"""; Flags: runhidden; RunOnceId: "FirewallApp"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Otherdesk (command line)"""; Flags: runhidden; RunOnceId: "FirewallCli"
+
+; Each person's identity and paired computers (%APPDATA%\Otherdesk) stay:
+; installing again finds them.
+
+[Code]
+const
+  EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+
+function WinFspMissing(): Boolean;
+var
+  Dir: String;
+begin
+  // WinFsp writes its folder in the 32-bit registry view.
+  Result := not (RegQueryStringValue(HKLM32, 'SOFTWARE\WinFsp', 'InstallDir', Dir) and DirExists(Dir));
+end;
+
+function ServiceInstalled(): Boolean;
+begin
+  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#MyService}');
+end;
+
+// An update replaces otherdesk.exe, which the service and its screen host
+// run: stop them first (net stop waits until it has). The service starts
+// again once the new files are in.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  if ServiceInstalled() then
+    Exec(ExpandConstant('{sys}\net.exe'), 'stop {#MyService}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := '';
+end;
+
+procedure SetStatus(const Message: String);
+begin
+  WizardForm.StatusLabel.Caption := CustomMessage(Message);
+  WizardForm.FilenameLabel.Caption := '';
+end;
+
+procedure InstallWinFsp();
+var
+  Code: Integer;
+begin
+  SetStatus('InstallingWinFsp');
+  // 3010 and 1641: installed, and wants a restart Windows will get to.
+  if not Exec(ExpandConstant('{sys}\msiexec.exe'), ExpandConstant('/i "{tmp}\winfsp.msi" /qn /norestart'), '',
+      SW_HIDE, ewWaitUntilTerminated, Code) then
+    Code := -1;
+  if (Code <> 0) and (Code <> 3010) and (Code <> 1641) then
+    SuppressibleMsgBox(FmtMessage(CustomMessage('WinFspFailed'), [IntToStr(Code)]), mbError, MB_OK, IDOK);
+end;
+
+// `otherdesk service install` from Program Files: the service uses the
+// Otherdesk folder of whoever runs setup (their identity and paired
+// computers), the one the app they start afterwards uses.
+procedure InstallService();
+var
+  Code: Integer;
+begin
+  SetStatus('StartingService');
+  if not Exec(ExpandConstant('{app}\{#MyCliExe}'), 'service install', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Code := -1;
+  if Code <> 0 then
+    SuppressibleMsgBox(FmtMessage(CustomMessage('ServiceFailed'), [IntToStr(Code)]), mbError, MB_OK, IDOK);
+end;
+
+procedure RemoveService();
+var
+  Code: Integer;
+begin
+  SetStatus('RemovingService');
+  Exec(ExpandConstant('{app}\{#MyCliExe}'), 'service uninstall', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+function PathHas(const Path, Dir: String): Boolean;
+begin
+  Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Path) + ';') > 0;
+end;
+
+procedure AddToPath(const Dir: String);
+var
+  Path: String;
+begin
+  if not RegQueryStringValue(HKLM, EnvironmentKey, 'Path', Path) then
+    exit;
+  if PathHas(Path, Dir) then
+    exit;
+  if (Path <> '') and (Copy(Path, Length(Path), 1) <> ';') then
+    Path := Path + ';';
+  RegWriteExpandStringValue(HKLM, EnvironmentKey, 'Path', Path + Dir);
+end;
+
+procedure RemoveFromPath(const Dir: String);
+var
+  Path: String;
+  P: Integer;
+begin
+  if not RegQueryStringValue(HKLM, EnvironmentKey, 'Path', Path) then
+    exit;
+  Path := ';' + Path + ';';
+  P := Pos(';' + Uppercase(Dir) + ';', Uppercase(Path));
+  if P = 0 then
+    exit;
+  Delete(Path, P, Length(Dir) + 1);
+  Path := Copy(Path, 2, Length(Path) - 2);
+  RegWriteExpandStringValue(HKLM, EnvironmentKey, 'Path', Path);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    AddToPath(ExpandConstant('{app}'));
+#ifdef WinFspMsi
+    if WizardIsTaskSelected('winfsp') then
+      InstallWinFsp();
+#endif
+    if WizardIsTaskSelected('service') then
+      InstallService()
+    else if ServiceInstalled() then
+      // Unticked on an update: it goes.
+      RemoveService();
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RemoveFromPath(ExpandConstant('{app}'));
+end;
