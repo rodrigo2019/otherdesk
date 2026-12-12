@@ -21,6 +21,9 @@ pub struct Settings {
     /// Let paired computers see this one's screen (and, later, use its
     /// mouse and keyboard).
     pub share_screen: bool,
+    /// Let the paired computers that see this screen hear this computer's
+    /// sound too.
+    pub share_sound: bool,
     /// Let paired computers open this one's drives, with the access the
     /// person signed in here has. Off until turned on.
     pub share_drives: bool,
@@ -51,11 +54,23 @@ pub struct StreamSettings {
     /// that suits this screen best while it is shown here (and back
     /// after), so its picture fills this screen pixel for pixel.
     pub match_resolution: bool,
+    /// Play the other computer's sound here, while its screen shows. Not
+    /// asked of it at the start only: changing it changes the stream as it
+    /// goes.
+    pub sound: bool,
+}
+
+impl StreamSettings {
+    /// Whether a stream asked with `self` must start again to be as `now`
+    /// asks: sound changes as it goes.
+    pub(crate) fn restarts_for(&self, now: &StreamSettings) -> bool {
+        StreamSettings { sound: now.sound, ..*self } != *now
+    }
 }
 
 impl Default for StreamSettings {
     fn default() -> Self {
-        StreamSettings { quality: StreamQuality::Max, in_flight: 2, codec: None, match_resolution: true }
+        StreamSettings { quality: StreamQuality::Max, in_flight: 2, codec: None, match_resolution: true, sound: true }
     }
 }
 
@@ -65,6 +80,7 @@ impl Default for Settings {
             share_files: true,
             max_files_bytes: None,
             share_screen: true,
+            share_sound: true,
             share_drives: false,
             desktops: BTreeMap::new(),
             stream: StreamSettings::default(),
@@ -121,6 +137,7 @@ mod tests {
             share_files: false,
             max_files_bytes: Some(1 << 30),
             share_screen: false,
+            share_sound: false,
             share_drives: true,
             desktops: [("{D1}".to_owned(), "ab".repeat(32))].into(),
             stream: StreamSettings {
@@ -128,6 +145,7 @@ mod tests {
                 in_flight: 1,
                 codec: Some(VideoCodec::Av1),
                 match_resolution: false,
+                sound: false,
             },
             internet: Some("https://relay.example.com".into()),
         };
@@ -136,6 +154,14 @@ mod tests {
         // A file from an older version, without the newer settings.
         std::fs::write(home.path().join("settings.json"), "{}").unwrap();
         assert_eq!(Settings::load(home.path()).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn turning_sound_on_or_off_keeps_the_stream_going() {
+        let s = StreamSettings::default();
+        assert!(!s.restarts_for(&StreamSettings { sound: false, ..s }));
+        assert!(s.restarts_for(&StreamSettings { quality: StreamQuality::Saver, ..s }));
+        assert!(s.restarts_for(&StreamSettings { sound: false, in_flight: 1, ..s }));
     }
 
     #[test]

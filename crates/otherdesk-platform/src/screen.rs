@@ -1,6 +1,7 @@
 //! The screen: capturing this computer's, compressing it as video, and
 //! showing another computer's in a window.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ pub use otherdesk_proto::{Monitor, PointerShape, VideoCodec, VideoFormat};
 
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputInjector, InputSink, Shortcut};
+use crate::sound::{SoundCapture, SoundPlayer};
 use crate::{PlatformError, Result};
 
 /// A picture of a screen: 4 bytes per pixel in B, G, R, A order, rows top
@@ -143,6 +145,10 @@ pub type PickSink = Arc<dyn Fn(usize) + Send + Sync>;
 /// in the size given, or stops asking with `None`.
 pub type ThumbnailSink = Arc<dyn Fn(Option<(u32, u32)>) + Send + Sync>;
 
+/// Where a viewer sends the person's choice to hear the other computer's
+/// sound (`true`) or mute it.
+pub type SoundSink = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// How to compress a screen as video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoOptions {
@@ -225,6 +231,13 @@ pub trait Viewer: Send + Sync {
     /// The shortcuts the other computer can do, offered as buttons while
     /// the window sends its input; none hides them.
     fn shortcuts(&self, _offered: &[Shortcut]) {}
+    /// Whether the other computer's sound plays here (`Some(true)`) or is
+    /// muted, offered as a button; `None` hides it (that computer doesn't
+    /// share its sound).
+    fn sound(&self, _playing: Option<bool>) {}
+    /// Where to send the person's choice to hear or mute the other
+    /// computer's sound, or nowhere with `None`.
+    fn set_sound(&self, _choose: Option<SoundSink>) {}
 }
 
 /// Everything screen sharing needs from the OS.
@@ -251,6 +264,15 @@ pub trait Screens: Send + Sync {
     /// it.
     fn thumbnails(&self, _most: (u32, u32)) -> Result<Vec<Frame>> {
         Ok(Vec::new())
+    }
+    /// Captures the sound this computer plays, for a computer watching its
+    /// screen to hear.
+    fn sound(&self) -> Result<Box<dyn SoundCapture>> {
+        Err(PlatformError::Unsupported)
+    }
+    /// Plays another computer's sound here.
+    fn speakers(&self) -> Result<Box<dyn SoundPlayer>> {
+        Err(PlatformError::Unsupported)
     }
 }
 
@@ -726,6 +748,12 @@ struct MemoryScreensState {
     encoders: Vec<VideoOptions>,
     /// The watchers' screens captures were asked to suit.
     matched: Vec<(u32, u32)>,
+    /// Sound playing on this "computer", not captured yet.
+    sound: VecDeque<f32>,
+    /// Sound captures open now.
+    capturing: usize,
+    /// Sound its speakers played, from other computers.
+    heard: Vec<f32>,
 }
 
 impl MemoryScreens {
@@ -760,6 +788,21 @@ impl MemoryScreens {
         self.lock().viewers.clone()
     }
 
+    /// Plays `samples` on this "computer": the next sound captured.
+    pub fn play_sound(&self, samples: &[f32]) {
+        self.lock().sound.extend(samples);
+    }
+
+    /// Whether its sound is being captured now.
+    pub fn capturing_sound(&self) -> bool {
+        self.lock().capturing > 0
+    }
+
+    /// The sound its speakers played so far, from other computers.
+    pub fn heard(&self) -> Vec<f32> {
+        self.lock().heard.clone()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, MemoryScreensState> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -788,6 +831,7 @@ impl Screens for MemoryScreens {
             pointer: Mutex::new(None),
             thumbnails: Mutex::default(),
             shortcuts: Mutex::default(),
+            sound: Mutex::default(),
         });
         self.lock().viewers.push(v.clone());
         Ok(v)
@@ -800,6 +844,48 @@ impl Screens for MemoryScreens {
     fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<Frame>> {
         Ok(self.lock().screen.iter().map(|f| f.shrink_to_fit(most.0, most.1)).collect())
     }
+
+    fn sound(&self) -> Result<Box<dyn SoundCapture>> {
+        self.lock().capturing += 1;
+        Ok(Box::new(MemorySoundCapture(self.clone())))
+    }
+
+    fn speakers(&self) -> Result<Box<dyn SoundPlayer>> {
+        Ok(Box::new(MemorySpeakers(self.clone())))
+    }
+}
+
+/// Captures what [`MemoryScreens::play_sound`] played.
+struct MemorySoundCapture(MemoryScreens);
+
+impl SoundCapture for MemorySoundCapture {
+    fn read(&mut self, out: &mut Vec<f32>, timeout: Duration) -> Result<()> {
+        let mut st = self.0.lock();
+        if st.sound.is_empty() {
+            drop(st);
+            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            return Ok(());
+        }
+        out.extend(st.sound.drain(..));
+        Ok(())
+    }
+}
+
+impl Drop for MemorySoundCapture {
+    fn drop(&mut self) {
+        self.0.lock().capturing -= 1;
+    }
+}
+
+/// Keeps what it plays, at once, for [`MemoryScreens::heard`].
+struct MemorySpeakers(MemoryScreens);
+
+impl SoundPlayer for MemorySpeakers {
+    fn play(&mut self, samples: &[f32]) {
+        self.0.lock().heard.extend_from_slice(samples);
+    }
+
+    fn clear(&mut self) {}
 }
 
 /// Records what it replays, letting go of what is still held at the end
@@ -881,6 +967,8 @@ pub struct MemoryViewer {
     /// Where it asks for thumbnails, and the ones it got, by monitor.
     thumbnails: Mutex<(Option<ThumbnailSink>, Vec<Option<Frame>>)>,
     shortcuts: Mutex<Vec<Shortcut>>,
+    /// The sound button as it shows, and where it sends the choice.
+    sound: Mutex<(Option<bool>, Option<SoundSink>)>,
 }
 
 impl MemoryViewer {
@@ -911,6 +999,18 @@ impl MemoryViewer {
     /// The latest thumbnail of each monitor, as far as any came.
     pub fn thumbnails(&self) -> Vec<Option<Frame>> {
         self.thumbnails.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    /// The sound button: `None` while hidden, else whether sound plays.
+    pub fn sound_shown(&self) -> Option<bool> {
+        self.sound.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Plays the person pressing the sound button to hear (`true`) or mute
+    /// the other computer: true if the window had somewhere to tell.
+    pub fn choose_sound(&self, on: bool) -> bool {
+        let choose = self.sound.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
+        choose.map(|choose| choose(on)).is_some()
     }
 
     /// Plays the person using mouse or keyboard on the window: true if the
@@ -952,6 +1052,14 @@ impl Viewer for MemoryViewer {
 
     fn shortcuts(&self, offered: &[Shortcut]) {
         *self.shortcuts.lock().unwrap_or_else(|e| e.into_inner()) = offered.to_vec();
+    }
+
+    fn sound(&self, playing: Option<bool>) {
+        self.sound.lock().unwrap_or_else(|e| e.into_inner()).0 = playing;
+    }
+
+    fn set_sound(&self, choose: Option<SoundSink>) {
+        self.sound.lock().unwrap_or_else(|e| e.into_inner()).1 = choose;
     }
 }
 

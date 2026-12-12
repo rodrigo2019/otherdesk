@@ -9,6 +9,10 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Added
+
+- The other computer's sound plays here while its screen shows: what plays on its speakers, captured with WASAPI loopback, sent as Opus (48 kHz stereo, 10 ms packets, 128 kbit/s) on the screen's own connection and played on this computer's default output. A small buffer (40 ms) keeps it in step with the picture: sound that falls behind is skipped rather than heard late, and nothing is sent while it is silent. The **Sound** button in the notch at the top of the screen turns it on and off; **Play their sound here** under streaming quality and `otherdesk hear on|off` do too, and `sound` in `stream` in settings.json keeps it. Sound stops while another desktop shows, and nothing is captured while nobody listens. **Let them hear this computer's sound** under screen sharing, or `otherdesk sound on|off` (`share_sound`), keeps this computer's sound to itself. Opus comes from `unsafe-libopus`, libopus translated to Rust, so nothing new to install to build it. A computer on an older version still shows and is shown, without sound: `Watch` asks for sound in a field older versions leave out, and only a computer that offers sound (`ScreenUpdate::Sound`) is sent `Sound` or `Audio`. Protocol stays 15.
+
 ### Fixed
 
 - `scripts/release.ps1` works on an ARM64 computer without clang on PATH: it finds Visual Studio's clang before its tests, as `scripts/installer.ps1` does for the ARM64 setup (both now share `scripts/clang.ps1`).

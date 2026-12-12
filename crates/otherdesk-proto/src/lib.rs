@@ -94,6 +94,11 @@ pub enum Message {
         /// is one pixel there. Older watchers leave it out: false.
         #[serde(default)]
         match_screen: bool,
+        /// The watcher can play sound: `Some(true)` asks for the screen's
+        /// side's sound now, `Some(false)` not yet (see [`Message::Sound`]).
+        /// Older watchers leave it out, and are never sent sound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sound: Option<bool>,
     },
     /// The screen stream starts after this frame.
     ScreenStart,
@@ -145,6 +150,10 @@ pub enum Message {
     Update,
     /// What the computer asked to `Update` does about it.
     Updating(UpdateReply),
+    /// From the computer watching: send this screen's sound (`true`) or
+    /// stop (`false`). Sent only to a screen's side that offered its sound
+    /// with [`ScreenUpdate::Sound`]: older ones don't know it.
+    Sound(bool),
 }
 
 /// The answer to [`Message::Update`].
@@ -463,6 +472,14 @@ pub enum ScreenUpdate {
     /// The shortcuts the screen's side can do for the watcher (see
     /// [`InputEvent::Shortcut`]): sent once, before the first picture.
     Shortcuts(Vec<Shortcut>),
+    /// Whether the screen's side shares its sound: sent only to watchers
+    /// that said they can play it (`Watch { sound: Some(_) }`), once before
+    /// the first picture and again when it changes.
+    Sound { shared: bool },
+    /// 10 ms of the screen's side's sound, as one Opus packet (48 kHz,
+    /// stereo). Sent only while the watcher asks for it, and nothing at
+    /// all while nothing plays.
+    Audio(Vec<u8>),
 }
 
 /// One of a computer's monitors.
@@ -529,10 +546,12 @@ const UPDATE_POINTER: u8 = 5;
 const UPDATE_MONITORS: u8 = 6;
 const UPDATE_THUMBNAIL: u8 = 7;
 const UPDATE_SHORTCUTS: u8 = 8;
+const UPDATE_SOUND: u8 = 9;
+const UPDATE_AUDIO: u8 = 10;
 
 /// Writes a [`ScreenUpdate`]: a 4-byte length, a kind byte, then for video
 /// a 2-byte width and height, a format byte (the codec, plus 0x80 for full
-/// color) and the data, for status UTF-8 text.
+/// color) and the data, for status UTF-8 text, for audio the Opus packet.
 pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Result<(), ProtoError> {
     let mut head = Vec::with_capacity(9);
     let list;
@@ -579,6 +598,14 @@ pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Resu
             head.push(UPDATE_SHORTCUTS);
             list = shortcuts.iter().map(|s| s.code()).collect::<Vec<u8>>();
             &list
+        }
+        ScreenUpdate::Sound { shared } => {
+            head.extend([UPDATE_SOUND, u8::from(*shared)]);
+            &[]
+        }
+        ScreenUpdate::Audio(packet) => {
+            head.push(UPDATE_AUDIO);
+            packet
         }
     };
     let len = head.len() + body.len();
@@ -635,6 +662,8 @@ pub fn read_update<R: Read + ?Sized>(r: &mut R) -> Result<ScreenUpdate, ProtoErr
         Some(UPDATE_SHORTCUTS) => {
             Ok(ScreenUpdate::Shortcuts(body[1..].iter().filter_map(|&c| Shortcut::from_code(c)).collect()))
         }
+        Some(UPDATE_SOUND) if body.len() == 2 => Ok(ScreenUpdate::Sound { shared: body[1] != 0 }),
+        Some(UPDATE_AUDIO) => Ok(ScreenUpdate::Audio(body.split_off(1))),
         Some(UPDATE_POINTER) if body.len() == 2 => match body[1] {
             0 => Ok(ScreenUpdate::Pointer(None)),
             code => PointerShape::from_code(code).map(|s| ScreenUpdate::Pointer(Some(s))).ok_or_else(bad),
@@ -898,7 +927,19 @@ mod tests {
                 in_flight: 1,
                 codecs: vec![VideoCodec::H264, VideoCodec::Av1],
                 match_screen: true,
+                sound: None,
             },
+            Message::Watch {
+                width: 1,
+                height: 1,
+                quality: StreamQuality::Max,
+                in_flight: 2,
+                codecs: vec![],
+                match_screen: false,
+                sound: Some(false),
+            },
+            Message::Sound(true),
+            Message::Sound(false),
             Message::ScreenStart,
             Message::ScreenError("off".into()),
             Message::Keyframe,
@@ -987,6 +1028,10 @@ mod tests {
             ScreenUpdate::Thumbnail { monitor: 0, png: vec![] },
             ScreenUpdate::Shortcuts(Shortcut::ALL.to_vec()),
             ScreenUpdate::Shortcuts(vec![]),
+            ScreenUpdate::Sound { shared: true },
+            ScreenUpdate::Sound { shared: false },
+            ScreenUpdate::Audio(vec![0xFC, 0xFF, 0xFE]),
+            ScreenUpdate::Audio(vec![]),
         ];
         let mut wire = Vec::new();
         for u in &updates {
@@ -996,6 +1041,49 @@ mod tests {
         for u in &updates {
             assert_eq!(&read_update(&mut reader).unwrap(), u);
         }
+    }
+
+    /// Sound comes without a new protocol version: a watcher from before
+    /// it sends no `sound`, and a screen's side from before it ignores the
+    /// field.
+    #[test]
+    fn watching_with_sound_reads_on_both_sides_of_it() {
+        let old = br#"{"Watch":{"width":8,"height":8,"quality":"Max","in_flight":1,"codecs":["H264"]}}"#;
+        let Message::Watch { sound, match_screen, .. } = serde_json::from_slice(old).unwrap() else {
+            panic!("not a Watch");
+        };
+        assert_eq!((sound, match_screen), (None, false));
+        let quiet = Message::Watch {
+            width: 8,
+            height: 8,
+            quality: StreamQuality::Max,
+            in_flight: 1,
+            codecs: vec![],
+            match_screen: false,
+            sound: None,
+        };
+        assert!(!serde_json::to_string(&quiet).unwrap().contains("sound"));
+
+        // `Watch` as builds before sound read it.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        enum Before {
+            Watch {
+                width: u16,
+                height: u16,
+                quality: StreamQuality,
+                in_flight: u8,
+                codecs: Vec<VideoCodec>,
+                #[serde(default)]
+                match_screen: bool,
+            },
+        }
+        let Message::Watch { width, height, quality, in_flight, codecs, match_screen, .. } = quiet else {
+            unreachable!()
+        };
+        let asking = Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound: Some(true) };
+        let json = serde_json::to_vec(&asking).unwrap();
+        assert!(matches!(serde_json::from_slice(&json).unwrap(), Before::Watch { width: 8, .. }));
     }
 
     #[test]

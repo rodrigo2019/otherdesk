@@ -6,7 +6,8 @@
 //! panel with a live thumbnail of each of the other computer's monitors,
 //! and clicking one shows it; under them, buttons for the shortcuts
 //! Windows keeps to itself (Task Manager, Lock), which no key pressed
-//! here can send. It is drawn here, in software, into a window
+//! here can send, and one turning the other computer's sound on and off
+//! here. It is drawn here, in software, into a window
 //! with per-pixel alpha (rounded corners, a soft shadow, springs and eased
 //! animation, crisp at any scale), and never takes the keyboard from the
 //! viewer.
@@ -158,6 +159,8 @@ pub(crate) struct Hooks {
     pub thumbnails: Box<Ask>,
     /// Do a shortcut on the other computer.
     pub shortcut: Box<dyn Fn(Shortcut)>,
+    /// Play the other computer's sound here, or not.
+    pub sound: Box<dyn Fn(bool)>,
 }
 
 thread_local! {
@@ -220,6 +223,12 @@ impl Notch {
     /// shortcuts, the notch hides.
     pub fn set_keys(&self, keys: Vec<Shortcut>) {
         with(|s| s.set_keys(keys));
+    }
+
+    /// Whether the other computer's sound plays here, for its button;
+    /// `None` without one (it doesn't share its sound).
+    pub fn set_sound(&self, sound: Option<bool>) {
+        with(|s| s.set_sound(sound));
     }
 
     /// A new thumbnail of monitor `monitor`.
@@ -597,10 +606,12 @@ struct Labels {
     main: Option<Text>,
 }
 
-/// A shortcut button's name and keys, made for one scale.
+/// A shortcut button's name and keys, made for one scale; the sound
+/// button's name and whether it is on.
 struct KeyLabel {
     name: Text,
     caps: Vec<Text>,
+    on: bool,
 }
 
 impl KeyLabel {
@@ -622,7 +633,10 @@ struct State {
     picking: bool,
     /// The shortcuts offered, if any.
     keys: Vec<Shortcut>,
-    /// Either: the notch shows.
+    /// Whether the other computer's sound plays here, when it shares it:
+    /// its button comes after the shortcuts.
+    sound: Option<bool>,
+    /// Any of them: the notch shows.
     wanted: bool,
     shown: bool,
     layout: Layout,
@@ -671,6 +685,7 @@ impl State {
             showing: 0,
             picking: false,
             keys: Vec::new(),
+            sound: None,
             wanted: false,
             shown: false,
             layout: Layout::new(&[], &[], 1.0, f32::MAX),
@@ -728,10 +743,18 @@ impl State {
         }
     }
 
+    fn set_sound(&mut self, sound: Option<bool>) {
+        if sound != self.sound {
+            self.sound = sound;
+            self.key_labels = None;
+            self.refresh(false);
+        }
+    }
+
     /// Shows or hides the notch and lays it out for what it offers now;
     /// `restart` asks a new stream for thumbnails again.
     fn refresh(&mut self, restart: bool) {
-        self.wanted = self.picking || !self.keys.is_empty();
+        self.wanted = self.picking || !self.keys.is_empty() || self.sound.is_some();
         if !self.wanted {
             self.close_now();
         }
@@ -1007,6 +1030,10 @@ impl State {
             if i >= cards {
                 if let Some(&shortcut) = self.keys.get(i - cards) {
                     (self.hooks.shortcut)(shortcut);
+                } else if let Some(on) = self.sound {
+                    // Flips here at once; the stream follows.
+                    self.set_sound(Some(!on));
+                    (self.hooks.sound)(!on);
                 }
             } else if i != self.showing {
                 (self.hooks.pick)(i);
@@ -1148,17 +1175,25 @@ impl State {
         self.labels = Some((scale, labels));
     }
 
-    /// The shortcuts' buttons' widths at `scale`, their labels made for it.
+    /// The buttons' widths at `scale` (the shortcuts', then the sound's),
+    /// their labels made for it.
     fn key_widths(&mut self, scale: f32) -> Vec<f32> {
         if self.key_labels.as_ref().is_none_or(|(s, _)| *s != scale) {
             let fonts = Fonts::new(scale);
+            let sound = self.sound.map(|on| KeyLabel {
+                name: fonts.text("Sound", true),
+                caps: vec![fonts.tag(if on { "On" } else { "Off" })],
+                on,
+            });
             let labels = self
                 .keys
                 .iter()
                 .map(|k| KeyLabel {
                     name: fonts.text(k.name(), true),
                     caps: k.keys().iter().map(|key| fonts.tag(key)).collect(),
+                    on: false,
                 })
+                .chain(sound)
                 .collect();
             self.key_labels = Some((scale, labels));
         }
@@ -1222,7 +1257,8 @@ impl State {
         if self.animations { -((1.0 - c / fade.max(0.001)) * SETTLE * self.layout.scale).round() } else { 0.0 }
     }
 
-    /// The shortcuts' buttons: each its name, and its keys as keycaps.
+    /// The buttons: each shortcut's name and its keys as keycaps; the
+    /// sound's name, and On in the accent color or Off.
     fn paint_keys(&mut self, canvas: &mut Canvas, shape: &Shape, p: f32, fade: f32, now: Instant) {
         let l = self.layout.clone();
         let s = l.scale;
@@ -1247,12 +1283,14 @@ impl State {
             let gap = (KEYCAP_GAP * s).round();
             let caps = lab.caps.iter().map(|t| t.width as f32).sum::<f32>() + gap * (lab.caps.len() as f32 - 1.0);
             let mut x = (right - (KEY_PAD_X * s).round() - caps).round();
+            let (tint, fill, edge, cap_ink) =
+                if lab.on { (self.accent, 0.22, 0.55, INK) } else { (WHITE, 0.06, 0.16, INK_SOFT) };
             for cap in &lab.caps {
                 let y = middle(cap);
                 let (w, h) = (cap.width as f32, cap.height as f32);
-                canvas.fill_box(shape, x, y, w, h, 4.0 * s, WHITE, 0.06 * c);
-                canvas.stroke_box(shape, x, y, w, h, 4.0 * s, 1.0, WHITE, 0.16 * c, true);
-                canvas.text(shape, cap, x, y, INK_SOFT, c, right);
+                canvas.fill_box(shape, x, y, w, h, 4.0 * s, tint, fill * c);
+                canvas.stroke_box(shape, x, y, w, h, 4.0 * s, 1.0, tint, edge * c, true);
+                canvas.text(shape, cap, x, y, cap_ink, c, right);
                 x += w + gap;
             }
         }
@@ -2111,15 +2149,21 @@ mod tests {
     #[test]
     #[ignore]
     fn notch_pictures() {
-        let hooks = Hooks { pick: Box::new(|_| {}), thumbnails: Box::new(|_| {}), shortcut: Box::new(|_| {}) };
+        let hooks = Hooks {
+            pick: Box::new(|_| {}),
+            thumbnails: Box::new(|_| {}),
+            shortcut: Box::new(|_| {}),
+            sound: Box::new(|_| {}),
+        };
         let mut s = State::new(HWND::default(), HWND::default(), hooks);
         s.monitors = monitors();
         s.thumbs = vec![None, None];
         // The second monitor and the Lock button under the pointer.
-        s.hovers = [0.0, 1.0, 0.0, 0.0, 1.0].map(Tween::still).to_vec();
+        s.hovers = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0].map(Tween::still).to_vec();
         s.hover = Some(1);
         s.picking = true;
         s.keys = Shortcut::ALL.to_vec();
+        s.sound = Some(true);
         s.wanted = true;
         s.animations = true;
         for scale in [1.0, 1.5] {
