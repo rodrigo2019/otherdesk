@@ -11,6 +11,7 @@ repository.workspace = true
 otherdesk-proto.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+unsafe-libopus.workspace = true
 zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]

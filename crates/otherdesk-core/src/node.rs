@@ -810,6 +810,23 @@ impl Inner {
         self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Plays other computers' sound here, or not, from the window showing
+    /// one: kept like any setting.
+    pub(crate) fn set_stream_sound(&self, on: bool) {
+        let settings = {
+            let mut settings = lock(&self.settings);
+            if settings.stream.sound == on {
+                return;
+            }
+            settings.stream.sound = on;
+            settings.clone()
+        };
+        if let Err(e) = settings.save(&self.home) {
+            eprintln!("otherdesk: can't save the settings: {e}");
+        }
+        self.changed();
+    }
+
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1290,13 +1307,14 @@ fn run_connection(
             return Ok(());
         }
         // A paired computer showing our screen.
-        Message::Watch { width, height, quality, in_flight, codecs, match_screen } if !dialed => {
+        Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound } if !dialed => {
             let request = crate::screen::Request {
                 most: (u32::from(width), u32::from(height)),
                 quality,
                 in_flight,
                 codecs,
                 match_screen,
+                sound,
             };
             crate::screen::serve(inner, remote, ch, request);
             return Ok(());
@@ -1494,6 +1512,7 @@ fn read_loop(
             | Message::DrivesStart
             | Message::DrivesError(_)
             | Message::Thumbnails(_)
+            | Message::Sound(_)
             | Message::Update
             | Message::Updating(_) => {}
         }

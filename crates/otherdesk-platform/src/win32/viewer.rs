@@ -69,14 +69,15 @@ use crate::Result;
 use crate::clipboard::os_error;
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputSink, MouseButton, Shortcut};
-use crate::screen::{Frame, Monitor, PickSink, PointerShape, ThumbnailSink, Viewer};
+use crate::screen::{Frame, Monitor, PickSink, PointerShape, SoundSink, ThumbnailSink, Viewer};
 
 const WM_UPDATE: u32 = WM_APP + 1;
 const WM_QUIT_VIEWER: u32 = WM_APP + 2;
 const WM_POINTER_SHAPE: u32 = WM_APP + 3;
 const WM_MONITORS: u32 = WM_APP + 4;
 const WM_THUMBNAILS: u32 = WM_APP + 5;
-/// Input started or stopped going to the other computer.
+/// Input started or stopped going to the other computer, or what the
+/// notch's buttons offer changed.
 const WM_INPUT_CHANGED: u32 = WM_APP + 6;
 const FRAME_CLASS: PCWSTR = w!("OtherdeskViewer");
 const PICTURE_CLASS: PCWSTR = w!("OtherdeskViewerPicture");
@@ -110,6 +111,10 @@ struct Slot {
     thumbnails: Option<ThumbnailSink>,
     /// Thumbnails come, until the window takes them.
     thumbnails_came: Vec<(usize, Frame)>,
+    /// Whether the other computer's sound plays here, while it shares it.
+    sound: Option<bool>,
+    /// Where to tell the person's choice to play it or not.
+    choose_sound: Option<SoundSink>,
 }
 
 pub(crate) struct WindowViewer {
@@ -208,6 +213,17 @@ impl Viewer for WindowViewer {
         self.slot().thumbnails = ask;
     }
 
+    fn sound(&self, playing: Option<bool>) {
+        let before = std::mem::replace(&mut self.slot().sound, playing);
+        if before != playing {
+            self.post(WM_INPUT_CHANGED);
+        }
+    }
+
+    fn set_sound(&self, choose: Option<SoundSink>) {
+        self.slot().choose_sound = choose;
+    }
+
     fn thumbnail(&self, monitor: usize, frame: Frame) {
         let mut slot = self.slot();
         slot.thumbnails_came.retain(|(m, _)| *m != monitor);
@@ -293,7 +309,7 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
             None,
         )
         .map_err(fail)?;
-        let (pick_slot, ask_slot, key_slot) = (slot.clone(), slot.clone(), slot.clone());
+        let (pick_slot, ask_slot, key_slot, sound_slot) = (slot.clone(), slot.clone(), slot.clone(), slot.clone());
         let notch = Notch::create(
             hwnd,
             instance,
@@ -311,6 +327,16 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                 shortcut: Box::new(move |shortcut| {
                     trace(format!("shortcut {shortcut:?} from the notch"));
                     send_input(&key_slot, InputEvent::Shortcut(shortcut));
+                }),
+                sound: Box::new(move |on| {
+                    let choose = {
+                        let mut slot = lock(&sound_slot);
+                        slot.sound = Some(on);
+                        slot.choose_sound.clone()
+                    };
+                    if let Some(choose) = choose {
+                        choose(on);
+                    }
                 }),
             },
         )?;
@@ -502,11 +528,12 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 Some(LRESULT(0))
             }
             WM_INPUT_CHANGED => {
-                let keys = {
+                let (keys, sound) = {
                     let slot = lock(&w.slot);
-                    if slot.input.is_some() { slot.shortcuts.clone() } else { Vec::new() }
+                    (if slot.input.is_some() { slot.shortcuts.clone() } else { Vec::new() }, slot.sound)
                 };
                 w.notch.set_keys(keys);
+                w.notch.set_sound(sound);
                 Some(LRESULT(0))
             }
             WM_THUMBNAILS => {
