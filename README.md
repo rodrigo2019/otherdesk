@@ -11,7 +11,8 @@ Switch desktops (`Ctrl+Win+→`) and you're on your other computer, full screen,
 with your mouse and keyboard. Switch back and you're on your own again.
 
 <p align="center">
-  <img src="assets/demo.gif" alt="Switching from this computer's desktop to another computer's desktop and back" width="800">
+  <img src="assets/demo.gif" alt="Illustration: Ctrl+Win+Right slides from this computer's desktop to a paired computer's desktop, where the pointer works its terminal, and Ctrl+Win+Left slides back" width="800">
+  <br><sub>An illustration (<a href="assets/demo/generate.py">drawn by a script</a>), not a recording.</sub>
 </p>
 
 - **Pair with a code.** Both screens show the same 6-digit code; confirm, and
