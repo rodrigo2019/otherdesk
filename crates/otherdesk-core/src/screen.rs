@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use otherdesk_platform::{
-    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, PointerShape, Rate, ScreenArea, Screens,
-    VideoCodec, VideoFormat, VideoOptions, Viewer, enlarge_to_fit, video_size,
+    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, PlatformError, PointerShape, Rate, SOUND_FRAME,
+    ScreenArea, Screens, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, VideoCodec, VideoFormat, VideoOptions,
+    Viewer, enlarge_to_fit, video_size,
 };
 use otherdesk_proto::{
     Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate, StreamQuality, read_message, read_update, write_message,
@@ -24,7 +25,7 @@ use crate::internet::Target;
 use crate::node::{
     CONNECT_TIMEOUT, DesktopView, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, Inner, Phase, Route, WAKING_FOR, spawn,
 };
-use crate::secure::{self, Channel};
+use crate::secure::{self, Channel, SecureWriter};
 use crate::settings::StreamSettings;
 
 /// How long a desktop's stream keeps going after switching away from it.
@@ -62,6 +63,14 @@ const POINTER_TRAIL: usize = 8;
 const THUMBNAIL_EVERY: Duration = Duration::from_millis(350);
 /// The biggest thumbnail a watcher may ask for, and accept.
 const THUMBNAIL_MOST: (u32, u32) = (640, 400);
+/// How often the host looks whether its sound is still shared.
+const SOUND_CHECK_EVERY: Duration = Duration::from_millis(500);
+/// Wait after the sound couldn't be captured before trying again.
+const SOUND_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// 10 ms of sound quieter than this throughout is silence, not sent: the
+/// watcher hears nothing then anyway, and each sound after it starts in
+/// step with the picture.
+const SILENCE: f32 = 1e-4;
 
 /// What a watcher asked for.
 pub(crate) struct Request {
@@ -73,6 +82,9 @@ pub(crate) struct Request {
     pub codecs: Vec<VideoCodec>,
     /// Switch the monitor to the display mode that suits `most` best.
     pub match_screen: bool,
+    /// Whether it wants this computer's sound now; `None` from a watcher
+    /// that knows nothing of sound, which is never sent any.
+    pub sound: Option<bool>,
 }
 
 /// How a quality is made: the video settings to try, best first (the
@@ -141,6 +153,18 @@ struct FromWatcher {
     thumbnails: Mutex<Option<(u32, u32)>>,
     /// Thumbnails taken (monitor, PNG), waiting to be sent.
     thumbnails_ready: Mutex<Vec<(u8, Vec<u8>)>>,
+    /// The watcher wants this computer's sound.
+    sound: AtomicBool,
+}
+
+/// The connection to the watcher, which the pictures and the sound share,
+/// each update whole.
+struct ToWatcher(Mutex<SecureWriter>);
+
+impl ToWatcher {
+    fn put(&self, update: &ScreenUpdate) -> std::result::Result<(), otherdesk_proto::ProtoError> {
+        write_update(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()), update)
+    }
 }
 
 /// Sends our screen to a paired computer, on the connection it opened for
@@ -173,7 +197,11 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
     // The watching side sends its mouse and keyboard and asks for
     // keyframes; it ends the stream by closing the connection. Whatever it
     // still held down is let go of then, when the injector goes.
-    let from = Arc::new(FromWatcher { keyframe: AtomicBool::new(true), ..Default::default() });
+    let from = Arc::new(FromWatcher {
+        keyframe: AtomicBool::new(true),
+        sound: AtomicBool::new(request.sound == Some(true)),
+        ..Default::default()
+    });
     *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
     let mut injector = screens.injector().ok();
     let shortcuts = injector.as_ref().map(|i| i.shortcuts()).unwrap_or_default();
@@ -207,6 +235,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                     Message::Shown => {
                         from.shown.fetch_add(1, Ordering::SeqCst);
                     }
+                    Message::Sound(on) => from.sound.store(on, Ordering::SeqCst),
                     Message::Input(event) => {
                         if let InputEvent::MouseTo { x, y } = event {
                             let mut trail = from.pointer.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,11 +265,17 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
             from.done.store(true, Ordering::SeqCst);
         });
     }
-    let mut writer = ch.writer;
-    if write_update(&mut writer, &ScreenUpdate::Shortcuts(shortcuts)).is_ok() {
-        let _ = stream(&*screens, capture, &mut writer, &from, &request);
+    let out = Arc::new(ToWatcher(Mutex::new(ch.writer)));
+    if out.put(&ScreenUpdate::Shortcuts(shortcuts)).is_ok() {
+        // Only a watcher that knows of sound is offered it.
+        if request.sound.is_some() {
+            let (inner, screens, out, from) = (inner.clone(), screens.clone(), out.clone(), from.clone());
+            spawn("otherdesk-sound", move || send_sound(&inner, &*screens, &out, &from));
+        }
+        let _ = stream(&*screens, capture, &out, &from, &request);
     }
-    writer.shutdown();
+    from.done.store(true, Ordering::SeqCst);
+    out.0.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
 
     inner.state().watchers.retain(|(s, _)| *s != serial);
     inner.changed();
@@ -249,7 +284,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
 fn stream(
     screens: &dyn Screens,
     mut capture: Box<dyn Capture>,
-    out: &mut crate::secure::SecureWriter,
+    out: &ToWatcher,
     from: &FromWatcher,
     request: &Request,
 ) -> crate::Result<()> {
@@ -276,7 +311,7 @@ fn stream(
     while !from.done.load(Ordering::SeqCst) {
         let thumbnails = std::mem::take(&mut *from.thumbnails_ready.lock().unwrap_or_else(|e| e.into_inner()));
         for (monitor, png) in thumbnails {
-            write_update(out, &ScreenUpdate::Thumbnail { monitor, png })?;
+            out.put(&ScreenUpdate::Thumbnail { monitor, png })?;
         }
         let asked = from.monitor.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(i) = asked.filter(|&i| i != capture.showing()) {
@@ -296,7 +331,7 @@ fn stream(
             let (list, showing) = &monitors;
             let showing = u8::try_from(*showing).unwrap_or(0);
             let list = list.iter().take(usize::from(u8::MAX)).copied().collect();
-            write_update(out, &ScreenUpdate::Monitors { showing, monitors: list })?;
+            out.put(&ScreenUpdate::Monitors { showing, monitors: list })?;
             monitors_told = Some(monitors);
         }
         let waiting = sent.saturating_sub(from.shown.load(Ordering::SeqCst)) >= in_flight;
@@ -317,7 +352,7 @@ fn stream(
         *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
         let status = capture.unavailable().map(str::to_owned);
         if status != told {
-            write_update(out, &ScreenUpdate::Status(status.clone().unwrap_or_default()))?;
+            out.put(&ScreenUpdate::Status(status.clone().unwrap_or_default()))?;
             if status.is_none() {
                 from.keyframe.store(true, Ordering::SeqCst);
             }
@@ -337,7 +372,7 @@ fn stream(
             shape => shape,
         };
         if pointer_told != Some(stand_in) {
-            write_update(out, &ScreenUpdate::Pointer(stand_in))?;
+            out.put(&ScreenUpdate::Pointer(stand_in))?;
             pointer_told = Some(stand_in);
         }
         if changed {
@@ -349,7 +384,7 @@ fn stream(
             Some(f) if told.is_none() && !waiting && early.is_zero() => f,
             _ => {
                 if last_sent.elapsed() > IDLE_EVERY {
-                    write_update(out, &ScreenUpdate::Idle)?;
+                    out.put(&ScreenUpdate::Idle)?;
                     last_sent = Instant::now();
                 }
                 continue;
@@ -376,7 +411,7 @@ fn stream(
                 sent += 1;
                 last_sent = Instant::now();
             } else if last_sent.elapsed() > IDLE_EVERY {
-                write_update(out, &ScreenUpdate::Idle)?;
+                out.put(&ScreenUpdate::Idle)?;
                 last_sent = Instant::now();
             }
             continue;
@@ -505,7 +540,7 @@ fn make_encoder(screens: &dyn Screens, w: u32, h: u32, videos: &[VideoOptions]) 
 }
 
 fn send_video(
-    out: &mut crate::secure::SecureWriter,
+    out: &ToWatcher,
     width: u32,
     height: u32,
     keyframe: bool,
@@ -515,8 +550,83 @@ fn send_video(
     let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
         return Err(crate::Error::Protocol);
     };
-    write_update(out, &ScreenUpdate::Video { width, height, keyframe, format, data })?;
+    out.put(&ScreenUpdate::Video { width, height, keyframe, format, data })?;
     Ok(())
+}
+
+/// Sends this computer's sound while the watcher wants it and this
+/// computer shares it, telling the watcher whether it does, until the
+/// stream ends. Captured only while sent.
+fn send_sound(inner: &Inner, screens: &dyn Screens, out: &ToWatcher, from: &FromWatcher) {
+    let mut told = None;
+    let mut checked: Option<Instant> = None;
+    let mut shared = false;
+    let mut unsupported = false;
+    let mut failed_at: Option<Instant> = None;
+    let mut capture: Option<Box<dyn SoundCapture>> = None;
+    let mut encoder: Option<SoundEncoder> = None;
+    let mut samples = Vec::new();
+    while !from.done.load(Ordering::SeqCst) {
+        if checked.is_none_or(|t| t.elapsed() >= SOUND_CHECK_EVERY) {
+            checked = Some(Instant::now());
+            shared = inner.settings().share_sound;
+        }
+        let wanted = shared && !unsupported && from.sound.load(Ordering::SeqCst);
+        if wanted && capture.is_none() && failed_at.is_none_or(|t| t.elapsed() >= SOUND_RETRY_AFTER) {
+            match screens.sound() {
+                Ok(c) => {
+                    capture = Some(c);
+                    failed_at = None;
+                }
+                Err(PlatformError::Unsupported) => unsupported = true,
+                Err(e) => {
+                    if failed_at.is_none() {
+                        eprintln!("otherdesk: can't capture this computer's sound: {e}");
+                    }
+                    failed_at = Some(Instant::now());
+                }
+            }
+        }
+        let offered = shared && !unsupported;
+        if told != Some(offered) {
+            if out.put(&ScreenUpdate::Sound { shared: offered }).is_err() {
+                return;
+            }
+            told = Some(offered);
+        }
+        let Some(c) = capture.as_mut().filter(|_| wanted) else {
+            // Nothing captured while nobody listens.
+            capture = None;
+            encoder = None;
+            samples.clear();
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        if c.read(&mut samples, Duration::from_millis(20)).is_err() {
+            capture = None;
+            continue;
+        }
+        while samples.len() >= SOUND_FRAME {
+            let frame: Vec<f32> = samples.drain(..SOUND_FRAME).collect();
+            if frame.iter().all(|s| s.abs() < SILENCE) {
+                continue;
+            }
+            let enc = match &mut encoder {
+                Some(e) => e,
+                None => match SoundEncoder::new() {
+                    Ok(e) => encoder.insert(e),
+                    Err(e) => {
+                        eprintln!("otherdesk: can't encode sound: {e}");
+                        return;
+                    }
+                },
+            };
+            let Ok(packet) = enc.encode(&frame) else { continue };
+            if out.put(&ScreenUpdate::Audio(packet)).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// Shows `peer`'s screen in `viewer` until the connection ends or
@@ -531,6 +641,7 @@ fn watch(
     viewer: &dyn Viewer,
     closer: &Mutex<Option<TcpStream>>,
     stopping: &AtomicBool,
+    hearing: &Arc<Hearing>,
 ) -> std::result::Result<(), String> {
     let screens = inner.screens.clone().ok_or("this computer can't show screens")?;
     let online = inner.internet().is_some();
@@ -560,7 +671,7 @@ fn watch(
         if stopping.load(Ordering::SeqCst) {
             return Ok(());
         }
-        match open_stream(inner, peer, name, viewer, closer, (route, target, timeout), &*screens) {
+        match open_stream(inner, peer, name, viewer, closer, (route, target, timeout), hearing) {
             Ok(ch) => {
                 opened = Some(ch);
                 break;
@@ -599,20 +710,39 @@ fn watch(
         let size = size.map(|(w, h)| (u16::try_from(w).unwrap_or(u16::MAX), u16::try_from(h).unwrap_or(u16::MAX)));
         let _ = peek.send(Message::Thumbnails(size));
     })));
-    // The window stops sending input, and offering monitors, however this
-    // ends.
-    struct TakeInput<'a>(&'a dyn Viewer);
+    hearing.asking().1 = Some(out.clone());
+    let (choice, home) = (hearing.clone(), Arc::downgrade(inner));
+    viewer.set_sound(Some(Arc::new(move |on| {
+        // Kept for the next time, and for every computer's screen.
+        if let Some(inner) = home.upgrade() {
+            inner.set_stream_sound(on);
+        }
+        choice.wanted.store(on, Ordering::SeqCst);
+        choice.ask();
+    })));
+    // The window stops sending input, offering monitors and sound, however
+    // this ends.
+    struct TakeInput<'a>(&'a dyn Viewer, &'a Hearing);
     impl Drop for TakeInput<'_> {
         fn drop(&mut self) {
             self.0.set_input(None);
             self.0.set_pick(None);
             self.0.set_thumbnails(None);
+            self.0.set_sound(None);
             self.0.monitors(&[], 0);
             self.0.shortcuts(&[]);
+            self.0.sound(None);
+            self.1.asking().1 = None;
         }
     }
-    let _input = TakeInput(viewer);
+    let _input = TakeInput(viewer, hearing);
 
+    // The other computer's sound: whether it shares it, what the window
+    // shows of it, and what plays it here, made when first heard.
+    let mut shared = false;
+    let mut sound_shown = None;
+    let mut speakers: Option<(Box<dyn SoundPlayer>, SoundDecoder)> = None;
+    let mut no_speakers = false;
     let mut showing = false;
     while !stopping.load(Ordering::SeqCst) {
         match read_update(&mut ch.reader).map_err(|e| text(&e))? {
@@ -659,9 +789,88 @@ fn watch(
                 }
             }
             ScreenUpdate::Shortcuts(offered) => viewer.shortcuts(&offered),
+            ScreenUpdate::Sound { shared: now } => {
+                shared = now;
+                hearing.understood.store(true, Ordering::SeqCst);
+                hearing.ask();
+            }
+            ScreenUpdate::Audio(packet) if shared && hearing.on() && !no_speakers => {
+                if speakers.is_none() {
+                    match screens
+                        .speakers()
+                        .map_err(|e| e.to_string())
+                        .and_then(|player| Ok((player, SoundDecoder::new().map_err(|e| e.to_string())?)))
+                    {
+                        Ok(made) => speakers = Some(made),
+                        Err(e) => {
+                            eprintln!("otherdesk: can't play {name}'s sound: {e}");
+                            no_speakers = true;
+                        }
+                    }
+                }
+                if let Some((player, decoder)) = &mut speakers
+                    && let Ok(samples) = decoder.decode(&packet)
+                {
+                    player.play(samples);
+                }
+            }
+            // Sent before the other computer heard it should stop.
+            ScreenUpdate::Audio(_) => {}
+        }
+        let show = shared.then(|| hearing.wanted.load(Ordering::SeqCst));
+        if show != sound_shown {
+            viewer.sound(show);
+            sound_shown = show;
+        }
+        // Silent at once, and the speakers let go of.
+        if !(shared && hearing.on()) {
+            speakers = None;
         }
     }
     Ok(())
+}
+
+/// Whether the other computer's sound plays here: while the person wants
+/// it (the setting, or the window's Sound button) and its desktop shows.
+/// The other computer is asked as either changes, so it sends sound only
+/// while it plays.
+#[derive(Default)]
+struct Hearing {
+    wanted: AtomicBool,
+    visible: AtomicBool,
+    /// The other computer offers sound, so it may be asked for it (one on
+    /// an older version knows nothing of it, and must not be).
+    understood: AtomicBool,
+    /// What it was last asked for, and the way to ask it while streaming.
+    asked: Mutex<(bool, Option<mpsc::Sender<Message>>)>,
+}
+
+impl Hearing {
+    fn new(wanted: bool) -> Self {
+        Hearing { wanted: AtomicBool::new(wanted), visible: AtomicBool::new(true), ..Default::default() }
+    }
+
+    fn on(&self) -> bool {
+        self.wanted.load(Ordering::SeqCst) && self.visible.load(Ordering::SeqCst)
+    }
+
+    fn asking(&self) -> std::sync::MutexGuard<'_, (bool, Option<mpsc::Sender<Message>>)> {
+        self.asked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Asks the other computer for its sound, or to stop it, if that
+    /// changed since it was last asked.
+    fn ask(&self) {
+        let on = self.on();
+        let mut asked = self.asking();
+        if self.understood.load(Ordering::SeqCst)
+            && asked.0 != on
+            && let Some(out) = &asked.1
+        {
+            let _ = out.send(Message::Sound(on));
+            asked.0 = on;
+        }
+    }
 }
 
 /// Where the screen host listens.
@@ -682,8 +891,9 @@ fn open_stream(
     viewer: &dyn Viewer,
     closer: &Mutex<Option<TcpStream>>,
     to: (Route, Target, Duration),
-    screens: &dyn Screens,
+    hearing: &Hearing,
 ) -> std::result::Result<Channel, String> {
+    let screens = inner.screens.clone().ok_or("this computer can't show screens")?;
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let (route, target, timeout) = to;
     let tcp = inner.open(peer, route, target, timeout).map_err(|e| text(&e))?;
@@ -709,7 +919,9 @@ fn open_stream(
         in_flight: wanted.in_flight,
         codecs,
         match_screen: wanted.match_resolution,
+        sound: Some(hearing.on()),
     };
+    hearing.asking().0 = hearing.on();
     write_message(&mut ch.writer, &watch).map_err(|e| text(&e))?;
     match read_message(&mut ch.reader).map_err(|e| text(&e))? {
         Message::Hello { version, .. } if version == PROTOCOL_VERSION => {}
@@ -744,6 +956,7 @@ struct Stream {
     closer: Arc<Mutex<Option<TcpStream>>>,
     stopping: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    hearing: Arc<Hearing>,
 }
 
 impl Stream {
@@ -861,10 +1074,16 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
                 view.told.clear();
             }
             // Asked for another quality: start again, right away.
-            if let Some(s) = view.stream.as_ref().filter(|s| s.settings != stream_settings) {
+            if let Some(s) = view.stream.as_ref().filter(|s| s.settings.restarts_for(&stream_settings)) {
                 s.stop();
                 view.stream = None;
                 view.retry_at = None;
+            }
+            // Heard only while it shows, as the setting says now.
+            if let Some(s) = &view.stream {
+                s.hearing.visible.store(visible, Ordering::SeqCst);
+                s.hearing.wanted.store(stream_settings.sound, Ordering::SeqCst);
+                s.hearing.ask();
             }
             let lingering = view.left_at.is_some_and(|t| now - t < LINGER);
             // Not connected, it may still be there, asleep (woken while it
@@ -924,18 +1143,21 @@ fn computer_name(inner: &Inner, id: DeviceId) -> String {
 /// Starts streaming `view`'s computer into it; a failure says why in the
 /// window unless `quietly`.
 fn start_stream(inner: &Arc<Inner>, view: &mut View, name: &str, quietly: bool) -> Stream {
+    let settings = inner.settings().stream;
     let stream = Stream {
-        settings: inner.settings().stream,
+        settings,
         closer: Arc::default(),
         stopping: Arc::default(),
         finished: Arc::default(),
+        hearing: Arc::new(Hearing::new(settings.sound)),
     };
     let (closer, stopping, finished) = (stream.closer.clone(), stream.stopping.clone(), stream.finished.clone());
+    let hearing = stream.hearing.clone();
     let (inner, viewer, peer, name) = (inner.clone(), view.viewer.clone(), view.computer, name.to_owned());
     // A failure waits a little before the next try.
     view.retry_at = Some(Instant::now() + RETRY_AFTER);
     spawn("otherdesk-screen", move || {
-        let result = watch(&inner, peer, &name, &*viewer, &closer, &stopping);
+        let result = watch(&inner, peer, &name, &*viewer, &closer, &stopping, &hearing);
         drop(inner);
         if !stopping.load(Ordering::SeqCst) && !(quietly && result.is_err()) {
             let why = match result {
@@ -1101,8 +1323,13 @@ mod tests {
         let b = node_with_screens(hb.path(), "desk-b", &screens_b, &desks_b);
         pair(&a, &b);
         screens_b.set_screen(Frame::filled(64, 32, [255, 0, 0, 255]));
-        let saver =
-            StreamSettings { quality: StreamQuality::Saver, in_flight: 1, codec: None, match_resolution: false };
+        let saver = StreamSettings {
+            quality: StreamQuality::Saver,
+            in_flight: 1,
+            codec: None,
+            match_resolution: false,
+            sound: true,
+        };
         a.set_settings(Settings { stream: saver, ..a.settings() }).unwrap();
 
         let laptop = desks_a.id(1);
@@ -1194,6 +1421,95 @@ mod tests {
         assert!(viewer_on(&screens_a, &desks_a.id(1)).unwrap().frame().is_none());
     }
 
+    /// 100 ms of a tone, loud enough to be sent.
+    fn tone() -> Vec<f32> {
+        (0..otherdesk_platform::sound_samples(100)).map(|i| ((i / 2) as f32 * 0.06).sin() * 0.5).collect()
+    }
+
+    #[test]
+    fn the_other_computers_sound_plays_while_its_screen_shows_and_is_wanted() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (screens_a, screens_b) = (MemoryScreens::new(), MemoryScreens::new());
+        let (desks_a, desks_b) = (MemoryDesktops::new(&["Main", "Laptop"]), MemoryDesktops::new(&["Main"]));
+        let a = node_with_screens(ha.path(), "desk-a", &screens_a, &desks_a);
+        let b = node_with_screens(hb.path(), "desk-b", &screens_b, &desks_b);
+        pair(&a, &b);
+        screens_b.set_screen(Frame::filled(8, 8, [1, 2, 3, 255]));
+
+        let laptop = desks_a.id(1);
+        a.set_desktop(&laptop, Some(b.id())).unwrap();
+        desks_a.switch_to(1);
+        wait_for("a window on that desktop", || viewer_on(&screens_a, &laptop).is_some());
+        let viewer = viewer_on(&screens_a, &laptop).unwrap();
+        wait_for("the window to offer B's sound", || viewer.sound_shown() == Some(true));
+        wait_for("B to capture its sound", || screens_b.capturing_sound());
+        wait_for("B's sound here", || {
+            screens_b.play_sound(&tone());
+            screens_a.heard().iter().any(|s| s.abs() > 0.1)
+        });
+
+        // Muted from the window: B stops capturing, and it is kept.
+        assert!(viewer.choose_sound(false));
+        wait_for("B to stop capturing", || !screens_b.capturing_sound());
+        assert!(!a.settings().stream.sound);
+        wait_for("the window to show it muted", || viewer.sound_shown() == Some(false));
+        let heard = screens_a.heard().len();
+        screens_b.play_sound(&tone());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(screens_a.heard().len(), heard, "heard while muted");
+
+        // On again from the settings, then not while another desktop shows.
+        a.set_settings(Settings { stream: StreamSettings { sound: true, ..a.settings().stream }, ..a.settings() })
+            .unwrap();
+        wait_for("B to capture again", || screens_b.capturing_sound());
+        wait_for("the window to show it on", || viewer.sound_shown() == Some(true));
+        desks_a.switch_to(0);
+        wait_for("B to stop while its desktop is hidden", || !screens_b.capturing_sound());
+        desks_a.switch_to(1);
+        wait_for("B to capture once it shows again", || screens_b.capturing_sound());
+
+        // B keeps its sound to itself: the window offers none.
+        b.set_settings(Settings { share_sound: false, ..b.settings() }).unwrap();
+        wait_for("the window to stop offering sound", || viewer.sound_shown().is_none());
+        wait_for("B to stop capturing", || !screens_b.capturing_sound());
+    }
+
+    #[test]
+    fn a_watcher_on_an_older_version_is_sent_no_sound() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let screens = MemoryScreens::new();
+        screens.set_screen(Frame::filled(8, 8, [1, 2, 3, 255]));
+        let a = node_with_screens(ha.path(), "desk-a", &screens, &MemoryDesktops::new(&["Main"]));
+        let b = crate::node::tests::node(hb.path(), "desk-b");
+        pair(&a, &b);
+        let tcp = TcpStream::connect(crate::node::tests::addr(&a)).unwrap();
+        let mut ch = secure::connect(tcp, &b.0.me).unwrap();
+        let watch = Message::Watch {
+            width: 1920,
+            height: 1080,
+            quality: StreamQuality::Max,
+            in_flight: 3,
+            codecs: vec![VideoCodec::Lossless],
+            match_screen: false,
+            sound: None,
+        };
+        write_message(&mut ch.writer, &watch).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::ScreenStart));
+        let started = Instant::now();
+        let mut pictures = 0;
+        while started.elapsed() < Duration::from_millis(600) {
+            screens.play_sound(&tone());
+            match read_update(&mut ch.reader).unwrap() {
+                ScreenUpdate::Sound { .. } | ScreenUpdate::Audio(_) => panic!("sound sent to an older watcher"),
+                ScreenUpdate::Video { .. } => pictures += 1,
+                _ => {}
+            }
+        }
+        assert!(pictures > 0);
+        assert!(!screens.capturing_sound());
+    }
+
     #[test]
     fn a_computer_that_is_not_paired_cannot_watch() {
         let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1210,6 +1526,7 @@ mod tests {
             in_flight: 2,
             codecs: vec![VideoCodec::H264],
             match_screen: true,
+            sound: None,
         };
         write_message(&mut ch.writer, &watch).unwrap();
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));

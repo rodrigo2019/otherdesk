@@ -16,6 +16,7 @@ mod lossless;
 mod net;
 mod screen;
 pub mod service;
+mod sound;
 #[cfg(windows)]
 mod win32;
 
@@ -30,8 +31,12 @@ pub use lossless::{LosslessDecoder, LosslessEncoder};
 pub use net::mac_addresses;
 pub use screen::{
     Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, Rate, ScreenArea,
-    Screens, ThumbnailSink, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12, bgra_to_nv12_pair,
+    Screens, SoundSink, ThumbnailSink, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12, bgra_to_nv12_pair,
     enlarge_to_fit, fit, nv12_pair_to_bgra, nv12_to_bgra, resize, system_screens, video_size,
+};
+pub use sound::{
+    SOUND_CHANNELS, SOUND_FRAME, SOUND_RATE, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, SoundQueue,
+    sound_samples,
 };
 
 pub type Result<T> = std::result::Result<T, PlatformError>;

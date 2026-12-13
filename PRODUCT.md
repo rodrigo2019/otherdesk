@@ -43,8 +43,8 @@ between computers that have compared a 6-digit pairing code.
   the tray menu. Ctrl+W closes the window, Ctrl+Q quits.
 - Sits beside Explorer, Task View and Windows Settings on Windows 11.
 - Areas people work in: paired and nearby computers (pairing with a code),
-  screen sharing and virtual desktops, streaming quality (quality preset, delay,
-  codec), the shared clipboard (files on/off, size limit), files/drives (sharing
+  screen sharing and virtual desktops (with the other computer's sound),
+  streaming quality (quality preset, delay, codec), the shared clipboard (files on/off, size limit), files/drives (sharing
   this computer's drives, showing others' in This PC via WinFsp), and this
   computer's identity (name, ID, addresses, port).
 - Live state matters: who is watching this screen, who has its files open, the
@@ -59,7 +59,9 @@ between computers that have compared a 6-digit pairing code.
   make them and pick which computer each shows.
 - Showing another computer's drive needs WinFsp on the computer that looks.
 - Both computers must run the same Otherdesk version (protocol 15).
-- Not yet: adaptive quality, sound, lock screen/UAC, Linux and macOS.
+- Sound plays only one way, from the computer shown to the one watching it; no
+  microphone.
+- Not yet: adaptive quality, Linux and macOS.
 
 ## Brand Commitments
 - Name: Otherdesk. Tagline: "Turn a virtual desktop into another computer."
