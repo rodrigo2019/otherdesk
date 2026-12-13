@@ -75,7 +75,7 @@ between computers that have compared a 6-digit pairing code.
 - Must not look like a gamer/RGB control panel: no neon, no exaggerated glow.
 
 ## Evidence on Hand
-README performance tables (PSNR, bitrates per quality preset) are real
+The performance tables in docs/GUIDE.md (PSNR, bitrates per quality preset) are real
 measurements. No customers, testimonials or usage numbers exist; do not invent any.
 
 ## Product Principles
