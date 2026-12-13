@@ -138,6 +138,18 @@ watching. CLI: `desktops` lists the desktops,
 `desktop new 1` makes one for computer 1, `desktop 2 1` makes desktop 2 show
 computer 1, `desktop 2 none` undoes it and `desktop 2 remove` removes it.
 
+### Sound
+
+While another computer's screen shows here, what plays on its speakers plays
+on this computer's default output, in step with the picture (sound that
+falls behind is skipped rather than heard late). The **Sound** button in the
+tab at the top of the screen turns it on and off; so do **Play their sound
+here** under streaming quality and `otherdesk hear on|off`. Sound stops while
+another desktop shows, and nothing is captured while nobody listens. **Let
+them hear this computer's sound** under screen sharing (`otherdesk sound
+on|off`) keeps a computer's sound to itself. It plays one way only, from the
+computer shown to the one watching it; there's no microphone.
+
 ### Locked, signing in, UAC prompts: the service
 
 Windows keeps the lock and sign-in screens, UAC prompts and programs run as
@@ -325,7 +337,7 @@ nothing is copied ahead of time.
 - [ ] Adapt video quality to the network
 - [x] The lock and sign-in screens, UAC prompts and Ctrl+Alt+Del, with a Windows service
 - [x] Wake a paired computer over the network (Wake-on-LAN)
-- [ ] Sound
+- [x] The other computer's sound, while its screen shows
 - [ ] Linux and macOS
 
 ## Related projects

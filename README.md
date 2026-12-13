@@ -8,7 +8,7 @@
 **Turn a virtual desktop into another computer.**
 
 Switch desktops (`Ctrl+Win+→`) and you're on your other computer, full screen,
-with your mouse and keyboard. Switch back and you're on your own again.
+with your mouse and keyboard, and its sound. Switch back and you're on your own again.
 
 <p align="center">
   <img src="assets/demo.gif" alt="Illustration: Ctrl+Win+Right slides from this computer's desktop to a paired computer's desktop, where the pointer works its terminal, and Ctrl+Win+Left slides back" width="800">
