@@ -48,7 +48,6 @@ It builds both setups, each for its own processor whatever this computer's is
 (`-Architecture x64` or `arm64` for one), downloads WinFsp's installer once into
 `installer\deps` (checked against a pinned SHA-256) and writes the setups to
 `dist\installer`. `installer\art\generate.py` draws the wizard's images.
-`assets\demo\generate.py` draws the README's animation (Pillow and ffmpeg).
 
 ## Releasing
 

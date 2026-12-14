@@ -7,12 +7,12 @@
 
 **Turn a virtual desktop into another computer.**
 
-Switch desktops (`Ctrl+Win+→`) and you're on your other computer, full screen,
+Switch desktops (`Ctrl+Win+←/→`) and you're on your other computer, full screen,
 with your mouse and keyboard, and its sound. Switch back and you're on your own again.
 
 <p align="center">
-  <img src="assets/demo.gif" alt="Illustration: Ctrl+Win+Right slides from this computer's desktop to a paired computer's desktop, where the pointer works its terminal, and Ctrl+Win+Left slides back" width="800">
-  <br><sub>An illustration (<a href="assets/demo/generate.py">drawn by a script</a>), not a recording.</sub>
+  <img src="assets/demo.gif" alt="A screen recording: a notebook's desktop slides away to a paired computer's screen, a line is typed in its Notepad, Otherdesk's tab at the top shows its three monitors, and the notebook's desktop slides back" width="800">
+  <br><sub>Recorded on a notebook: its own desktop, a paired computer's screen, and back.</sub>
 </p>
 
 - **Pair with a code.** Both screens show the same 6-digit code; confirm, and
