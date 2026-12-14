@@ -6,6 +6,26 @@ under **This computer**.
 
 ---
 
+## Version 0.3.0 - December 14, 2026
+
+### Hear the other computer
+
+While a paired computer's screen shows here, what plays on its speakers now plays on this computer too, in step with the picture. Videos, calls and alerts on that computer sound as if you were sitting at it.
+
+### Turn the sound on and off
+
+The **Sound** button at the top of their screen turns it on and off. **Play their sound here** under **Screen & streaming** does the same. Sound stops by itself when you switch to another desktop.
+
+### Keep a computer's sound to itself
+
+On a computer you don't want heard, turn off **Let them hear this computer's sound** under **Screen & streaming**. Its screen still shows on your other computers, in silence.
+
+### Both computers need this version
+
+A paired computer on an older version still shows its screen, without sound. Choose **Update it** next to it under **Paired computers** to bring it to this version.
+
+---
+
 ## Version 0.2.0 - December 8, 2026
 
 ### Your paired computers, from anywhere

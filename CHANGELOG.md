@@ -9,6 +9,21 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### Added
+
+- The other computer's sound plays here while its screen shows: what plays on its speakers, captured with WASAPI loopback, sent as Opus (48 kHz stereo, 10 ms packets, 128 kbit/s) on the screen's own connection and played on this computer's default output. A small buffer (40 ms) keeps it in step with the picture: sound that falls behind is skipped rather than heard late, and nothing is sent while it is silent. The **Sound** button in the notch at the top of the screen turns it on and off; **Play their sound here** under streaming quality and `otherdesk hear on|off` do too, and `sound` in `stream` in settings.json keeps it. Sound stops while another desktop shows, and nothing is captured while nobody listens. **Let them hear this computer's sound** under screen sharing, or `otherdesk sound on|off` (`share_sound`), keeps this computer's sound to itself. Opus comes from `unsafe-libopus`, libopus translated to Rust, so nothing new to install to build it. A computer on an older version still shows and is shown, without sound: `Watch` asks for sound in a field older versions leave out, and only a computer that offers sound (`ScreenUpdate::Sound`) is sent `Sound` or `Audio`. Protocol stays 15.
+
+### Changed
+
+- The README is short, with a recording of switching to a paired computer's desktop and back. Using Otherdesk is in [docs/GUIDE.md](docs/GUIDE.md), building and releasing it in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+- The `version-update` skill ships a release end to end: the release commit on a branch from `dev`, a pull request into `dev`, one from `dev` into `main` (merge commits only), then the setups built, tagged and published from this computer with `scripts/release.ps1`, and the release checked afterwards.
+
+### Fixed
+
+- `scripts/release.ps1` works on an ARM64 computer without clang on PATH: it finds Visual Studio's clang before its tests, as `scripts/installer.ps1` does for the ARM64 setup (both now share `scripts/clang.ps1`).
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
@@ -37,6 +52,7 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/rodrigo2019/otherdesk/releases/tag/v0.1.0

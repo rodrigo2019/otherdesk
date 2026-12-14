@@ -399,6 +399,17 @@ pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
         shared,
         act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))),
     )];
+    if shared {
+        let sound = net.settings.share_sound;
+        rows.push(switch_row(
+            p,
+            "screen/sound",
+            "Let them hear this computer's sound",
+            Some(caption(p, "What plays on its speakers, while they see its screen.")),
+            sound,
+            act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_sound: !sound, ..n.settings() }))),
+        ));
+    }
     if !net.watched_by.is_empty() {
         rows.push(live_line(p, "screen/watched", &icons::EYE, format!("Seen now by {}", net.watched_by.join(", "))));
     }
@@ -574,6 +585,23 @@ fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
     };
     let mut rows =
         vec![choice_row(p, "quality", "Quality", segmented(p, "quality", "Quality", 100.0, quality), Some(about))];
+    let sound = stream.sound;
+    rows.push(switch_row(
+        p,
+        "stream/sound",
+        "Play their sound here",
+        Some(caption(
+            p,
+            "While their screen shows. The Sound button at the top of their screen turns it on and off too.",
+        )),
+        sound,
+        act(move |s, _| {
+            s.with_node(|n| {
+                let now = n.settings();
+                n.set_settings(Settings { stream: StreamSettings { sound: !sound, ..now.stream }, ..now })
+            })
+        }),
+    ));
 
     let open = s.advanced;
     rows.push(

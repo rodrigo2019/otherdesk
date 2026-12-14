@@ -102,6 +102,7 @@ commands:
   desktop D remove   remove desktop D
   screen on|off      let paired computers see this one's screen
   drives on|off      let paired computers open this one's files (all of them)
+  sound on|off       let paired computers that see this screen hear this one's sound
   open N             open computer N's files in Explorer
   wake N             wake computer N up (Wake-on-LAN)
   update N           have computer N update to the newest Otherdesk, even one on
@@ -110,6 +111,7 @@ commands:
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
   resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
+  hear on|off        play the other computer's sound here while its screen shows
   internet URL|n0|off  reach paired computers over the internet through the relay at URL
                      (https://relay.example.com), number 0's public test servers, or not
   settings           show the settings
@@ -273,6 +275,13 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 }
                 _ => Err(anyhow::anyhow!("expected `drives on` or `drives off`")),
             },
+            (Some("sound"), Some(on)) => match on {
+                "on" | "off" => {
+                    let new = Settings { share_sound: on == "on", ..node.settings() };
+                    node.set_settings(new).map(|()| settings(&node)).map_err(Into::into)
+                }
+                _ => Err(anyhow::anyhow!("expected `sound on` or `sound off`")),
+            },
             (Some("open"), Some(n)) => pick(&node, n).and_then(|id| Ok(node.show_drive(id)?)),
             (Some("update"), Some(n)) => pick(&node, n).and_then(|id| {
                 println!("asking it to update…");
@@ -294,7 +303,7 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 }
                 Ok(())
             }),
-            (Some(what @ ("quality" | "delay" | "codec" | "resolution")), Some(value)) => {
+            (Some(what @ ("quality" | "delay" | "codec" | "resolution" | "hear")), Some(value)) => {
                 stream_setting(node.settings().stream, what, value).and_then(|stream| {
                     node.set_settings(Settings { stream, ..node.settings() })?;
                     settings(&node);
@@ -357,6 +366,7 @@ fn settings(node: &Node) {
     println!("limit: {}", s.max_files_bytes.map_or("none".into(), human_bytes));
     println!("screen: {}", if s.share_screen { "shared with paired computers" } else { "not shared" });
     println!("drives: {}", if s.share_drives { "paired computers may open them" } else { "not shared" });
+    println!("sound: {}", if s.share_sound { "heard with the screen" } else { "not shared" });
     let quality = match s.stream.quality {
         StreamQuality::Max => "best",
         StreamQuality::Balanced => "balanced",
@@ -371,7 +381,11 @@ fn settings(node: &Node) {
         Some(VideoCodec::Lossless) => "lossless",
     };
     let resolution = if s.stream.match_resolution { "match" } else { "keep" };
-    println!("streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}", s.stream.in_flight);
+    let hear = if s.stream.sound { "on" } else { "off" };
+    println!(
+        "streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}, sound {hear}",
+        s.stream.in_flight
+    );
     let server = s.internet.as_deref().unwrap_or("off");
     match node.snapshot().me.internet {
         InternetStatus::Off => println!("internet: off (local network only)"),
@@ -381,7 +395,8 @@ fn settings(node: &Node) {
     }
 }
 
-/// `stream` with one of `quality`, `delay`, `codec` or `resolution` changed.
+/// `stream` with one of `quality`, `delay`, `codec`, `resolution` or `hear`
+/// changed.
 fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result<StreamSettings> {
     match (what, value) {
         ("quality", "best" | "max" | "lan") => stream.quality = StreamQuality::Max,
@@ -394,6 +409,8 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("codec", "hevc") => stream.codec = Some(VideoCodec::Hevc),
         ("codec", "av1") => stream.codec = Some(VideoCodec::Av1),
         ("resolution", "match" | "keep") => stream.match_resolution = value == "match",
+        ("hear", "on" | "off") => stream.sound = value == "on",
+        ("hear", _) => bail!("expected `hear on` or `hear off`"),
         ("quality", _) => bail!("expected `quality best`, `balanced`, `saver` or `lossless`"),
         ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
         ("resolution", _) => bail!("expected `resolution match` or `resolution keep`"),

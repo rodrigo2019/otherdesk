@@ -14,6 +14,7 @@ pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod shell;
 mod sidebar;
+mod sound;
 pub(crate) mod viewer;
 mod virtual_files;
 pub(crate) mod winfsp;
@@ -141,5 +142,13 @@ impl Screens for WindowsScreens {
 
     fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<crate::screen::Frame>> {
         capture::thumbnails(most)
+    }
+
+    fn sound(&self) -> Result<Box<dyn crate::SoundCapture>> {
+        Ok(Box::new(sound::Loopback::new()?))
+    }
+
+    fn speakers(&self) -> Result<Box<dyn crate::SoundPlayer>> {
+        Ok(Box::new(sound::Speakers::new()?))
     }
 }
