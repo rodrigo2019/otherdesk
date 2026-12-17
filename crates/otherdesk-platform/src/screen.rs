@@ -200,6 +200,18 @@ pub trait Decoder: Send {
     fn decode(&mut self, data: &[u8], width: u32, height: u32) -> Result<Option<Frame>>;
 }
 
+/// How the connection behind a viewer is doing, for it to show while the
+/// person looks at the other computer: a signal meter and a line or two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signal {
+    /// Bars the meter fills, of 4; 0 before the connection is measured.
+    pub bars: u8,
+    /// In words: "Excellent connection".
+    pub words: String,
+    /// In numbers, for those who want them: "4 ms · 18 Mbit/s · 60 fps".
+    pub detail: String,
+}
+
 /// A window showing another computer's screen. Clones of a handle share
 /// the window; it closes when the last is dropped.
 pub trait Viewer: Send + Sync {
@@ -238,6 +250,9 @@ pub trait Viewer: Send + Sync {
     /// Where to send the person's choice to hear or mute the other
     /// computer's sound, or nowhere with `None`.
     fn set_sound(&self, _choose: Option<SoundSink>) {}
+    /// How the connection is doing, about once a second while streaming;
+    /// `None` once it ends.
+    fn signal(&self, _signal: Option<Signal>) {}
 }
 
 /// Everything screen sharing needs from the OS.
@@ -832,6 +847,7 @@ impl Screens for MemoryScreens {
             thumbnails: Mutex::default(),
             shortcuts: Mutex::default(),
             sound: Mutex::default(),
+            signal: Mutex::default(),
         });
         self.lock().viewers.push(v.clone());
         Ok(v)
@@ -969,6 +985,7 @@ pub struct MemoryViewer {
     shortcuts: Mutex<Vec<Shortcut>>,
     /// The sound button as it shows, and where it sends the choice.
     sound: Mutex<(Option<bool>, Option<SoundSink>)>,
+    signal: Mutex<Option<Signal>>,
 }
 
 impl MemoryViewer {
@@ -999,6 +1016,11 @@ impl MemoryViewer {
     /// The latest thumbnail of each monitor, as far as any came.
     pub fn thumbnails(&self) -> Vec<Option<Frame>> {
         self.thumbnails.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    /// How the connection shows as doing, while streaming.
+    pub fn signal_shown(&self) -> Option<Signal> {
+        self.signal.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The sound button: `None` while hidden, else whether sound plays.
@@ -1060,6 +1082,10 @@ impl Viewer for MemoryViewer {
 
     fn set_sound(&self, choose: Option<SoundSink>) {
         self.sound.lock().unwrap_or_else(|e| e.into_inner()).1 = choose;
+    }
+
+    fn signal(&self, signal: Option<Signal>) {
+        *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = signal;
     }
 }
 

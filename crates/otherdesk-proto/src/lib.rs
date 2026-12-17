@@ -50,6 +50,10 @@ pub enum Message {
     PairReject,
     /// The sender removed the receiver from its paired computers.
     Unpair,
+    /// Answered with `Pong` at once: how long that takes is how long the
+    /// connection takes there and back. On a screen stream (from the
+    /// computer watching), answered with [`ScreenUpdate::Pong`] instead;
+    /// older screens' sides don't answer it there.
     Ping,
     Pong,
     /// The sender's clipboard changed.
@@ -482,6 +486,11 @@ pub enum ScreenUpdate {
     /// stereo). Sent only while the watcher asks for it, and nothing at
     /// all while nothing plays.
     Audio(Vec<u8>),
+    /// The answer to a [`Message::Ping`] the watcher sent on the stream:
+    /// it comes after the pictures sent before it, so the time it takes
+    /// is the delay the stream adds, the network's and its queue's. Sent
+    /// only to watchers that ping.
+    Pong,
 }
 
 /// One of a computer's monitors.
@@ -550,6 +559,7 @@ const UPDATE_THUMBNAIL: u8 = 7;
 const UPDATE_SHORTCUTS: u8 = 8;
 const UPDATE_SOUND: u8 = 9;
 const UPDATE_AUDIO: u8 = 10;
+const UPDATE_PONG: u8 = 11;
 
 /// Writes a [`ScreenUpdate`]: a 4-byte length, a kind byte, then for video
 /// a 2-byte width and height, a format byte (the codec, plus 0x80 for full
@@ -609,6 +619,10 @@ pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Resu
             head.push(UPDATE_AUDIO);
             packet
         }
+        ScreenUpdate::Pong => {
+            head.push(UPDATE_PONG);
+            &[]
+        }
     };
     let len = head.len() + body.len();
     if len > MAX_FRAME_BYTES {
@@ -666,6 +680,7 @@ pub fn read_update<R: Read + ?Sized>(r: &mut R) -> Result<ScreenUpdate, ProtoErr
         }
         Some(UPDATE_SOUND) if body.len() == 2 => Ok(ScreenUpdate::Sound { shared: body[1] != 0 }),
         Some(UPDATE_AUDIO) => Ok(ScreenUpdate::Audio(body.split_off(1))),
+        Some(UPDATE_PONG) if body.len() == 1 => Ok(ScreenUpdate::Pong),
         Some(UPDATE_POINTER) if body.len() == 2 => match body[1] {
             0 => Ok(ScreenUpdate::Pointer(None)),
             code => PointerShape::from_code(code).map(|s| ScreenUpdate::Pointer(Some(s))).ok_or_else(bad),
@@ -1034,6 +1049,7 @@ mod tests {
             ScreenUpdate::Sound { shared: false },
             ScreenUpdate::Audio(vec![0xFC, 0xFF, 0xFE]),
             ScreenUpdate::Audio(vec![]),
+            ScreenUpdate::Pong,
         ];
         let mut wire = Vec::new();
         for u in &updates {

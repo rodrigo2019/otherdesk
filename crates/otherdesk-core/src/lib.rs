@@ -13,6 +13,7 @@ mod files;
 pub mod identity;
 mod internet;
 pub mod node;
+mod quality;
 mod screen;
 pub mod secure;
 mod settings;
@@ -31,6 +32,7 @@ pub use node::{
 };
 pub use otherdesk_platform::{DesktopId, service, system_screens};
 pub use otherdesk_proto::{PROTOCOL_VERSION, StreamQuality, UpdateReply, VideoCodec};
+pub use quality::{Latency, Quality, Streaming, megabits, millis};
 
 /// This build's Otherdesk version, which it tells the computers it meets.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

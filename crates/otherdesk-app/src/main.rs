@@ -24,12 +24,12 @@ mod whats_new;
 mod widgets;
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use otherdesk_core::{
-    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, InternetStatus, Link, Me,
-    N0_SERVERS, Node, NodeConfig, PairingCode, PeerVersion, RemoteUpdate, Settings, Snapshot, Status, UpdateReply,
-    Updater, Wake,
+    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, InternetStatus, Latency,
+    Link, Me, N0_SERVERS, Node, NodeConfig, PairingCode, PeerVersion, RemoteUpdate, Settings, Snapshot, Status,
+    Streaming, UpdateReply, Updater, VideoCodec, Wake,
 };
 use otherdesk_update::{Download, Release, State as UpdateState, Updates};
 use rune::{
@@ -476,6 +476,9 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
             app: Some(otherdesk_core::VERSION.into()),
         }),
         update: RemoteUpdate::Idle,
+        latency: (status == Status::Connected)
+            .then_some(Latency { round_trip: Duration::from_micros(2_600), jitter: Duration::from_micros(400) }),
+        streaming: None,
     }
 }
 
@@ -500,10 +503,20 @@ fn scene_computers(s: &mut Ui) {
         computers: vec![
             Computer {
                 drive: Some(DriveState::Ready("Z:".into())),
+                streaming: Some(Streaming {
+                    latency: Some(Latency { round_trip: Duration::from_millis(9), jitter: Duration::from_millis(2) }),
+                    bits_per_second: 18_400_000,
+                    pictures_per_second: 60.0,
+                    picture: Some((2560, 1440, VideoCodec::Hevc)),
+                }),
                 ..sample("LAPTOP", 0x51, "192.168.100.31", Status::Connected)
             },
             Computer { wake: Wake::Away, ..sample("MEDIA-PC", 0x62, "", Status::Paired) },
-            Computer { link: Some(Link::Relay), ..sample("OFFICE", 0x95, "", Status::Connected) },
+            Computer {
+                link: Some(Link::Relay),
+                latency: Some(Latency { round_trip: Duration::from_millis(96), jitter: Duration::from_millis(14) }),
+                ..sample("OFFICE", 0x95, "", Status::Connected)
+            },
             sample("STUDIO", 0x73, "192.168.100.44", Status::Found),
             sample("WORKSTATION", 0x84, "192.168.100.52", Status::Connecting),
         ],
