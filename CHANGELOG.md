@@ -9,6 +9,8 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-17
+
 ### Added
 
 - The app turns the internet on. Under **This computer**, **Over the internet** chooses how paired computers on other networks are reached: **Off**, **Public servers** (number 0's) or **Your own relay**, with the relay's address typed the way people write it (`relay.example.com` is read as `https://relay.example.com`, by `otherdesk internet` too). A line below says when this computer is connected to them, or why not ("Not working: can't reach relay.example.com. It keeps trying."). Until now only `otherdesk internet` turned it on, so a computer set up with the app alone was never reached from another network.
@@ -63,7 +65,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/rodrigo2019/otherdesk/releases/tag/v0.1.0
