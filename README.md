@@ -18,7 +18,8 @@ with your mouse and keyboard, and its sound. Switch back and you're on your own 
 - **Pair with a code.** Both screens show the same 6-digit code; confirm, and
   the two reconnect on their own from then on. Everything is encrypted.
 - **On your network or over the internet.** Pair once on the same network,
-  then reach that computer from anywhere, peer to peer.
+  turn on **Over the internet** on both, and reach that computer from anywhere,
+  peer to peer.
 - **Shared clipboard.** Copy text, images, files or folders on one computer,
   paste on the other.
 - **Their files in Explorer.** A paired computer's drives show next to This PC.
