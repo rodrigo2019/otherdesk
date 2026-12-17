@@ -126,9 +126,13 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
     let mut more = Vec::new();
     more.extend(versions.line(p));
     // The internet is on here, and this computer never said how to reach it
-    // there: nothing can be done from afar.
+    // there: it is looked for at their meeting point, where it waits once
+    // it runs an Otherdesk that has them, with the internet on.
     if c.status != Status::Connected && !c.internet && !matches!(net.me.internet, InternetStatus::Off) {
-        more.push(("Connect both on the same network once, to reach it over the internet".to_owned(), p.text3));
+        more.push((
+            "Looking for it over the internet: it needs this version too, with the internet on".to_owned(),
+            p.text3,
+        ));
     }
     let line = if more.is_empty() {
         line
