@@ -6,6 +6,18 @@ under **This computer**.
 
 ---
 
+## Version 0.3.2 - December 17, 2026
+
+### Your computers find each other from afar
+
+Two paired computers on different networks now find each other over the internet by themselves. They no longer need to share a network once more after updating: turn on **Over the internet** under **This computer** on each of them, and they connect.
+
+### What each computer needs
+
+Both need this version, with **Over the internet** on and the same choice on each: **Public servers**, or the same address under **Your own relay**. Until the other one is ready, its line under **Paired computers** says it is being looked for.
+
+---
+
 ## Version 0.3.1 - December 17, 2026
 
 ### Reach your computers on other networks
