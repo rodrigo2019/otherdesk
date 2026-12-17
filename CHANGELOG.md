@@ -9,6 +9,17 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Added
+
+- The app turns the internet on. Under **This computer**, **Over the internet** chooses how paired computers on other networks are reached: **Off**, **Public servers** (number 0's) or **Your own relay**, with the relay's address typed the way people write it (`relay.example.com` is read as `https://relay.example.com`, by `otherdesk internet` too). A line below says when this computer is connected to them, or why not ("Not working: can't reach relay.example.com. It keeps trying."). Until now only `otherdesk internet` turned it on, so a computer set up with the app alone was never reached from another network.
+- Overview says why a paired computer on another network isn't reached: the internet is off on this computer (**Turn on…** opens the setting), its servers can't be reached (**See why**), or, under the computer's name, the two haven't told each other how to be reached yet.
+
+### Fixed
+
+- Paired computers tell each other how to be reached over the internet every time they connect, whether or not the internet is on: `Internet` is sent with each connection and when the servers change, and no longer as `None`. Before, a computer said it only while its own internet was on, so two that paired first and turned it on after they parted never found each other. Computers paired on 0.3.0 or older connect on the same network once after both update. Protocol stays 15.
+- A paired computer is also dialed at this computer's own relay, not only the one it last named, so two computers moved to a new relay while apart still meet.
+- The internet's state follows the relay. It shows connected as soon as the relay takes this computer, where the app used to wait for something else to change; and when no relay answers for 10 seconds it says which server can't be reached, where it used to stay on "connecting".
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

@@ -50,14 +50,34 @@ else that connects has to be paired before it can do anything.
 
 ## Over the internet
 
-Pair two computers once on the same local network; after that they find each
-other over the internet too, peer to peer with [iroh](https://iroh.computer)
+Pair two computers once on the same local network; after that they can find
+each other over the internet too, peer to peer with [iroh](https://iroh.computer)
 (hole punching, and a relay when that fails), with Otherdesk's own encryption
 on top. The clipboard, files, drives and screens work the same from home, the
-office or a hotspot. Under **Paired computers**, a connected computer says
-whether it's on the **Local network** or on the internet, directly or through
-the relay. `otherdesk internet URL` sets the relay (`n0` for n0's public
-servers, `off` to stop). Waking a computer up only works from its own network.
+office or a hotspot.
+
+It is off until you turn it on, on each computer: under **This computer**,
+**Over the internet**, choose how they meet.
+
+- **Public servers**: number 0's, the makers of iroh. Nothing to set up; they
+  are meant for trying it out.
+- **Your own relay**: the address of an
+  [iroh-relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay) server
+  you run, like `relay.example.com`. Use the same one on each computer.
+
+The line below says when this computer is connected to them, or why it isn't.
+`otherdesk internet URL` sets the same thing (`n0` for the public servers,
+`off` to stop).
+
+Paired computers tell each other how to be reached every time they connect, so
+it doesn't matter which one you turn on first. Two that were paired on 0.3.0 or
+older haven't yet: connect them on the same network once after both update.
+Until then the computer says so under its name.
+
+Under **Paired computers**, a connected computer says whether it's on the
+**Local network** or on the internet, directly or through the relay. A computer
+is reached while the app runs on it, so not at the Windows sign-in screen before
+anyone has signed in. Waking a computer up only works from its own network.
 
 ## The shared clipboard
 

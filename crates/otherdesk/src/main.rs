@@ -113,7 +113,7 @@ commands:
   resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
   hear on|off        play the other computer's sound here while its screen shows
   internet URL|n0|off  reach paired computers over the internet through the relay at URL
-                     (https://relay.example.com), number 0's public test servers, or not
+                     (relay.example.com), number 0's public test servers, or not
   settings           show the settings
   quit";
 
@@ -392,6 +392,7 @@ fn settings(node: &Node) {
         InternetStatus::Connecting => println!("internet: {server}, connecting to the relay…"),
         InternetStatus::Online => println!("internet: {server}, reachable by paired computers"),
         InternetStatus::Failed(why) => println!("internet: {server}, not working: {why}"),
+        InternetStatus::Unreachable(why) => println!("internet: {server}, not working: {why} (it keeps trying)"),
     }
 }
 

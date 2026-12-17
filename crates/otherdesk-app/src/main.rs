@@ -28,12 +28,13 @@ use std::time::Instant;
 
 use otherdesk_core::{
     ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, InternetStatus, Link, Me,
-    Node, NodeConfig, PairingCode, PeerVersion, RemoteUpdate, Settings, Snapshot, Status, UpdateReply, Updater, Wake,
+    N0_SERVERS, Node, NodeConfig, PairingCode, PeerVersion, RemoteUpdate, Settings, Snapshot, Status, UpdateReply,
+    Updater, Wake,
 };
 use otherdesk_update::{Download, Release, State as UpdateState, Updates};
 use rune::{
-    App, AppHandle, AppSpec, Key, KeyEvent, Pixels, Titlebar, Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    Tx, WindowBackdrop, WindowOptions,
+    App, AppHandle, AppSpec, Key, KeyEvent, Pixels, TextEdit, Titlebar, Tray, TrayError, TrayEvent, TrayIcon, TrayItem,
+    TraySpec, Tx, WindowBackdrop, WindowOptions,
 };
 
 use shell::{Page, TITLEBAR_HEIGHT};
@@ -48,6 +49,12 @@ struct Ui {
     page: Page,
     /// Whether the streaming settings show delay and codec too.
     advanced: bool,
+    /// "Your own relay" is chosen under This computer: its address shows,
+    /// to type or change.
+    own_relay: bool,
+    /// The relay's address as typed there. It is used (and kept in the
+    /// settings) when the person says so.
+    relay: TextEdit,
     /// Windows draws Mica only behind the window in front; behind the others
     /// the window paints its own background.
     focused: bool,
@@ -99,6 +106,8 @@ impl Ui {
             logo: logo(),
             page: Page::Overview,
             advanced: false,
+            own_relay: false,
+            relay: TextEdit::new(""),
             focused: true,
             service: None,
             handle: None,
@@ -164,6 +173,27 @@ impl Ui {
             self.error = Some(e.to_string());
         }
     }
+
+    /// Reaches paired computers over the internet through `server` (a
+    /// relay's address, or [`N0_SERVERS`]), or only on the local network
+    /// with `None`.
+    fn set_internet(&mut self, server: Option<String>) {
+        self.with_node(|n| n.set_settings(Settings { internet: server, ..n.settings() }));
+    }
+
+    /// "Your own relay": through the address typed, once there is one.
+    /// Until then nothing else is used in its place.
+    fn use_own_relay(&mut self) {
+        self.own_relay = true;
+        let typed = self.relay.text.trim().to_owned();
+        self.set_internet((!typed.is_empty()).then_some(typed));
+    }
+}
+
+/// The relay's address as people type it: `https://` and the last `/` are
+/// understood.
+fn relay_as_typed(url: &str) -> &str {
+    url.trim().trim_start_matches("https://").trim_end_matches('/')
 }
 
 fn change_service(install: bool) -> Result<(), String> {
@@ -225,6 +255,9 @@ fn main() {
             ("clipboard", scene_clipboard),
             ("files", scene_files),
             ("this-computer", scene_this_computer),
+            ("internet-off", scene_internet_off),
+            ("internet-relay", scene_internet_relay),
+            ("internet-away", scene_internet_away),
             ("other-versions", scene_other_versions),
             ("update-ready", scene_update_ready),
             ("update-available", scene_update_available),
@@ -299,6 +332,10 @@ fn start_node(handle: AppHandle<Ui>, updates: Updates) {
     let config = NodeConfig { updater: Some(updater(handle.clone(), updates)), ..NodeConfig::default() };
     match Node::start(config, notify) {
         Ok(node) => handle.update(move |s: &mut Ui, _| {
+            // The relay in use shows where it is typed.
+            if let Some(relay) = node.settings().internet.filter(|server| server != N0_SERVERS) {
+                s.relay = TextEdit::new(relay_as_typed(&relay));
+            }
             s.node = Some(node);
             s.refresh();
         }),
@@ -433,6 +470,7 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
         status,
         drive: None,
         link: (status == Status::Connected).then_some(Link::Local),
+        internet: true,
         version: Some(PeerVersion {
             protocol: otherdesk_core::PROTOCOL_VERSION,
             app: Some(otherdesk_core::VERSION.into()),
@@ -457,7 +495,8 @@ fn scene_empty(s: &mut Ui) {
 
 fn scene_computers(s: &mut Ui) {
     s.net = Some(Snapshot {
-        me: sample_me(),
+        // OFFICE is on another network.
+        me: Me { internet: InternetStatus::Online, ..sample_me() },
         computers: vec![
             Computer {
                 drive: Some(DriveState::Ready("Z:".into())),
@@ -479,6 +518,7 @@ fn scene_computers(s: &mut Ui) {
             share_files: true,
             max_files_bytes: Some(1 << 30),
             share_drives: true,
+            internet: Some(N0_SERVERS.into()),
             ..Settings::default()
         },
         watched_by: vec!["LAPTOP".into()],
@@ -561,6 +601,38 @@ fn scene_files(s: &mut Ui) {
 fn scene_this_computer(s: &mut Ui) {
     scene_computers(s);
     s.page = Page::ThisComputer;
+}
+
+/// The internet off, as it is until turned on: the paired computers on
+/// other networks aren't reached.
+fn scene_internet_off(s: &mut Ui) {
+    scene_computers(s);
+    if let Some(net) = &mut s.net {
+        net.settings.internet = None;
+        net.me.internet = InternetStatus::Off;
+        net.computers[2] = Computer { wake: Wake::Away, ..sample("OFFICE", 0x95, "", Status::Paired) };
+    }
+}
+
+/// A relay of one's own that doesn't answer, and another address typed
+/// in its place.
+fn scene_internet_relay(s: &mut Ui) {
+    scene_this_computer(s);
+    s.own_relay = true;
+    s.relay = TextEdit::new("relay.example.com");
+    if let Some(net) = &mut s.net {
+        net.settings.internet = Some("https://relay.example.org/".into());
+        net.me.internet = InternetStatus::Unreachable("can't reach relay.example.org".into());
+    }
+}
+
+/// The internet on, and a paired computer that never said how to reach it
+/// there.
+fn scene_internet_away(s: &mut Ui) {
+    scene_computers(s);
+    if let Some(net) = &mut s.net {
+        net.computers[1].internet = false;
+    }
 }
 
 fn sample_release() -> Release {

@@ -20,7 +20,7 @@ use crate::clipboard::{Copied, Polled, SharedClipboard};
 use crate::discovery::{Discovery, Found, local_addresses};
 use crate::drives::{DriveState, Mount};
 use crate::identity::{DeviceId, Identity};
-use crate::internet::{Bind, Handlers, Internet, Path, Peer, Servers, Target};
+use crate::internet::{Bind, Handlers, Internet, Path, Peer, Reach, Servers, Target};
 use crate::secure::{self, PairingCode, SecureReader, SecureWriter};
 use crate::settings::Settings;
 use crate::store::PairedStore;
@@ -176,8 +176,11 @@ pub enum InternetStatus {
     Connecting,
     /// Connected to the relay: paired computers can reach this one.
     Online,
-    /// Couldn't start; why.
+    /// Couldn't start (a relay address that isn't one, say); why.
     Failed(String),
+    /// Started, and its servers don't answer or turn it away; why. It keeps
+    /// trying.
+    Unreachable(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,6 +197,11 @@ pub struct Computer {
     /// How it is connected, while it is: [`None`] when it isn't, or over
     /// the internet before the path is known.
     pub link: Option<Link>,
+    /// Whether it has said how to reach it over the internet. A paired
+    /// computer says each time it connects; one that hasn't yet (it last
+    /// connected on an older Otherdesk, with its internet off) has to
+    /// connect on the local network once more.
+    pub internet: bool,
     /// Which Otherdesk it runs, as it last said; [`None`] before it has.
     pub version: Option<PeerVersion>,
     /// Asking it to update ([`Node::update_remote`]), and how that went.
@@ -573,6 +581,7 @@ impl Node {
                                 internet.as_ref()?.path(&peer.key).map(Link::of)
                             }
                         }),
+                        internet: paired.is_some_and(|p| p.internet.is_some()),
                         version: st.versions.get(&id).cloned().or_else(|| {
                             found.and_then(|f| f.protocol).map(|protocol| PeerVersion { protocol, app: None })
                         }),
@@ -666,7 +675,7 @@ impl Node {
         if before.internet != internet && !self.0.screen_host {
             start_internet(&self.0);
             // Tell paired computers how to reach this one now.
-            let msg = Message::Internet(self.0.internet().map(|i| addr_of(&i.peer())));
+            let msg = Message::Internet(Some(self.0.internet_addr()));
             for w in self.0.connected_writers() {
                 send_on(&w, &msg);
             }
@@ -892,11 +901,21 @@ impl Inner {
         if let Some(why) = lock(&self.internet_error).clone() {
             return InternetStatus::Failed(why);
         }
-        match self.internet() {
+        match self.internet().map(|i| i.reach()) {
             None => InternetStatus::Off,
-            Some(i) if i.online() => InternetStatus::Online,
-            Some(_) => InternetStatus::Connecting,
+            Some(Reach::Online) => InternetStatus::Online,
+            Some(Reach::Connecting) => InternetStatus::Connecting,
+            Some(Reach::Failing(why)) => InternetStatus::Unreachable(why),
         }
+    }
+
+    /// What paired computers are told to reach this one over the internet:
+    /// its key, which never changes, and its relay, while it has one. Said
+    /// with the internet off too, so that turning it on later, with the
+    /// computers already apart, is enough.
+    fn internet_addr(&self) -> InternetAddr {
+        let servers = Servers::parse(self.settings().internet.as_deref()).ok().flatten();
+        addr_of(&Peer::here(&self.me, servers.as_ref()))
     }
 
     fn connected_writers(&self) -> Vec<Arc<Mutex<SecureWriter>>> {
@@ -1062,7 +1081,7 @@ fn start_internet(inner: &Arc<Inner>) {
             }
         }),
         screen_port: crate::screen::screen_port(),
-        path_changed: Box::new(move || {
+        changed: Box::new(move || {
             if let Some(inner) = told.upgrade() {
                 inner.changed();
             }
@@ -1079,16 +1098,15 @@ fn start_internet(inner: &Arc<Inner>) {
 }
 
 /// What a paired computer is told once connected: whether it may open
-/// this one's drives, and how to wake this one up.
+/// this one's drives, how to wake this one up and how to reach it over the
+/// internet.
 fn greet(inner: &Inner, writer: &Mutex<SecureWriter>) {
     send_on(writer, &Message::Drives(inner.settings().share_drives));
     let macs = otherdesk_platform::mac_addresses();
     if !macs.is_empty() {
         send_on(writer, &Message::Macs(macs));
     }
-    if let Some(internet) = inner.internet() {
-        send_on(writer, &Message::Internet(Some(addr_of(&internet.peer()))));
-    }
+    send_on(writer, &Message::Internet(Some(inner.internet_addr())));
 }
 
 fn accept_loop(listener: TcpListener, inner: Weak<Inner>) {
@@ -1441,10 +1459,18 @@ fn read_loop(
             Message::Internet(addr) => {
                 let addr = addr.filter(|a| peer_of(a).is_some());
                 let mut st = inner.state();
-                if st.sessions.get(&remote).is_some_and(|s| s.serial == serial && s.phase == Phase::Connected)
-                    && let Err(e) = st.paired.set_internet(&remote, addr)
-                {
+                if !st.sessions.get(&remote).is_some_and(|s| s.serial == serial && s.phase == Phase::Connected) {
+                    continue;
+                }
+                let knew = st.paired.get(&remote).is_some_and(|p| p.internet.is_some());
+                if let Err(e) = st.paired.set_internet(&remote, addr) {
                     eprintln!("otherdesk: could not save how to reach a paired computer: {e}");
+                }
+                let knows = st.paired.get(&remote).is_some_and(|p| p.internet.is_some());
+                drop(st);
+                // Whether it can be reached over the internet shows.
+                if knew != knows {
+                    inner.changed();
                 }
             }
             Message::PairReject => return Ok(()),
@@ -2212,6 +2238,125 @@ pub(crate) mod tests {
         wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("pelo relay".into())));
     }
 
+    /// Takes both off the network they share, for good: neither finds the
+    /// other there again.
+    fn part(a: &Node, b: &Node) {
+        let apart = |n: &Node, other: &Node| {
+            let st = n.0.state();
+            !st.sessions.contains_key(&other.id()) && !st.dialing.contains_key(&other.id()) && st.last_addr.is_empty()
+        };
+        wait_for("both to be apart", || {
+            // One may have dialed the other back before that one left too.
+            leave_the_network(a, b.id());
+            leave_the_network(b, a.id());
+            std::thread::sleep(Duration::from_millis(100));
+            apart(a, b) && apart(b, a)
+        });
+    }
+
+    #[test]
+    fn turned_on_after_they_part_they_still_meet_over_the_internet() {
+        let relay = relay();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+
+        // Paired with the internet off, as it is until someone turns it on.
+        pair(&a, &b);
+        assert_eq!(a.snapshot().me.internet, InternetStatus::Off);
+        let reachable = |n: &Node, other: DeviceId| n.snapshot().computers.iter().any(|c| c.id == other && c.internet);
+        wait_for("each to say how to reach it", || reachable(&a, b.id()) && reachable(&b, a.id()));
+
+        // Now on different networks: nothing more can be said between them.
+        part(&a, &b);
+        std::thread::sleep(PING_EVERY * 2);
+        assert_eq!(status_of(&a, b.id()), Some(Status::Paired));
+
+        // Turning it on, on each, is all it takes.
+        turn_internet_on(&a, &relay);
+        turn_internet_on(&b, &relay);
+        connect_over_internet(&a, &b);
+        clip_a.set(ClipData::Text("ligada depois".into()));
+        wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("ligada depois".into())));
+        // And each now knows the other's relay, not only its key.
+        wait_for("each to say its relay", || {
+            let relay_of = |n: &Node, other: DeviceId| {
+                n.0.state().paired.get(&other).and_then(|p| p.internet.clone()).and_then(|i| i.relay)
+            };
+            relay_of(&a, b.id()).is_some() && relay_of(&b, a.id()).is_some()
+        });
+    }
+
+    #[test]
+    fn a_relay_that_moved_since_they_met_is_found_at_ours() {
+        let (old, new) = (relay(), relay());
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        turn_internet_on(&a, &old);
+        turn_internet_on(&b, &old);
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+
+        // Apart, both are moved to another relay: each still has the other's
+        // old one written down.
+        part(&a, &b);
+        drop(old);
+        turn_internet_on(&a, &new);
+        turn_internet_on(&b, &new);
+        connect_over_internet(&a, &b);
+    }
+
+    #[test]
+    fn the_relay_taking_this_computer_is_told() {
+        let relay = relay();
+        let home = tempfile::tempdir().unwrap();
+        Settings { internet: Some(relay.url.clone()), ..Settings::default() }.save(home.path()).unwrap();
+        // On from the start: nothing else changes here afterwards.
+        let slot: Arc<std::sync::OnceLock<Node>> = Arc::default();
+        let seen_online = Arc::new(AtomicBool::new(false));
+        let (told, seen) = (slot.clone(), seen_online.clone());
+        let config = NodeConfig {
+            name: "desk-a".into(),
+            home: home.path().to_owned(),
+            port: Some(0),
+            discovery: false,
+            local_only: true,
+            clipboard: None,
+            screens: None,
+            desktops: None,
+            mounter: None,
+            updater: None,
+        };
+        let a = Node::start(config, move |_| {
+            if let Some(node) = told.get()
+                && node.snapshot().me.internet == InternetStatus::Online
+            {
+                seen.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        let _ = slot.set(a.clone());
+        // Looked at only when told something changed, as the window does.
+        wait_for("word that the relay took us", || seen_online.load(Ordering::SeqCst));
+        a.shutdown();
+    }
+
+    #[test]
+    fn a_relay_that_cannot_be_reached_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let a = node(home.path(), "desk-a");
+        // Nothing listens there.
+        let nowhere = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        a.set_settings(Settings { internet: Some(format!("http://{nowhere}")), ..a.settings() }).unwrap();
+        assert_eq!(a.snapshot().me.internet, InternetStatus::Connecting);
+        wait_for(
+            "it to say the relay can't be reached",
+            || matches!(a.snapshot().me.internet, InternetStatus::Unreachable(why) if why.contains("can't reach 127.0.0.1")),
+        );
+    }
+
     #[test]
     fn links_say_how_far_the_other_computer_is() {
         let direct = |ip: &str| Link::of(Path::Direct(ip.parse().unwrap()));
@@ -2239,7 +2384,7 @@ pub(crate) mod tests {
         turn_internet_on(&b, &relay);
 
         // B knows how to reach A, but A never paired with B.
-        let to_a = addr_of(&a.0.internet().unwrap().peer());
+        let to_a = a.0.internet_addr();
         {
             let mut st = b.0.state();
             st.paired.insert(a.id(), "desk-a".into()).unwrap();
