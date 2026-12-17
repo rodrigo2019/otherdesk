@@ -9,6 +9,10 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Added
+
+- Paired computers that never told each other how to be reached over the internet find each other there anyway, without sharing a local network again: two paired on 0.3.0 or older, say, and apart since. Each waits for the other at a meeting point, an iroh key both derive from the X25519 secret their device keys give them (no one else can work it out), on an endpoint of its own that only goes through the relay. The one that goes there shows a proof made from that secret for the iroh key it comes with, and the two say their iroh keys and relays as they would have once connected; then they connect as usual. A computer waits only for the paired computers it has no key for and that aren't connected, and goes to a meeting point at most every 20 seconds, when it has no key for a computer or that computer turns it away for not knowing its own. Both need this version, with the internet on through the same servers. Protocol stays 15.
+
 ## [0.3.1] - 2026-12-17
 
 ### Added

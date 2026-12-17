@@ -40,6 +40,9 @@ const CLIPBOARD_POLL: Duration = Duration::from_millis(250);
 /// How long a computer may take to answer over the internet: finding it
 /// through the relay and punching through NATs takes a few round trips.
 pub(crate) const INTERNET_TIMEOUT: Duration = Duration::from_secs(15);
+/// Between two looks for a paired computer at their meeting point: it is
+/// there only while it doesn't know how to reach this one.
+const MEET_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// How long a computer may take to wake up before it is said not to.
 pub(crate) const WAKING_FOR: Duration = Duration::from_secs(150);
 /// How long "didn't wake up" is said afterwards.
@@ -199,8 +202,8 @@ pub struct Computer {
     pub link: Option<Link>,
     /// Whether it has said how to reach it over the internet. A paired
     /// computer says each time it connects; one that hasn't yet (it last
-    /// connected on an older Otherdesk, with its internet off) has to
-    /// connect on the local network once more.
+    /// connected on an older Otherdesk, with its internet off) is looked
+    /// for at their meeting point, where an Otherdesk that has them waits.
     pub internet: bool,
     /// Which Otherdesk it runs, as it last said; [`None`] before it has.
     pub version: Option<PeerVersion>,
@@ -374,6 +377,8 @@ pub(crate) struct State {
     versions: HashMap<DeviceId, PeerVersion>,
     /// Paired computers asked to update, and how that went.
     updates: HashMap<DeviceId, RemoteUpdate>,
+    /// When each paired computer was last looked for at their meeting point.
+    met: HashMap<DeviceId, Instant>,
 }
 
 struct FoundComputer {
@@ -474,6 +479,7 @@ impl Node {
                 browsers: Vec::new(),
                 versions: HashMap::new(),
                 updates: HashMap::new(),
+                met: HashMap::new(),
             }),
             notify,
             next_serial: AtomicU64::new(1),
@@ -957,6 +963,25 @@ impl Inner {
         st.paired.get(id).is_some_and(|p| p.internet.is_some()) && lock(&self.internet).is_some()
     }
 
+    /// Looks for paired computer `id` at their meeting point, and keeps how
+    /// to reach it if it waits there; it then knows how to reach this one.
+    fn meet(&self, id: DeviceId) -> io::Result<()> {
+        let internet = self.internet().ok_or_else(|| io::Error::other("the internet is off here"))?;
+        let shared = self.me.shared_secret(&id).ok_or_else(|| io::Error::other("that computer's ID isn't a key"))?;
+        let theirs = internet.meet(id, &shared)?;
+        self.learned(id, &theirs);
+        Ok(())
+    }
+
+    /// Keeps how to reach paired computer `id` over the internet, as it
+    /// said at their meeting point.
+    fn learned(&self, id: DeviceId, theirs: &Peer) {
+        if let Err(e) = self.state().paired.set_internet(&id, Some(addr_of(theirs))) {
+            eprintln!("otherdesk: could not save how to reach a paired computer: {e}");
+        }
+        self.changed();
+    }
+
     /// Never called with the state lock held: `notify` may read a snapshot.
     pub(crate) fn changed(&self) {
         (self.notify)(Event::Changed);
@@ -978,16 +1003,24 @@ impl State {
     }
 
     /// Paired computers not connected nor being dialed, and where to dial
-    /// on the local network; `online` says whether those that told us how
-    /// to reach them over the internet can be dialed there.
+    /// on the local network; `online` says whether they can be dialed over
+    /// the internet: where they said, or at their meeting point when it is
+    /// time to look there again.
     fn to_redial(&self, online: bool) -> Vec<(DeviceId, Vec<SocketAddr>)> {
         self.paired
             .iter()
             .filter(|(id, _)| !self.sessions.contains_key(id) && !self.dialing.contains_key(id))
-            .map(|(id, p)| (id, self.addrs_of(&id), online && p.internet.is_some()))
+            .map(|(id, p)| (id, self.addrs_of(&id), online && (p.internet.is_some() || self.meeting_due(&id))))
             .filter(|(_, addrs, online)| !addrs.is_empty() || *online)
             .map(|(id, addrs, _)| (id, addrs))
             .collect()
+    }
+}
+
+impl State {
+    /// Whether it is time to look for `id` at their meeting point again.
+    fn meeting_due(&self, id: &DeviceId) -> bool {
+        self.met.get(id).is_none_or(|at| at.elapsed() >= MEET_EVERY)
     }
 }
 
@@ -1068,6 +1101,7 @@ fn start_internet(inner: &Arc<Inner>) {
     let known = Arc::downgrade(inner);
     let runs = Arc::downgrade(inner);
     let told = Arc::downgrade(inner);
+    let meets = Arc::downgrade(inner);
     let handlers = Handlers {
         device_of: Box::new(move |key| {
             let inner = known.upgrade()?;
@@ -1081,6 +1115,11 @@ fn start_internet(inner: &Arc<Inner>) {
             }
         }),
         screen_port: crate::screen::screen_port(),
+        met: Box::new(move |device, theirs| {
+            if let Some(inner) = meets.upgrade() {
+                inner.learned(device, &theirs);
+            }
+        }),
         changed: Box::new(move || {
             if let Some(inner) = told.upgrade() {
                 inner.changed();
@@ -1095,6 +1134,23 @@ fn start_internet(inner: &Arc<Inner>) {
             *lock(&inner.internet_error) = Some(e.to_string());
         }
     }
+    wait_at_meeting_points(inner);
+}
+
+/// Waits at their meeting points for the paired computers that haven't said
+/// how to reach them over the internet and aren't connected, and for no
+/// others: one that connects says, and is no longer waited for.
+fn wait_at_meeting_points(inner: &Inner) {
+    let Some(internet) = inner.internet() else { return };
+    let unknown: Vec<DeviceId> = {
+        let st = inner.state();
+        st.paired
+            .iter()
+            .filter(|(id, p)| p.internet.is_none() && !st.sessions.contains_key(id))
+            .map(|(id, _)| id)
+            .collect()
+    };
+    internet.wait_for(&unknown, |id| inner.me.shared_secret(id));
 }
 
 /// What a paired computer is told once connected: whether it may open
@@ -1129,6 +1185,7 @@ fn upkeep_loop(inner: Weak<Inner>) {
         if node.stopped.load(Ordering::SeqCst) {
             return;
         }
+        wait_at_meeting_points(&node);
         let online = node.internet().is_some();
         let (writers, to_dial) = {
             let st = node.state();
@@ -1250,14 +1307,12 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
                 break;
             }
         }
-        // Not on this network: over the internet, if it told us how.
+        // Not on this network: over the internet.
         if let Some(id) = id
             && !connected
             && !inner.stopped.load(Ordering::SeqCst)
-            && inner.reachable_online(&inner.state(), &id)
-            && let Ok(tcp) = inner.open(id, Route::Internet, Target::Main, INTERNET_TIMEOUT)
         {
-            let _ = run_connection(&inner, tcp, true, Some(id), true);
+            dial_online(&inner, id);
         }
         // Unless a newer dial marked it since (this one's connection was
         // made, and ended): that one takes it away when it's done.
@@ -1273,6 +1328,45 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
             }
         }
     });
+}
+
+/// Dials paired computer `id` over the internet, where it said it is. When
+/// it never said, or answers there that it doesn't know this computer, the
+/// two say it at their meeting point first, if it waits there.
+fn dial_online(inner: &Arc<Inner>, id: DeviceId) {
+    if inner.internet().is_none() {
+        return;
+    }
+    let knows = match inner.state().paired.get(&id) {
+        Some(paired) => paired.internet.is_some(),
+        None => return,
+    };
+    if knows {
+        match inner.open(id, Route::Internet, Target::Main, INTERNET_TIMEOUT) {
+            // It answered, and then: connected (until now), or turned away.
+            Ok(tcp) => {
+                if run_connection(inner, tcp, true, Some(id), true).is_ok() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            // No answer: not there now.
+            Err(_) => return,
+        }
+    }
+    {
+        let mut st = inner.state();
+        if !st.meeting_due(&id) {
+            return;
+        }
+        st.met.insert(id, Instant::now());
+    }
+    if inner.meet(id).is_ok()
+        && !inner.stopped.load(Ordering::SeqCst)
+        && let Ok(tcp) = inner.open(id, Route::Internet, Target::Main, INTERNET_TIMEOUT)
+    {
+        let _ = run_connection(inner, tcp, true, Some(id), true);
+    }
 }
 
 /// Handshake, hello, then reads until the connection ends. Runs on the
@@ -2305,6 +2399,98 @@ pub(crate) mod tests {
         drop(old);
         turn_internet_on(&a, &new);
         turn_internet_on(&b, &new);
+        connect_over_internet(&a, &b);
+    }
+
+    /// Makes `n` forget how to reach `other` over the internet, as if they
+    /// had last connected on an Otherdesk that didn't say.
+    fn forget_how_to_reach(n: &Node, other: DeviceId) {
+        n.0.state().paired.set_internet(&other, None).unwrap();
+    }
+
+    /// The paired computers `n` waits for at a meeting point.
+    fn waiting(n: &Node) -> Vec<DeviceId> {
+        n.0.internet().map(|i| i.waiting()).unwrap_or_default()
+    }
+
+    #[test]
+    fn computers_that_never_said_find_each_other_at_their_meeting_point() {
+        let relay = relay();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+
+        // Paired on an Otherdesk that didn't say how to reach it, and on
+        // different networks since.
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+        part(&a, &b);
+        forget_how_to_reach(&a, b.id());
+        forget_how_to_reach(&b, a.id());
+
+        // The internet turned on, on each, is all it takes: no local network.
+        turn_internet_on(&a, &relay);
+        turn_internet_on(&b, &relay);
+        connect_over_internet(&a, &b);
+        assert!(knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+        clip_a.set(ClipData::Text("sem se ver antes".into()));
+        wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("sem se ver antes".into())));
+        // Neither waits for the other any longer.
+        wait_for("both to leave their meeting points", || waiting(&a).is_empty() && waiting(&b).is_empty());
+    }
+
+    #[test]
+    fn one_that_forgot_the_other_is_told_at_their_meeting_point() {
+        let relay = relay();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+        part(&a, &b);
+        // Only B forgot: A dials where B said, and is turned away there.
+        forget_how_to_reach(&b, a.id());
+
+        turn_internet_on(&a, &relay);
+        turn_internet_on(&b, &relay);
+        // A doesn't wait for B (it knows where B is), so it is A that goes
+        // to where B waits.
+        assert!(waiting(&a).is_empty());
+        connect_over_internet(&a, &b);
+        assert!(knows_how_to_reach(&b, a.id()));
+    }
+
+    #[test]
+    fn a_stranger_at_a_meeting_point_is_told_nothing() {
+        use crate::internet::{greeting, meeting_key, meeting_proof, secret_key};
+
+        let relay = relay();
+        let (ha, hb, hc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let c = node(hc.path(), "desk-c");
+        // B is paired with A, away, and never said how to reach it.
+        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        a.0.state().paired.insert(b.id, "desk-b".into()).unwrap();
+        turn_internet_on(&a, &relay);
+        turn_internet_on(&c, &relay);
+        wait_for("A to wait for B", || waiting(&a) == [b.id]);
+
+        // C found out where A waits for B (the relay sees that key) and got
+        // hold of what B would show there. It comes with a key of its own.
+        let shared = b.shared_secret(&a.id()).unwrap();
+        let at = meeting_key(&shared, &a.id(), &b.id).public();
+        let stolen = meeting_proof(&shared, &a.id(), &b.id, &secret_key(&b).public(), &at);
+        let stranger = c.0.internet().unwrap();
+        assert!(stranger.meet_at(at, &greeting(&stolen, None)).is_err());
+        assert!(stranger.meet_at(at, &greeting(&[0; 32], None)).is_err());
+        assert!(stranger.meet_at(at, b"too short").is_err());
+        assert!(!knows_how_to_reach(&a, b.id));
+
+        // B itself is answered, and they connect.
+        let b = node(hb.path(), "desk-b");
+        b.0.state().paired.insert(a.id(), "desk-a".into()).unwrap();
+        turn_internet_on(&b, &relay);
         connect_over_internet(&a, &b);
     }
 
