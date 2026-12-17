@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use otherdesk_platform::{
     Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, PlatformError, PointerShape, Rate, SOUND_FRAME,
-    ScreenArea, Screens, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, VideoCodec, VideoFormat, VideoOptions,
-    Viewer, enlarge_to_fit, video_size,
+    ScreenArea, Screens, Signal, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, VideoCodec, VideoFormat,
+    VideoOptions, Viewer, enlarge_to_fit, video_size,
 };
 use otherdesk_proto::{
     Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate, StreamQuality, read_message, read_update, write_message,
@@ -25,6 +25,7 @@ use crate::internet::Target;
 use crate::node::{
     CONNECT_TIMEOUT, DesktopView, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, Inner, Phase, Route, WAKING_FOR, spawn,
 };
+use crate::quality::{Latency, StreamMeter, Streaming, megabits, millis};
 use crate::secure::{self, Channel, SecureWriter};
 use crate::settings::StreamSettings;
 
@@ -211,8 +212,9 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
     let mut reader = ch.reader;
     let _ = reader.tcp().set_read_timeout(None);
     let _ = reader.tcp().set_write_timeout(Some(WRITE_TIMEOUT));
+    let out = Arc::new(ToWatcher(Mutex::new(ch.writer)));
     {
-        let from = from.clone();
+        let (from, out) = (from.clone(), out.clone());
         spawn("otherdesk-screen-in", move || {
             let mut area = None;
             while let Ok(msg) = read_message(&mut reader) {
@@ -234,6 +236,10 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                     }
                     Message::Shown => {
                         from.shown.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // Behind whatever is being sent: that delay counts.
+                    Message::Ping => {
+                        let _ = out.put(&ScreenUpdate::Pong);
                     }
                     Message::Sound(on) => from.sound.store(on, Ordering::SeqCst),
                     Message::Input(event) => {
@@ -265,7 +271,6 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
             from.done.store(true, Ordering::SeqCst);
         });
     }
-    let out = Arc::new(ToWatcher(Mutex::new(ch.writer)));
     if out.put(&ScreenUpdate::Shortcuts(shortcuts)).is_ok() {
         // Only a watcher that knows of sound is offered it.
         if request.sound.is_some() {
@@ -732,10 +737,23 @@ fn watch(
             self.0.monitors(&[], 0);
             self.0.shortcuts(&[]);
             self.0.sound(None);
+            self.0.signal(None);
             self.1.asking().1 = None;
         }
     }
     let _input = TakeInput(viewer, hearing);
+    // What the stream carries, measured as it comes and forgotten when it
+    // ends.
+    struct Measured<'a>(&'a Inner, DeviceId);
+    impl Drop for Measured<'_> {
+        fn drop(&mut self) {
+            if self.0.state().streams.remove(&self.1).is_some() {
+                self.0.changed();
+            }
+        }
+    }
+    let _measured = Measured(inner, peer);
+    let mut meter = StreamMeter::new(Instant::now());
 
     // The other computer's sound: whether it shares it, what the window
     // shows of it, and what plays it here, made when first heard.
@@ -745,7 +763,17 @@ fn watch(
     let mut no_speakers = false;
     let mut showing = false;
     while !stopping.load(Ordering::SeqCst) {
-        match read_update(&mut ch.reader).map_err(|e| text(&e))? {
+        if meter.ping_due(Instant::now()) {
+            let _ = out.send(Message::Ping);
+        }
+        let update = read_update(&mut ch.reader).map_err(|e| text(&e))?;
+        meter.arrived(match &update {
+            ScreenUpdate::Video { data, .. } => data.len(),
+            ScreenUpdate::Audio(packet) => packet.len(),
+            ScreenUpdate::Thumbnail { png, .. } => png.len(),
+            _ => 0,
+        });
+        match update {
             ScreenUpdate::Video { width, height, format, data, .. } => {
                 if decoder.as_ref().is_none_or(|(_, f)| *f != format) {
                     decoder = Some((screens.decoder(format).map_err(|e| text(&e))?, format));
@@ -755,6 +783,7 @@ fn watch(
                 let _ = out.send(Message::Shown);
                 match decoded {
                     Ok(Some(frame)) => {
+                        meter.shown(width, height, format.codec);
                         if !showing {
                             viewer.status("");
                             showing = true;
@@ -816,6 +845,20 @@ fn watch(
             }
             // Sent before the other computer heard it should stop.
             ScreenUpdate::Audio(_) => {}
+            ScreenUpdate::Pong => {
+                meter.trips.answered(Instant::now());
+            }
+        }
+        if let Some(reading) = meter.reading(Instant::now()) {
+            // An older screen's side doesn't answer on the stream: the
+            // connection's own latency stands in.
+            let latency = reading.latency.or_else(|| {
+                let st = inner.state();
+                st.sessions.get(&peer).and_then(|s| s.round_trips.latency(Instant::now()))
+            });
+            viewer.signal(Some(signal(&reading, latency)));
+            inner.state().streams.insert(peer, reading);
+            inner.changed();
         }
         let show = shared.then(|| hearing.wanted.load(Ordering::SeqCst));
         if show != sound_shown {
@@ -828,6 +871,23 @@ fn watch(
         }
     }
     Ok(())
+}
+
+/// What a viewer shows of the stream into it: the quality of the
+/// connection, then its delay and what it carries.
+fn signal(reading: &Streaming, latency: Option<Latency>) -> Signal {
+    let quality = latency.map(|l| l.quality());
+    let mut detail = Vec::new();
+    if let Some(l) = latency {
+        detail.push(millis(l.round_trip));
+    }
+    detail.push(megabits(reading.bits_per_second));
+    detail.push(format!("{:.0} fps", reading.pictures_per_second));
+    Signal {
+        bars: quality.map_or(0, |q| q.bars()),
+        words: quality.map_or_else(|| "Measuring the connection…".to_owned(), |q| format!("{} connection", q.word())),
+        detail: detail.join(" · "),
+    }
 }
 
 /// Whether the other computer's sound plays here: while the person wants
@@ -1240,6 +1300,18 @@ mod tests {
         screens_b.set_screen(red.clone());
         wait_for("the change to show", || viewer.frame() == Some(red.clone()));
 
+        // The stream is measured on itself, about once a second: B answers
+        // A's pings there. The window and A's snapshot both say so.
+        let streaming = || a.snapshot().computers.into_iter().find(|c| c.id == b.id()).and_then(|c| c.streaming);
+        wait_for("the stream measured", || {
+            streaming().is_some_and(|s| s.latency.is_some()) && viewer.signal_shown().is_some_and(|s| s.bars > 0)
+        });
+        let measured = streaming().unwrap();
+        assert_eq!(measured.picture.map(|(w, h, _)| (w, h)), Some((64, 32)));
+        let signal = viewer.signal_shown().unwrap();
+        assert!(signal.words.ends_with(" connection"), "{signal:?}");
+        assert!(signal.detail.contains("Mbit/s") && signal.detail.contains("fps"), "{signal:?}");
+
         // Mouse and keyboard on the window reach B.
         let click = [
             InputEvent::MouseTo { x: 100, y: 65535 },
@@ -1265,6 +1337,7 @@ mod tests {
         // go of the Shift still held.
         a.set_desktop(&laptop, None).unwrap();
         wait_for("B to stop sending", || b.snapshot().watched_by.is_empty());
+        wait_for("the stream's numbers gone", || streaming().is_none() && viewer.signal_shown().is_none());
         wait_for("Shift let go of", || {
             screens_b.injected().last() == Some(&InputEvent::Key { usage: 0xE1, pressed: false })
         });

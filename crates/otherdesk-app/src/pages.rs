@@ -4,8 +4,8 @@
 use std::net::IpAddr;
 
 use otherdesk_core::{
-    Computer, DriveState, InternetStatus, Link, N0_SERVERS, PROTOCOL_VERSION, RemoteUpdate, Settings, Snapshot, Status,
-    StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake,
+    Computer, DriveState, InternetStatus, Link, N0_SERVERS, PROTOCOL_VERSION, Quality, RemoteUpdate, Settings,
+    Snapshot, Status, StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake, megabits, millis,
 };
 use otherdesk_update::{Download, is_newer};
 use rune::{Align, Color, El, col, el, icon, row, text, text_input};
@@ -15,7 +15,7 @@ use crate::shell::Page as Tab;
 use crate::theme::{Palette, ty};
 use crate::widgets::{
     Act, Kind, Presence, act, button, button_with, caption, choice_row, computer_tile, group, heading, item, live_line,
-    presence, section, segmented, switch_row, title,
+    presence, section, segmented, signal_meter, switch_row, title,
 };
 use crate::{Service, Ui};
 
@@ -114,6 +114,16 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
     };
     if let Some((words, color)) = after {
         line = line.child(text("·").font(ty::CAPTION).color(p.text3)).child(text(words).font(ty::CAPTION).color(color));
+    }
+    // How good the connection is, in a word: the numbers are on Screen &
+    // streaming.
+    if c.status == Status::Connected
+        && let Some(quality) = c.quality()
+    {
+        line = line
+            .child(text("·").font(ty::CAPTION).color(p.text3))
+            .child(signal_meter(p, quality.bars()))
+            .child(text(quality.word()).font(ty::CAPTION).color(p.text3).label(quality_words(quality)));
     }
     if net.watched_by.contains(&c.name) {
         line = line
@@ -453,8 +463,89 @@ pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     }
     sections.push(section("share", None, group(p, "share", rows)));
     sections.push(desktops_section(p, net));
+    if let Some(connections) = connections_section(p, net) {
+        sections.push(connections);
+    }
     sections.push(stream_section(s, p, &net.settings.stream));
     (None, sections)
+}
+
+fn quality_words(quality: Quality) -> String {
+    format!("{} connection", quality.word())
+}
+
+/// How good the connection to each connected computer is, with the
+/// numbers: how long it takes there and back and, while its screen shows
+/// here, what that stream carries.
+fn connections_section(p: &Palette, net: &Snapshot) -> Option<El> {
+    let connected: Vec<&Computer> = net.computers.iter().filter(|c| c.status == Status::Connected).collect();
+    if connected.is_empty() {
+        return None;
+    }
+    let heavy = matches!(net.settings.stream.quality, StreamQuality::Max | StreamQuality::Lossless);
+    let rows = connected
+        .iter()
+        .map(|c| {
+            let key = c.id.to_hex();
+            let mut lines = col().gap(2.0);
+            let first = match c.latency {
+                Some(l) => {
+                    let mut words = format!("{} · {} there and back", l.quality().word(), millis(l.round_trip));
+                    if l.jitter >= std::time::Duration::from_millis(1) {
+                        words.push_str(&format!(", varies by {}", millis(l.jitter)));
+                    }
+                    if let Some(link) = c.link {
+                        words.push_str(&format!(" · {}", link_words(link)));
+                    }
+                    words
+                }
+                None => "Measuring…".to_owned(),
+            };
+            lines = lines.child(text(first).font(ty::CAPTION).color(p.text2).truncate());
+            if let Some(s) = &c.streaming {
+                let mut parts = vec![megabits(s.bits_per_second), format!("{:.0} fps", s.pictures_per_second)];
+                if let Some((w, h, codec)) = s.picture {
+                    parts.push(format!("{w} × {h} {}", codec_name(codec)));
+                }
+                if let Some(l) = s.latency {
+                    parts.push(format!("{} with the pictures queued", millis(l.round_trip)));
+                }
+                lines = lines.child(
+                    text(format!("Its screen: {}", parts.join(" · "))).font(ty::CAPTION).color(p.text2).truncate(),
+                );
+            }
+            if heavy && c.quality().is_some_and(|q| q >= Quality::Fair) {
+                lines = lines.child(
+                    text("Balanced or Data saver may keep up better on this connection.")
+                        .font(ty::CAPTION)
+                        .color(p.text3)
+                        .truncate(),
+                );
+            }
+            item(
+                &format!("connection/{key}"),
+                Some(computer_tile(p, true)),
+                title(p, c.name.clone()),
+                Some(lines),
+                c.quality().map(|q| signal_meter(p, q.bars())),
+            )
+        })
+        .collect();
+    let about = "How long a message takes to each connected computer and back. While one's screen shows here, what its stream carries too.";
+    Some(section(
+        "connections",
+        Some(heading(p, "connections", "Connections", Some(about))),
+        group(p, "connections", rows),
+    ))
+}
+
+fn codec_name(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "H.264",
+        VideoCodec::Hevc => "HEVC",
+        VideoCodec::Av1 => "AV1",
+        VideoCodec::Lossless => "lossless",
+    }
 }
 
 /// The service that lets paired computers see and use this computer

@@ -519,8 +519,16 @@ fn describe(c: &Computer) -> String {
                 Some(Link::Ipv4) => "paired, connected over the internet, direct over IPv4",
                 Some(Link::Relay) => "paired, connected over the internet, through the relay",
             };
+            let connected = match (c.quality(), c.latency) {
+                (Some(q), Some(l)) => format!(
+                    "{connected}, {} there and back ({} connection)",
+                    otherdesk_core::millis(l.round_trip),
+                    q.word().to_lowercase()
+                ),
+                _ => connected.to_owned(),
+            };
             match &c.drive {
-                None => connected.into(),
+                None => connected,
                 Some(DriveState::Opening) => format!("{connected}, adding its files to Explorer…"),
                 Some(DriveState::Ready(path)) => format!("{connected}, its files in {path}"),
                 Some(DriveState::Failed(why)) => format!("{connected}, its files can't be shown: {why}"),
