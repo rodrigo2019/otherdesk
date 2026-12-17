@@ -13,16 +13,17 @@
 //! module joins to the QUIC stream.
 //!
 //! Paired computers tell each other their iroh key (derived from the device
-//! key, so there is nothing more to keep) and relay once connected on the
-//! local network; afterwards they find each other through that relay
-//! wherever they are. Connections from iroh keys that aren't a paired
-//! computer's are closed before any stream is read.
+//! key, so there is nothing more to keep) and relay each time they connect,
+//! whether or not the internet is on yet: turning it on later, with the
+//! computers already apart, is enough. Afterwards they find each other
+//! through that relay wherever they are. Connections from iroh keys that
+//! aren't a paired computer's are closed before any stream is read.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
@@ -40,6 +41,9 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long closing the endpoint may take when Otherdesk stops.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the relay may take to answer before it is said not to: a
+/// wrong address or a server that is down never answers at all.
+const RELAY_GRACE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 /// Settings value for number 0's public test servers (relays and lookup).
 pub const N0_SERVERS: &str = "n0";
 
@@ -79,7 +83,8 @@ pub(crate) enum Bind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Peer {
     pub key: [u8; 32],
-    /// Its relay; `None` when it uses servers that look keys up (n0's).
+    /// Its relay; `None` when it uses servers that look keys up (n0's), or
+    /// had the internet off when it said.
     pub relay: Option<String>,
 }
 
@@ -98,12 +103,39 @@ impl Servers {
         match setting.map(str::trim) {
             None | Some("") => Ok(None),
             Some(N0_SERVERS) => Ok(Some(Servers::N0)),
-            Some(url) => url
-                .parse::<RelayUrl>()
-                .map(|u| Some(Servers::Relay(u)))
-                .map_err(|e| format!("`{url}` isn't a relay address like https://relay.example.com ({e})")),
+            Some(typed) => {
+                // `relay.example.com` is as good as `https://relay.example.com`.
+                let url = if typed.contains("://") { typed.to_owned() } else { format!("https://{typed}") };
+                let wrong = |why: String| format!("`{typed}` isn't a relay address like relay.example.com ({why})");
+                let url = url.parse::<RelayUrl>().map_err(|e| wrong(e.to_string()))?;
+                match url.scheme() {
+                    "https" | "http" if url.host_str().is_some_and(|h| !h.is_empty()) => Ok(Some(Servers::Relay(url))),
+                    "https" | "http" => Err(wrong("no server name".into())),
+                    other => Err(wrong(format!("`{other}://` isn't https"))),
+                }
+            }
         }
     }
+
+    /// The relay to tell paired computers, if it is one of our own.
+    fn relay(&self) -> Option<String> {
+        match self {
+            Servers::Relay(url) => Some(url.to_string()),
+            Servers::N0 => None,
+        }
+    }
+}
+
+/// How this computer's connection to its relay is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Connected: paired computers can find this one.
+    Online,
+    /// Not connected yet, and it may still be on its way.
+    Connecting,
+    /// Not connected, and why: the relay didn't answer, or turned this
+    /// computer away. It keeps trying.
+    Failing(String),
 }
 
 /// Finds the paired computer an iroh key belongs to.
@@ -118,8 +150,9 @@ pub(crate) struct Handlers {
     pub incoming: Box<dyn Fn(DeviceId, TcpStream) + Send + Sync>,
     /// Where the screen host listens on this computer.
     pub screen_port: u16,
-    /// The path a connection takes changed (see [`Internet::path`]).
-    pub path_changed: Box<dyn Fn() + Send + Sync>,
+    /// Something to show changed: the path a connection takes (see
+    /// [`Internet::path`]), or whether the relay has us ([`Internet::reach`]).
+    pub changed: Box<dyn Fn() + Send + Sync>,
 }
 
 pub(crate) struct Internet {
@@ -127,6 +160,7 @@ pub(crate) struct Internet {
     rt: Option<tokio::runtime::Runtime>,
     endpoint: Endpoint,
     servers: Servers,
+    started: Instant,
     handlers: Arc<Handlers>,
     /// The live connection to each computer, whichever side dialed: streams
     /// both ways go over it.
@@ -140,6 +174,15 @@ pub(crate) fn secret_key(me: &Identity) -> SecretKey {
     hash.update(b"otherdesk internet key");
     hash.update(me.private_key());
     SecretKey::from_bytes(&hash.finalize().into())
+}
+
+impl Peer {
+    /// What paired computers need to reach this computer, with the servers
+    /// its settings name (`None` while the internet is off): the key is the
+    /// same either way, so they can be told before it is ever turned on.
+    pub fn here(me: &Identity, servers: Option<&Servers>) -> Peer {
+        Peer { key: *secret_key(me).public().as_bytes(), relay: servers.and_then(Servers::relay) }
+    }
 }
 
 impl Internet {
@@ -177,8 +220,14 @@ impl Internet {
         }
         let endpoint = rt.block_on(builder.bind()).map_err(io::Error::other)?;
         let handlers = Arc::new(handlers);
-        let internet =
-            Arc::new(Internet { rt: Some(rt), endpoint, servers, handlers: handlers.clone(), conns: Arc::default() });
+        let internet = Arc::new(Internet {
+            rt: Some(rt),
+            endpoint,
+            servers,
+            started: Instant::now(),
+            handlers: handlers.clone(),
+            conns: Arc::default(),
+        });
 
         let endpoint = internet.endpoint.clone();
         let conns = internet.conns.clone();
@@ -196,6 +245,22 @@ impl Internet {
                 });
             }
         });
+        // The relay taking us, losing us or never answering shows in the
+        // settings.
+        let mut relays = internet.endpoint.home_relay_status().stream();
+        let told = internet.handlers.clone();
+        internet.rt().spawn(async move {
+            let late = tokio::time::sleep(RELAY_GRACE);
+            tokio::pin!(late);
+            let mut waited = false;
+            loop {
+                tokio::select! {
+                    status = relays.next() => if status.is_none() { return },
+                    () = &mut late, if !waited => waited = true,
+                }
+                (told.changed)();
+            }
+        });
         Ok(internet)
     }
 
@@ -203,23 +268,25 @@ impl Internet {
         self.rt.as_ref().expect("the runtime lives as long as the endpoint")
     }
 
-    /// This computer's iroh key.
-    pub fn key(&self) -> [u8; 32] {
-        *self.endpoint.id().as_bytes()
-    }
-
-    /// What paired computers need to reach this one.
-    pub fn peer(&self) -> Peer {
-        let relay = match &self.servers {
-            Servers::Relay(url) => Some(url.to_string()),
-            Servers::N0 => None,
-        };
-        Peer { key: self.key(), relay }
-    }
-
     /// Whether this computer is reachable: connected to its relay.
-    pub fn online(&self) -> bool {
-        self.endpoint.home_relay_status().get().iter().any(|r| r.is_connected())
+    pub fn reach(&self) -> Reach {
+        let relays = self.endpoint.home_relay_status().get();
+        if relays.iter().any(|r| r.is_connected()) {
+            return Reach::Online;
+        }
+        let server = match &self.servers {
+            Servers::Relay(url) => url.host_str().unwrap_or("the relay").to_owned(),
+            Servers::N0 => "number 0's servers".to_owned(),
+        };
+        // The first line says what went wrong; the rest, where in iroh.
+        let why = relays.iter().find_map(|r| r.last_error()).map(ToString::to_string);
+        match why.as_deref().and_then(|w| w.lines().next()).map(str::trim).filter(|w| !w.is_empty()) {
+            Some(why) => Reach::Failing(format!("can't reach {server} ({why})")),
+            // No relay answered at all: a wrong address, a server that is
+            // down, or no internet here.
+            None if self.started.elapsed() >= RELAY_GRACE => Reach::Failing(format!("can't reach {server}")),
+            None => Reach::Connecting,
+        }
     }
 
     /// The path the connection to the computer with iroh key `peer` takes
@@ -246,6 +313,11 @@ impl Internet {
             && let Ok(url) = relay.parse::<RelayUrl>()
         {
             addr = addr.with_relay_url(url);
+        }
+        // Ours too: it said its relay when they last met, which may be before
+        // it had one, or another one. Computers that work together share one.
+        if let Servers::Relay(ours) = &self.servers {
+            addr = addr.with_relay_url(ours.clone());
         }
         let open = async {
             let existing = self.conns.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
@@ -307,7 +379,7 @@ fn adopt(
             let selected = now.iter().find(|p| p.is_selected()).map(|p| p.remote_addr().clone());
             if selected != last {
                 last = selected;
-                (told.path_changed)();
+                (told.changed)();
             }
         }
     });
@@ -382,4 +454,41 @@ async fn join(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) {
         let _ = to_tcp.shutdown().await;
     };
     tokio::join!(up, down);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_relay_setting_is_read_as_people_type_it() {
+        let relay = |s: &str| match Servers::parse(Some(s)) {
+            Ok(Some(Servers::Relay(url))) => Ok(url.to_string()),
+            Ok(other) => Err(format!("{other:?}")),
+            Err(why) => Err(why),
+        };
+        assert_eq!(Servers::parse(None), Ok(None));
+        assert_eq!(Servers::parse(Some("  ")), Ok(None));
+        assert_eq!(Servers::parse(Some("n0")), Ok(Some(Servers::N0)));
+        assert_eq!(relay("https://relay.example.com").unwrap(), "https://relay.example.com/");
+        // The address alone, as it is said aloud, with or without a port.
+        assert_eq!(relay(" relay.example.com ").unwrap(), "https://relay.example.com/");
+        assert_eq!(relay("relay.example.com:8443").unwrap(), "https://relay.example.com:8443/");
+        assert_eq!(relay("http://127.0.0.1:3340").unwrap(), "http://127.0.0.1:3340/");
+        for wrong in ["not a url", "ftp://relay.example.com", "https://"] {
+            assert!(relay(wrong).unwrap_err().contains("isn't a relay address"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn this_computer_has_one_key_whatever_its_servers() {
+        let home = tempfile::tempdir().unwrap();
+        let me = Identity::load_or_create(home.path(), "desk-a".into()).unwrap();
+        let off = Peer::here(&me, None);
+        let ours = Servers::parse(Some("relay.example.com")).unwrap().unwrap();
+        let on = Peer::here(&me, Some(&ours));
+        assert_eq!(off.key, on.key);
+        assert_eq!((off.relay, on.relay.as_deref()), (None, Some("https://relay.example.com/")));
+        assert_eq!(Peer::here(&me, Some(&Servers::N0)), Peer { key: off.key, relay: None });
+    }
 }

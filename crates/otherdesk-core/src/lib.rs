@@ -24,6 +24,7 @@ use std::path::PathBuf;
 pub use clipboard::{Copied, human_bytes};
 pub use drives::DriveState;
 pub use identity::{DeviceId, computer_name, default_home};
+pub use internet::N0_SERVERS;
 pub use node::{
     ClipboardActivity, Computer, DesktopView, Event, InternetStatus, Link, Me, Node, NodeConfig, PeerVersion,
     RemoteUpdate, Snapshot, Status, Updater, Wake,

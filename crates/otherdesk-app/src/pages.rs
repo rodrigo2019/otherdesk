@@ -4,11 +4,11 @@
 use std::net::IpAddr;
 
 use otherdesk_core::{
-    Computer, DriveState, InternetStatus, Link, PROTOCOL_VERSION, RemoteUpdate, Settings, Snapshot, Status,
+    Computer, DriveState, InternetStatus, Link, N0_SERVERS, PROTOCOL_VERSION, RemoteUpdate, Settings, Snapshot, Status,
     StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake,
 };
 use otherdesk_update::{Download, is_newer};
-use rune::{Align, Color, El, col, el, icon, row, text};
+use rune::{Align, Color, El, col, el, icon, row, text, text_input};
 
 use crate::icons;
 use crate::shell::Page as Tab;
@@ -39,7 +39,26 @@ pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
         ));
     }
 
-    let rows: Vec<El> = paired.iter().map(|c| paired_row(p, net, c)).collect();
+    let mut rows: Vec<El> = paired.iter().map(|c| paired_row(p, net, c)).collect();
+    // A paired computer that isn't here may be on another network: say why
+    // it isn't reached there, when that is something to set here.
+    if paired.iter().any(|c| c.status != Status::Connected && c.addresses.is_empty())
+        && let Some(why) = internet_trouble(&net.me.internet)
+    {
+        rows.push(item(
+            "internet",
+            Some(el().size(32.0, 32.0).center().child(icon(&icons::WIFI, 18.0).color(p.text3)).a11y_hidden()),
+            caption(p, why),
+            None,
+            Some(button(
+                p,
+                "internet/open",
+                if net.me.internet == InternetStatus::Off { "Turn on…" } else { "See why" },
+                Kind::Secondary,
+                act(|s, _| s.page = Tab::ThisComputer),
+            )),
+        ));
+    }
     sections.push(section(
         "paired",
         Some(heading(p, "paired", "Paired computers", None)),
@@ -104,9 +123,21 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
     }
     // Its version, when that matters, on a line of its own: what it says can be long.
     let versions = versions(c);
-    let line = match versions.line(p) {
-        Some((words, color)) => col().gap(2.0).child(line).child(text(words).font(ty::CAPTION).color(color).truncate()),
-        None => line,
+    let mut more = Vec::new();
+    more.extend(versions.line(p));
+    // The internet is on here, and this computer never said how to reach it
+    // there: nothing can be done from afar.
+    if c.status != Status::Connected && !c.internet && !matches!(net.me.internet, InternetStatus::Off) {
+        more.push(("Connect both on the same network once, to reach it over the internet".to_owned(), p.text3));
+    }
+    let line = if more.is_empty() {
+        line
+    } else {
+        let mut lines = col().gap(2.0).child(line);
+        for (words, color) in more {
+            lines = lines.child(text(words).font(ty::CAPTION).color(color).truncate());
+        }
+        lines
     };
 
     let mut actions = row().gap(4.0).center_y();
@@ -906,15 +937,13 @@ pub fn this_computer(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
         field("id", "ID", me.id.short(), true),
         field("addresses", "Addresses", addresses, true),
         field("port", "Port", me.port.to_string(), true),
-        field("internet", "Internet", internet_words(&me.internet, net.settings.internet.as_deref()), false),
     ];
     (
         Some("How other computers running Otherdesk see this one.".into()),
-        vec![section("me", None, group(p, "me", fields)), updates_section(s, p)],
+        vec![section("me", None, group(p, "me", fields)), internet_section(s, p, net), updates_section(s, p)],
     )
 }
 
-/// Whether paired computers reach this one over the internet, in words.
 /// How a connected computer is reached, after "Connected".
 fn link_words(link: Link) -> &'static str {
     match link {
@@ -925,18 +954,144 @@ fn link_words(link: Link) -> &'static str {
     }
 }
 
-fn internet_words(status: &InternetStatus, server: Option<&str>) -> String {
-    let server = match server {
-        Some("n0") => "number 0's test servers".to_owned(),
-        Some(url) => url.trim_start_matches("https://").trim_end_matches('/').to_owned(),
+/// Why paired computers on other networks aren't reached, when the reason
+/// is this computer's own internet setting.
+fn internet_trouble(status: &InternetStatus) -> Option<String> {
+    match status {
+        InternetStatus::Off => {
+            Some("Computers on other networks aren't reached: the internet is off on this computer.".into())
+        }
+        InternetStatus::Failed(why) | InternetStatus::Unreachable(why) => {
+            Some(format!("Computers on other networks aren't reached: {why}."))
+        }
+        InternetStatus::Connecting | InternetStatus::Online => None,
+    }
+}
+
+/// How paired computers on other networks are reached: not at all, through
+/// number 0's public servers, or through a relay of one's own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Off,
+    Public,
+    Own,
+}
+
+/// Reaching paired computers that aren't on this network. Off until the
+/// person turns it on, on each computer.
+fn internet_section(s: &Ui, p: &Palette, net: &Snapshot) -> El {
+    let setting = net.settings.internet.as_deref();
+    let via = match setting {
+        _ if s.own_relay => Via::Own,
+        None => Via::Off,
+        Some(N0_SERVERS) => Via::Public,
+        Some(_) => Via::Own,
+    };
+    let options: Vec<(String, bool, Act)> = vec![
+        (
+            "Off".into(),
+            via == Via::Off,
+            act(|s, _| {
+                s.own_relay = false;
+                s.set_internet(None);
+            }),
+        ),
+        (
+            "Public servers".into(),
+            via == Via::Public,
+            act(|s, _| {
+                s.own_relay = false;
+                s.set_internet(Some(N0_SERVERS.into()));
+            }),
+        ),
+        ("Your own relay".into(), via == Via::Own, act(|s, _| s.use_own_relay())),
+    ];
+    let about = match via {
+        Via::Off => "Paired computers are reached on the local network only.",
+        Via::Public => {
+            "Through the public servers of number 0, the makers of iroh, which Otherdesk uses to cross the internet. They are meant for trying it out. All they see is what Otherdesk has already encrypted."
+        }
+        Via::Own => "Through a relay server you run (iroh-relay). Use the same one on each of your computers.",
+    };
+    let mut rows = vec![choice_row(
+        p,
+        "internet/via",
+        "Reach paired computers on other networks",
+        segmented(p, "via", "Reach paired computers on other networks", 124.0, options),
+        Some(about),
+    )];
+
+    if via == Via::Own {
+        let typed = s.relay.text.trim();
+        let in_use = setting.is_some_and(|server| crate::relay_as_typed(server) == crate::relay_as_typed(typed));
+        let field = text_input(&s.relay, ty::BODY)
+            .key("internet/relay")
+            .label("Relay address")
+            .single_line()
+            .grow(1.0)
+            .min_w(0.0)
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .continuous_corners()
+            .fill(p.track)
+            .border(1.0, p.secondary_border)
+            .focus_ring(2.0, 0.0, p.accent)
+            .color(p.text)
+            .placeholder("relay.example.com", p.text3)
+            .caret(p.accent, p.accent.alpha(0.3))
+            .on_edit(|s: &mut Ui| &mut s.relay)
+            .on_submit(|s: &mut Ui, _| s.use_own_relay());
+        let mut line = row().key("internet/own").w_full().px(16.0).py(12.0).gap(8.0).center_y().child(field);
+        if !typed.is_empty() && !in_use {
+            line =
+                line.child(button(p, "internet/use", "Use this relay", Kind::Primary, act(|s, _| s.use_own_relay())));
+        }
+        rows.push(line);
+    }
+
+    let server = match setting {
+        Some(N0_SERVERS) => "the public servers".to_owned(),
+        Some(url) => crate::relay_as_typed(url).to_owned(),
         None => String::new(),
     };
-    match status {
-        InternetStatus::Off => "Off: local network only".into(),
-        InternetStatus::Connecting => format!("Connecting to {server}…"),
-        InternetStatus::Online => format!("On, through {server}"),
-        InternetStatus::Failed(why) => format!("Not working: {why}"),
+    let status = match &net.me.internet {
+        InternetStatus::Off => None,
+        InternetStatus::Connecting => Some((Presence::Reaching, format!("Connecting to {server}…"), p.text2)),
+        InternetStatus::Online => Some((
+            Presence::Here,
+            format!("Connected to {server}: paired computers reach this one from anywhere"),
+            p.text,
+        )),
+        InternetStatus::Failed(why) => Some((Presence::Away, format!("Not working: {why}."), p.coral)),
+        InternetStatus::Unreachable(why) => {
+            Some((Presence::Away, format!("Not working: {why}. It keeps trying."), p.coral))
+        }
+    };
+    if let Some((mark, words, color)) = status {
+        rows.push(
+            row()
+                .key("internet/status")
+                .role("status")
+                .w_full()
+                .min_h(44.0)
+                .px(16.0)
+                .py(12.0)
+                .gap(9.0)
+                .child(el().h(19.0).center().child(presence(p, mark)))
+                .child(text(words).grow(1.0).min_w(0.0).wrap().font(ty::BODY).color(color)),
+        );
     }
+    section(
+        "internet",
+        Some(heading(
+            p,
+            "internet",
+            "Over the internet",
+            Some("For paired computers that aren't on this network. Turn it on on each of them."),
+        )),
+        group(p, "internet", rows),
+    )
 }
 
 /// This build's version, what GitHub last said and what can be done about it.

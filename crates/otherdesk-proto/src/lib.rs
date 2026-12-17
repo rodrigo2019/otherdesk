@@ -137,8 +137,10 @@ pub enum Message {
     Macs(Vec<[u8; 6]>),
     /// How to reach the sender over the internet: its iroh key (64 hex
     /// digits) and relay server (`None` when it uses servers that look keys
-    /// up). Sent once a paired connection is up, while its internet is on;
-    /// `None` once turned off.
+    /// up). Sent once a paired connection is up, whether or not its internet
+    /// is on, so two computers that turn it on after they part still find
+    /// each other, and again when its servers change. `None` forgets it:
+    /// 0.3.0 and older send that when their internet is turned off.
     Internet(Option<InternetAddr>),
     /// Instead of `Hello`, on a connection of its own, from a paired
     /// computer: update yourself to the newest Otherdesk release. The
