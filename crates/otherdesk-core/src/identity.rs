@@ -80,6 +80,21 @@ impl Identity {
     pub(crate) fn private_key(&self) -> &[u8] {
         &self.private_key
     }
+
+    /// The secret only this computer and `other` can work out, each from
+    /// its own private key and the other's ID (X25519). Two paired
+    /// computers have it without ever having said anything to each other
+    /// about it. `None` for an ID that isn't a real key.
+    pub(crate) fn shared_secret(&self, other: &DeviceId) -> Option<[u8; 32]> {
+        use snow::resolvers::{CryptoResolver, DefaultResolver};
+        let params: snow::params::NoiseParams = NOISE_PARAMS.parse().ok()?;
+        let mut dh = DefaultResolver.resolve_dh(&params.dh)?;
+        dh.set(&self.private_key);
+        let mut shared = [0u8; 32];
+        dh.dh(&other.0, &mut shared).ok()?;
+        // Some IDs give zeros with any key: nothing secret about that.
+        (shared != [0u8; 32]).then_some(shared)
+    }
 }
 
 fn public_key(private_key: &[u8]) -> Result<DeviceId> {
@@ -118,6 +133,18 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let c = Identity::load_or_create(other.path(), "c".into()).unwrap();
         assert_ne!(a.id, c.id);
+    }
+
+    #[test]
+    fn two_computers_work_out_the_same_secret_and_no_third_does() {
+        let homes: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let [a, b, c] = [0, 1, 2].map(|i| Identity::load_or_create(homes[i].path(), "x".into()).unwrap());
+        let ab = a.shared_secret(&b.id).unwrap();
+        assert_eq!(ab, b.shared_secret(&a.id).unwrap());
+        assert_ne!(ab, c.shared_secret(&a.id).unwrap());
+        assert_ne!(ab, c.shared_secret(&b.id).unwrap());
+        // An ID that is no key: anyone gets zeros from it.
+        assert_eq!(a.shared_secret(&DeviceId([0; 32])), None);
     }
 
     #[test]

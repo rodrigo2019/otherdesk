@@ -70,9 +70,13 @@ The line below says when this computer is connected to them, or why it isn't.
 `off` to stop).
 
 Paired computers tell each other how to be reached every time they connect, so
-it doesn't matter which one you turn on first. Two that were paired on 0.3.0 or
-older haven't yet: connect them on the same network once after both update.
-Until then the computer says so under its name.
+it doesn't matter which one you turn on first. Two that never did (they were
+paired on 0.3.0 or older and haven't connected since) find each other anyway,
+without sharing a network again: each waits for the other at a meeting point
+on the relay that only the two of them can work out from their pairing. Both
+need Otherdesk 0.3.2 or newer, with the internet on through the same servers.
+Until they have met, the computer says under its name that it is being looked
+for.
 
 Under **Paired computers**, a connected computer says whether it's on the
 **Local network** or on the internet, directly or through the relay. A computer

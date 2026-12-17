@@ -18,14 +18,26 @@
 //! computers already apart, is enough. Afterwards they find each other
 //! through that relay wherever they are. Connections from iroh keys that
 //! aren't a paired computer's are closed before any stream is read.
+//!
+//! Two paired computers that never told each other (they last connected on
+//! an Otherdesk that didn't say, or one of them forgot) still find each
+//! other, without meeting on a local network again: each waits for the other
+//! at a *meeting point*, an iroh key both work out from their device keys
+//! and no one else can ([`Internet::wait_for`]). The one that goes there
+//! ([`Internet::meet`]) proves it is the paired computer, and the two say
+//! their iroh keys and relays as they would have once connected.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
+use iroh::endpoint::{
+    Builder, ConnectError, ConnectingError, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
+    presets,
+};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
 use n0_future::StreamExt;
 use sha2::{Digest, Sha256};
@@ -35,6 +47,15 @@ use crate::identity::{DeviceId, Identity};
 
 /// The protocol name both ends of an iroh connection must agree on.
 const ALPN: &[u8] = b"otherdesk/1";
+/// The protocol name at a meeting point.
+const MEET_ALPN: &[u8] = b"otherdesk-meet/1";
+/// What a connection is closed with when the iroh key it came from isn't a
+/// paired computer's.
+const NOT_PAIRED: u32 = 1;
+/// How long the few bytes said at a meeting point may take, both ways.
+const MEET_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most either computer says there: 32 bytes and a relay's address.
+const MEET_MOST: usize = 1024;
 /// Keeps connections (and NAT mappings) alive while idle, and notices a
 /// computer that went away.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
@@ -150,6 +171,10 @@ pub(crate) struct Handlers {
     pub incoming: Box<dyn Fn(DeviceId, TcpStream) + Send + Sync>,
     /// Where the screen host listens on this computer.
     pub screen_port: u16,
+    /// A paired computer came to its meeting point and said how to reach
+    /// it. It is told how to reach this one only after this returns, and
+    /// dials at once.
+    pub met: Box<dyn Fn(DeviceId, Peer) + Send + Sync>,
     /// Something to show changed: the path a connection takes (see
     /// [`Internet::path`]), or whether the relay has us ([`Internet::reach`]).
     pub changed: Box<dyn Fn() + Send + Sync>,
@@ -159,9 +184,16 @@ pub(crate) struct Internet {
     /// Taken only when dropped.
     rt: Option<tokio::runtime::Runtime>,
     endpoint: Endpoint,
+    /// This computer's device ID.
+    me: DeviceId,
     servers: Servers,
+    bind: Bind,
     started: Instant,
     handlers: Arc<Handlers>,
+    /// The meeting points this computer waits at, each for one paired
+    /// computer that hasn't said its iroh key.
+    meetings: Mutex<HashMap<DeviceId, Endpoint>>,
+    closed: AtomicBool,
     /// The live connection to each computer, whichever side dialed: streams
     /// both ways go over it.
     conns: Arc<Mutex<HashMap<EndpointId, Connection>>>,
@@ -197,11 +229,7 @@ impl Internet {
             .keep_alive_interval(KEEP_ALIVE)
             .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(io::Error::other)?))
             .build();
-        let mut builder = match &servers {
-            Servers::N0 => Endpoint::builder(presets::N0),
-            Servers::Relay(url) => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom([url.clone()])),
-        };
-        builder = builder.secret_key(secret_key(me)).alpns(vec![ALPN.to_vec()]).transport_config(transport);
+        let mut builder = endpoint_on(&servers, bind, secret_key(me), ALPN).transport_config(transport);
         match bind {
             Bind::Everywhere => {}
             Bind::Loopback => {
@@ -213,19 +241,18 @@ impl Internet {
             #[cfg(test)]
             Bind::RelayOnly => builder = builder.clear_ip_transports(),
         }
-        // Tests run a relay on this computer, with a certificate of its own.
-        #[cfg(test)]
-        if bind != Bind::Everywhere {
-            builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
-        }
         let endpoint = rt.block_on(builder.bind()).map_err(io::Error::other)?;
         let handlers = Arc::new(handlers);
         let internet = Arc::new(Internet {
             rt: Some(rt),
             endpoint,
+            me: me.id,
             servers,
+            bind,
             started: Instant::now(),
             handlers: handlers.clone(),
+            meetings: Mutex::default(),
+            closed: AtomicBool::new(false),
             conns: Arc::default(),
         });
 
@@ -238,7 +265,7 @@ impl Internet {
                 tokio::spawn(async move {
                     let Ok(conn) = incoming.await else { return };
                     let Some(device) = (handlers.device_of)(conn.remote_id().as_bytes()) else {
-                        conn.close(1u32.into(), b"not paired");
+                        conn.close(NOT_PAIRED.into(), b"not paired");
                         return;
                     };
                     adopt(conn, device, handlers, conns);
@@ -304,7 +331,9 @@ impl Internet {
     }
 
     /// Opens a connection to computer `peer`'s Otherdesk or screen host,
-    /// dialing it first if there is no connection to it yet.
+    /// dialing it first if there is no connection to it yet. The error is
+    /// `PermissionDenied` when that computer answered and turned this one
+    /// away: it doesn't know this one's iroh key.
     pub fn open(&self, device: DeviceId, peer: &Peer, target: Target, timeout: Duration) -> io::Result<TcpStream> {
         let key = EndpointId::from_bytes(&peer.key)
             .map_err(|_| io::Error::other("that computer's internet key is damaged"))?;
@@ -324,14 +353,20 @@ impl Internet {
             let conn = match existing.filter(|c| c.close_reason().is_none()) {
                 Some(c) => c,
                 None => {
-                    let conn = self.endpoint.connect(addr, ALPN).await.map_err(io::Error::other)?;
+                    let dialed = self.endpoint.connect(addr, ALPN).await;
+                    let conn = dialed.map_err(|e| unanswered(turned_away_dialing(&e), e))?;
                     adopt(conn.clone(), device, self.handlers.clone(), self.conns.clone());
                     conn
                 }
             };
-            let (mut send, recv) = conn.open_bi().await.map_err(io::Error::other)?;
-            // Streams only reach the other side once something is sent on them.
-            send.write_all(&[target as u8]).await.map_err(io::Error::other)?;
+            let stream = async {
+                let (mut send, recv) = conn.open_bi().await.map_err(io::Error::other)?;
+                // Streams only reach the other side once something is sent on them.
+                send.write_all(&[target as u8]).await.map_err(io::Error::other)?;
+                Ok::<_, io::Error>((send, recv))
+            };
+            let (send, recv) =
+                stream.await.map_err(|e| unanswered(conn.close_reason().is_some_and(|why| turned_away(&why)), e))?;
             let (mine, theirs) = loopback_pair()?;
             tokio::spawn(join(theirs, send, recv));
             Ok(mine)
@@ -344,11 +379,237 @@ impl Internet {
     /// Closes every connection. Waits a moment for the other computers to
     /// be told.
     pub fn close(&self) {
-        let endpoint = self.endpoint.clone();
+        self.closed.store(true, Ordering::SeqCst);
+        let mut closing = vec![self.endpoint.clone()];
+        closing.extend(self.meetings.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, point)| point));
         self.rt().block_on(async {
-            let _ = tokio::time::timeout(CLOSE_TIMEOUT, endpoint.close()).await;
+            let all = async {
+                for endpoint in closing {
+                    endpoint.close().await;
+                }
+            };
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, all).await;
         });
     }
+
+    /// The paired computers this one waits for at a meeting point.
+    #[cfg(test)]
+    pub fn waiting(&self) -> Vec<DeviceId> {
+        self.meetings.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect()
+    }
+
+    /// How to reach this computer, as said at a meeting point.
+    fn here(&self) -> Peer {
+        Peer { key: *self.endpoint.id().as_bytes(), relay: self.servers.relay() }
+    }
+
+    /// Waits at a meeting point for each of `unknown`, the paired computers
+    /// that haven't said their iroh key, and stops waiting for every other.
+    /// `shared` gives the secret this computer has with one of them
+    /// ([`Identity::shared_secret`]). Not for one of the runtime's threads.
+    pub fn wait_for(&self, unknown: &[DeviceId], shared: impl Fn(&DeviceId) -> Option<[u8; 32]>) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut meetings = self.meetings.lock().unwrap_or_else(|e| e.into_inner());
+        meetings.retain(|id, point| {
+            let wanted = unknown.contains(id);
+            if !wanted {
+                let point = point.clone();
+                self.rt().spawn(async move { point.close().await });
+            }
+            wanted
+        });
+        for id in unknown {
+            if meetings.contains_key(id) {
+                continue;
+            }
+            let Some(shared) = shared(id) else { continue };
+            match self.meeting_point(*id, shared) {
+                Ok(point) => {
+                    meetings.insert(*id, point);
+                }
+                Err(e) => eprintln!("otherdesk: can't wait for a paired computer on the internet: {e}"),
+            }
+        }
+    }
+
+    /// Starts waiting at the meeting point for `peer`.
+    fn meeting_point(&self, peer: DeviceId, shared: [u8; 32]) -> io::Result<Endpoint> {
+        // A few bytes, once: through the relay, with no direct path looked
+        // for (nor ports opened on the router for it).
+        let builder = endpoint_on(&self.servers, self.bind, meeting_key(&shared, &self.me, &peer), MEET_ALPN)
+            .clear_ip_transports();
+        let point = self.rt().block_on(builder.bind()).map_err(io::Error::other)?;
+        let (me, ours, handlers) = (self.me, self.here(), self.handlers.clone());
+        let waiting = point.clone();
+        self.rt().spawn(async move {
+            while let Some(incoming) = waiting.accept().await {
+                let (ours, handlers, at) = (ours.clone(), handlers.clone(), waiting.id());
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    let met = answer(&conn, &shared, me, peer, at, &ours, handlers);
+                    if !matches!(tokio::time::timeout(MEET_TIMEOUT, met).await, Ok(Some(()))) {
+                        conn.close(NOT_PAIRED.into(), b"not paired");
+                    }
+                });
+            }
+        });
+        Ok(point)
+    }
+
+    /// Goes to the meeting point where paired computer `peer` waits for
+    /// this one, and comes back with how to reach it; it has by then kept
+    /// how to reach this computer. Fails when no one waits there: `peer`
+    /// knows this computer's iroh key already, isn't on the internet, or
+    /// runs an Otherdesk without meeting points.
+    pub fn meet(&self, peer: DeviceId, shared: &[u8; 32]) -> io::Result<Peer> {
+        let at = meeting_key(shared, &peer, &self.me).public();
+        let proof = meeting_proof(shared, &peer, &self.me, &self.endpoint.id(), &at);
+        self.meet_at(at, &greeting(&proof, self.servers.relay().as_deref()))
+    }
+
+    /// Says `said` at meeting point `at`, and reads the answer.
+    pub(crate) fn meet_at(&self, at: EndpointId, said: &[u8]) -> io::Result<Peer> {
+        let mut addr = EndpointAddr::new(at);
+        // Computers that work together share a relay: it waits at ours.
+        if let Servers::Relay(ours) = &self.servers {
+            addr = addr.with_relay_url(ours.clone());
+        }
+        let meet = async {
+            let conn = self.endpoint.connect(addr, MEET_ALPN).await.map_err(io::Error::other)?;
+            let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+            send.write_all(said).await.map_err(io::Error::other)?;
+            send.finish().map_err(io::Error::other)?;
+            let answer = recv.read_to_end(MEET_MOST).await.map_err(io::Error::other)?;
+            conn.close(0u32.into(), b"met");
+            let (key, relay) = answer
+                .split_at_checked(32)
+                .ok_or_else(|| io::Error::other("it wasn't said how to reach that computer"))?;
+            Ok(Peer { key: key.try_into().expect("split at 32 bytes"), relay: relay_said(relay) })
+        };
+        self.rt()
+            .block_on(async { tokio::time::timeout(MEET_TIMEOUT, meet).await })
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no one waits at the meeting point"))?
+    }
+}
+
+/// An endpoint on `servers` with `secret` as its iroh key, not bound yet.
+fn endpoint_on(servers: &Servers, bind: Bind, secret: SecretKey, alpn: &[u8]) -> Builder {
+    let builder = match servers {
+        Servers::N0 => Endpoint::builder(presets::N0),
+        Servers::Relay(url) => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom([url.clone()])),
+    };
+    let builder = builder.secret_key(secret).alpns(vec![alpn.to_vec()]);
+    // Tests run a relay on this computer, with a certificate of its own.
+    #[cfg(test)]
+    let builder = if bind != Bind::Everywhere {
+        builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+    } else {
+        builder
+    };
+    #[cfg(not(test))]
+    let _ = bind;
+    builder
+}
+
+/// The iroh key of the meeting point where `waits` waits for `comes`: both
+/// work it out from the secret only they share, and it is another one for
+/// every two computers and each way round.
+pub(crate) fn meeting_key(shared: &[u8; 32], waits: &DeviceId, comes: &DeviceId) -> SecretKey {
+    let mut hash = Sha256::new();
+    hash.update(b"otherdesk meeting point");
+    hash.update(shared);
+    hash.update(waits.0);
+    hash.update(comes.0);
+    SecretKey::from_bytes(&hash.finalize().into())
+}
+
+/// What `comes` shows at meeting point `at`: that the iroh key it came
+/// with, `key`, is the paired computer's. Anyone can find out where a
+/// meeting point is (the relay sees its key); only the two computers can
+/// make this.
+pub(crate) fn meeting_proof(
+    shared: &[u8; 32],
+    waits: &DeviceId,
+    comes: &DeviceId,
+    key: &EndpointId,
+    at: &EndpointId,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"otherdesk meeting proof");
+    hash.update(shared);
+    hash.update(waits.0);
+    hash.update(comes.0);
+    hash.update(key.as_bytes());
+    hash.update(at.as_bytes());
+    hash.finalize().into()
+}
+
+/// What one computer says at a meeting point: 32 bytes (the proof from the
+/// one that comes, the iroh key from the one that waits), then its relay's
+/// address if it has one of its own.
+pub(crate) fn greeting(first: &[u8; 32], relay: Option<&str>) -> Vec<u8> {
+    let mut said = first.to_vec();
+    said.extend_from_slice(relay.unwrap_or_default().as_bytes());
+    said
+}
+
+/// The relay in a [`greeting`], if there is one and it is an address.
+fn relay_said(relay: &[u8]) -> Option<String> {
+    let relay = std::str::from_utf8(relay).ok()?;
+    relay.parse::<RelayUrl>().ok().map(|_| relay.to_owned())
+}
+
+/// The waiting side of a meeting: checks that whoever came is `peer`, keeps
+/// how to reach it, and says how to reach this computer.
+async fn answer(
+    conn: &Connection,
+    shared: &[u8; 32],
+    me: DeviceId,
+    peer: DeviceId,
+    at: EndpointId,
+    ours: &Peer,
+    handlers: Arc<Handlers>,
+) -> Option<()> {
+    let (mut send, mut recv) = conn.accept_bi().await.ok()?;
+    let said = recv.read_to_end(MEET_MOST).await.ok()?;
+    let (proof, relay) = said.split_at_checked(32)?;
+    let key = conn.remote_id();
+    let expected = meeting_proof(shared, &me, &peer, &key, &at);
+    // Compared whole, wherever they differ.
+    if proof.iter().zip(expected).fold(0u8, |differ, (a, b)| differ | (a ^ b)) != 0 {
+        return None;
+    }
+    let theirs = Peer { key: *key.as_bytes(), relay: relay_said(relay) };
+    // Kept before it is answered: it dials as soon as it knows where.
+    tokio::task::spawn_blocking(move || (handlers.met)(peer, theirs)).await.ok()?;
+    send.write_all(&greeting(&ours.key, ours.relay.as_deref())).await.ok()?;
+    send.finish().ok()?;
+    // Until it has read that and hung up.
+    conn.closed().await;
+    Some(())
+}
+
+/// Whether a connection ended because the other computer doesn't know the
+/// iroh key this one came with.
+fn turned_away(why: &ConnectionError) -> bool {
+    matches!(why, ConnectionError::ApplicationClosed(close) if close.error_code == NOT_PAIRED.into())
+}
+
+/// [`turned_away`], for a connection that ended while it was being made.
+fn turned_away_dialing(e: &ConnectError) -> bool {
+    match e {
+        ConnectError::Connection { source, .. } => turned_away(source),
+        ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } => turned_away(source),
+        _ => false,
+    }
+}
+
+/// The error for a computer that didn't take a connection; `away` when it
+/// answered and turned this one away.
+fn unanswered(away: bool, e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+    io::Error::new(if away { io::ErrorKind::PermissionDenied } else { io::ErrorKind::Other }, e)
 }
 
 impl Drop for Internet {
@@ -478,6 +739,41 @@ mod tests {
         for wrong in ["not a url", "ftp://relay.example.com", "https://"] {
             assert!(relay(wrong).unwrap_err().contains("isn't a relay address"), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_meeting_point_is_where_both_look_and_no_one_else() {
+        let homes: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let [a, b, c] = [0, 1, 2].map(|i| Identity::load_or_create(homes[i].path(), "x".into()).unwrap());
+        let (ab, ba) = (a.shared_secret(&b.id).unwrap(), b.shared_secret(&a.id).unwrap());
+        // Where A waits for B, as each of them works it out.
+        let at = meeting_key(&ab, &a.id, &b.id).public();
+        assert_eq!(at, meeting_key(&ba, &a.id, &b.id).public());
+        // Not where B waits for A, nor where A waits for C.
+        assert_ne!(at, meeting_key(&ab, &b.id, &a.id).public());
+        assert_ne!(at, meeting_key(&a.shared_secret(&c.id).unwrap(), &a.id, &c.id).public());
+        // C knows both IDs, and still looks somewhere else.
+        assert_ne!(at, meeting_key(&c.shared_secret(&a.id).unwrap(), &a.id, &b.id).public());
+
+        // The proof is B's, for the key it comes with, there.
+        let (key, another) = (secret_key(&b).public(), secret_key(&c).public());
+        let proof = meeting_proof(&ba, &a.id, &b.id, &key, &at);
+        assert_eq!(proof, meeting_proof(&ab, &a.id, &b.id, &key, &at));
+        assert_ne!(proof, meeting_proof(&ab, &a.id, &b.id, &another, &at));
+        assert_ne!(proof, meeting_proof(&ab, &a.id, &b.id, &key, &another));
+        assert_ne!(proof, meeting_proof(&c.shared_secret(&a.id).unwrap(), &a.id, &b.id, &key, &at));
+    }
+
+    #[test]
+    fn what_is_said_at_a_meeting_point_is_read_back() {
+        let said = greeting(&[7; 32], Some("https://relay.example.com/"));
+        let (first, relay) = said.split_at(32);
+        assert_eq!((first, relay_said(relay).as_deref()), (&[7u8; 32][..], Some("https://relay.example.com/")));
+        // No relay of its own, or something that isn't an address.
+        assert_eq!(greeting(&[7; 32], None).len(), 32);
+        assert_eq!(relay_said(b""), None);
+        assert_eq!(relay_said(b"not an address"), None);
+        assert_eq!(relay_said(&[0xff, 0xfe]), None);
     }
 
     #[test]

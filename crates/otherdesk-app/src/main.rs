@@ -627,7 +627,7 @@ fn scene_internet_relay(s: &mut Ui) {
 }
 
 /// The internet on, and a paired computer that never said how to reach it
-/// there.
+/// there: it is looked for at their meeting point.
 fn scene_internet_away(s: &mut Ui) {
     scene_computers(s);
     if let Some(net) = &mut s.net {

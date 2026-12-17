@@ -9,6 +9,12 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-17
+
+### Added
+
+- Paired computers that never told each other how to be reached over the internet find each other there anyway, without sharing a local network again: two paired on 0.3.0 or older, say, and apart since. Each waits for the other at a meeting point, an iroh key both derive from the X25519 secret their device keys give them (no one else can work it out), on an endpoint of its own that only goes through the relay. The one that goes there shows a proof made from that secret for the iroh key it comes with, and the two say their iroh keys and relays as they would have once connected; then they connect as usual. A computer waits only for the paired computers it has no key for and that aren't connected, and goes to a meeting point at most every 20 seconds, when it has no key for a computer or that computer turns it away for not knowing its own. Both need this version, with the internet on through the same servers. Protocol stays 15.
+
 ## [0.3.1] - 2026-12-17
 
 ### Added
@@ -65,7 +71,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.1.0...v0.2.0
