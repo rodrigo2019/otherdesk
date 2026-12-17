@@ -6,6 +6,26 @@ under **This computer**.
 
 ---
 
+## Version 0.3.1 - December 17, 2026
+
+### Reach your computers on other networks
+
+Reaching a paired computer from another network now has a switch in the app: **Over the internet**, under **This computer**. Turn it on on each of your computers. Until now only a command turned it on, so computers on different networks didn't see each other.
+
+### Choose how they meet
+
+**Public servers** needs nothing set up: they belong to number 0, the makers of what Otherdesk uses to cross the internet, and are meant for trying it out. With **Your own relay**, type the address of a relay server you run, like relay.example.com, and choose **Use this relay**. Use the same one on each computer.
+
+### See whether it's working
+
+A line under the setting says when this computer is connected, or which server it can't reach. Under **Paired computers**, Otherdesk now says why a computer on another network isn't reached, and **Turn on…** takes you to the setting.
+
+### Connect them on the same network once
+
+Computers you paired before this version need to meet on the same network once more, after both have updated: that's when each tells the other how to be reached from afar. From then on it doesn't matter which one you turn on first.
+
+---
+
 ## Version 0.3.0 - December 14, 2026
 
 ### Hear the other computer
