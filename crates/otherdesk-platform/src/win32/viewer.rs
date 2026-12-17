@@ -69,7 +69,7 @@ use crate::Result;
 use crate::clipboard::os_error;
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputSink, MouseButton, Shortcut};
-use crate::screen::{Frame, Monitor, PickSink, PointerShape, SoundSink, ThumbnailSink, Viewer};
+use crate::screen::{Frame, Monitor, PickSink, PointerShape, Signal, SoundSink, ThumbnailSink, Viewer};
 
 const WM_UPDATE: u32 = WM_APP + 1;
 const WM_QUIT_VIEWER: u32 = WM_APP + 2;
@@ -79,6 +79,8 @@ const WM_THUMBNAILS: u32 = WM_APP + 5;
 /// Input started or stopped going to the other computer, or what the
 /// notch's buttons offer changed.
 const WM_INPUT_CHANGED: u32 = WM_APP + 6;
+/// How the connection is doing changed.
+const WM_SIGNAL: u32 = WM_APP + 7;
 const FRAME_CLASS: PCWSTR = w!("OtherdeskViewer");
 const PICTURE_CLASS: PCWSTR = w!("OtherdeskViewerPicture");
 
@@ -115,6 +117,8 @@ struct Slot {
     sound: Option<bool>,
     /// Where to tell the person's choice to play it or not.
     choose_sound: Option<SoundSink>,
+    /// How the connection is doing, for the notch.
+    signal: Option<Signal>,
 }
 
 pub(crate) struct WindowViewer {
@@ -222,6 +226,15 @@ impl Viewer for WindowViewer {
 
     fn set_sound(&self, choose: Option<SoundSink>) {
         self.slot().choose_sound = choose;
+    }
+
+    fn signal(&self, signal: Option<Signal>) {
+        let mut slot = self.slot();
+        if slot.signal != signal {
+            slot.signal = signal;
+            drop(slot);
+            self.post(WM_SIGNAL);
+        }
     }
 
     fn thumbnail(&self, monitor: usize, frame: Frame) {
@@ -534,6 +547,11 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 };
                 w.notch.set_keys(keys);
                 w.notch.set_sound(sound);
+                Some(LRESULT(0))
+            }
+            WM_SIGNAL => {
+                let signal = lock(&w.slot).signal.clone();
+                w.notch.set_signal(signal);
                 Some(LRESULT(0))
             }
             WM_THUMBNAILS => {

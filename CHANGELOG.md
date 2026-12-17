@@ -9,6 +9,10 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Added
+
+- How good the connection to each paired computer is, in words and in numbers. Each connected computer times its `Ping`s on the control connection (every 3 s, and once as soon as it connects): the round trip and how much it varies are smoothed (RFC 6298 style, a quarter each time), and a ping left unanswered longer than the usual round trip counts at once, so a stalled connection shows before its answer comes. The quality is the round trip plus twice the variation: under 30 ms **Excellent**, under 80 ms **Good**, under 160 ms **Fair**, otherwise **Poor**. Overview shows it beside **Connected** with four bars; **Screen & streaming** gets a **Connections** section with each computer's round trip and, while its screen shows, what the stream carries (Mbit/s, pictures a second, size and codec) and the round trip with the pictures queued, measured with a `Ping` on the screen stream once a second that the host answers with `ScreenUpdate::Pong` behind the pictures it already queued. The notch at the top of the screen shows the same at its bottom ("Excellent connection · 3 ms · 18.4 Mbit/s · 60 fps"), and `otherdesk list` says the round trip. A computer on an older version doesn't answer the stream's `Ping`, so its stream is timed on the control connection instead. Protocol stays 15.
+
 ## [0.3.2] - 2026-12-17
 
 ### Added

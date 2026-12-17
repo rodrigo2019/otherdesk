@@ -21,6 +21,7 @@ use crate::discovery::{Discovery, Found, local_addresses};
 use crate::drives::{DriveState, Mount};
 use crate::identity::{DeviceId, Identity};
 use crate::internet::{Bind, Handlers, Internet, Path, Peer, Reach, Servers, Target};
+use crate::quality::{Latency, Quality, RoundTrips, Streaming};
 use crate::secure::{self, PairingCode, SecureReader, SecureWriter};
 use crate::settings::Settings;
 use crate::store::PairedStore;
@@ -209,6 +210,21 @@ pub struct Computer {
     pub version: Option<PeerVersion>,
     /// Asking it to update ([`Node::update_remote`]), and how that went.
     pub update: RemoteUpdate,
+    /// How long a message takes to it and back, while connected, once
+    /// measured (a few seconds after it connects).
+    pub latency: Option<Latency>,
+    /// While its screen shows here: what the stream carries, and the delay
+    /// it adds.
+    pub streaming: Option<Streaming>,
+}
+
+impl Computer {
+    /// How good the connection to it is, while connected and measured:
+    /// from the screen's stream while it shows here (that delay is the one
+    /// felt), otherwise from the connection itself.
+    pub fn quality(&self) -> Option<Quality> {
+        self.streaming.and_then(|s| s.latency).or(self.latency).map(|l| l.quality())
+    }
 }
 
 /// Which Otherdesk another computer runs.
@@ -379,6 +395,8 @@ pub(crate) struct State {
     updates: HashMap<DeviceId, RemoteUpdate>,
     /// When each paired computer was last looked for at their meeting point.
     met: HashMap<DeviceId, Instant>,
+    /// Paired computers whose screens show here: what each stream carries.
+    pub(crate) streams: HashMap<DeviceId, Streaming>,
 }
 
 struct FoundComputer {
@@ -407,6 +425,8 @@ pub(crate) struct Session {
     /// How it is reached: where it listens, for fetching the files it
     /// offers, opening its drives and showing its screen.
     pub(crate) route: Route,
+    /// Times its `Ping`s there and back.
+    pub(crate) round_trips: RoundTrips,
 }
 
 /// How a connected computer is reached.
@@ -480,6 +500,7 @@ impl Node {
                 versions: HashMap::new(),
                 updates: HashMap::new(),
                 met: HashMap::new(),
+                streams: HashMap::new(),
             }),
             notify,
             next_serial: AtomicU64::new(1),
@@ -592,6 +613,10 @@ impl Node {
                             found.and_then(|f| f.protocol).map(|protocol| PeerVersion { protocol, app: None })
                         }),
                         update: st.updates.get(&id).cloned().unwrap_or_default(),
+                        latency: session
+                            .filter(|s| s.phase == Phase::Connected)
+                            .and_then(|s| s.round_trips.latency(Instant::now())),
+                        streaming: st.streams.get(&id).copied(),
                     }
                 })
                 .collect();
@@ -1165,6 +1190,14 @@ fn greet(inner: &Inner, writer: &Mutex<SecureWriter>) {
     send_on(writer, &Message::Internet(Some(inner.internet_addr())));
 }
 
+/// Sends computer `remote` (on connection `serial`) a `Ping`, timing it.
+fn ping(inner: &Inner, remote: DeviceId, serial: u64, writer: &Mutex<SecureWriter>) {
+    if let Some(session) = inner.state().sessions.get_mut(&remote).filter(|s| s.serial == serial) {
+        session.round_trips.sent(Instant::now());
+    }
+    send_on(writer, &Message::Ping);
+}
+
 fn accept_loop(listener: TcpListener, inner: Weak<Inner>) {
     for tcp in listener.incoming() {
         let Some(node) = inner.upgrade() else { return };
@@ -1189,11 +1222,11 @@ fn upkeep_loop(inner: Weak<Inner>) {
         let online = node.internet().is_some();
         let (writers, to_dial) = {
             let st = node.state();
-            let writers: Vec<_> = st.sessions.values().map(|s| s.writer.clone()).collect();
+            let writers: Vec<_> = st.sessions.iter().map(|(id, s)| (*id, s.serial, s.writer.clone())).collect();
             (writers, st.to_redial(online))
         };
-        for w in writers {
-            send_on(&w, &Message::Ping);
+        for (id, serial, w) in writers {
+            ping(&node, id, serial, &w);
         }
         for (id, addrs) in to_dial {
             dial(&node, Some(id), addrs);
@@ -1471,7 +1504,16 @@ fn run_connection(
         };
         st.sessions.insert(
             remote,
-            Session { serial, name: name.clone(), initiator, writer: writer.clone(), code: ch.code, phase, route },
+            Session {
+                serial,
+                name: name.clone(),
+                initiator,
+                writer: writer.clone(),
+                code: ch.code,
+                phase,
+                route,
+                round_trips: RoundTrips::default(),
+            },
         );
         matches!(phase, Phase::Pairing { .. })
     };
@@ -1485,6 +1527,8 @@ fn run_connection(
     if !pairing {
         greet(inner, &writer);
     }
+    // Times it at once, rather than at the next round of pings.
+    ping(inner, remote, serial, &writer);
 
     // Ends on disconnect, timeout, a garbled message, or the other side
     // leaving; all of them just close the connection.
@@ -1517,7 +1561,17 @@ fn read_loop(
         };
         match msg {
             Message::Ping => send_on(writer, &Message::Pong),
-            Message::Pong => {}
+            Message::Pong => {
+                let timed = inner
+                    .state()
+                    .sessions
+                    .get_mut(&remote)
+                    .filter(|s| s.serial == serial)
+                    .is_some_and(|s| s.round_trips.answered(Instant::now()));
+                if timed {
+                    inner.changed();
+                }
+            }
             Message::PairConfirm => {
                 let paired = {
                     let mut st = inner.state();
@@ -1931,6 +1985,20 @@ pub(crate) mod tests {
             Status::Pairing { code, .. } => Some(code),
             _ => None,
         }
+    }
+
+    #[test]
+    fn connected_computers_time_their_connection() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (node(ha.path(), "desk-a"), node(hb.path(), "desk-b"));
+        pair(&a, &b);
+        // Timed as soon as they connect, not at the next round of pings.
+        wait_for("A to time B", || computer(&a, b.id()).latency.is_some());
+        let latency = computer(&a, b.id()).latency.unwrap();
+        assert!(latency.round_trip < Duration::from_secs(1), "{latency:?}");
+        // On this computer, unless the tests running beside it are slow.
+        assert!(computer(&a, b.id()).quality().is_some());
+        wait_for("B to time A", || computer(&b, a.id()).latency.is_some());
     }
 
     pub(crate) fn pair(a: &Node, b: &Node) {

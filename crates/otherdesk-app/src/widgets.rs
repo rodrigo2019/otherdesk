@@ -237,6 +237,16 @@ pub fn presence(p: &Palette, state: Presence) -> El {
     }
 }
 
+/// A signal meter: four bars rising left to right, `bars` of them filled.
+pub fn signal_meter(p: &Palette, bars: u8) -> El {
+    let mut meter = row().gap(2.0).items_end().h(12.0).a11y_hidden();
+    for i in 0..4u8 {
+        let h = 3.0 * f32::from(i + 1);
+        meter = meter.child(el().size(3.0, h).radius(1.0).fill(if i < bars { p.text2 } else { p.hair }));
+    }
+    meter
+}
+
 /// A small square holding a computer's icon: tinted when it's the other
 /// computer and connected.
 pub fn computer_tile(p: &Palette, connected: bool) -> El {

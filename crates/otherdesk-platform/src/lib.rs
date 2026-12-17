@@ -31,8 +31,8 @@ pub use lossless::{LosslessDecoder, LosslessEncoder};
 pub use net::mac_addresses;
 pub use screen::{
     Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, Rate, ScreenArea,
-    Screens, SoundSink, ThumbnailSink, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12, bgra_to_nv12_pair,
-    enlarge_to_fit, fit, nv12_pair_to_bgra, nv12_to_bgra, resize, system_screens, video_size,
+    Screens, Signal, SoundSink, ThumbnailSink, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12,
+    bgra_to_nv12_pair, enlarge_to_fit, fit, nv12_pair_to_bgra, nv12_to_bgra, resize, system_screens, video_size,
 };
 pub use sound::{
     SOUND_CHANNELS, SOUND_FRAME, SOUND_RATE, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, SoundQueue,

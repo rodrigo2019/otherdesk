@@ -7,7 +7,8 @@
 //! and clicking one shows it; under them, buttons for the shortcuts
 //! Windows keeps to itself (Task Manager, Lock), which no key pressed
 //! here can send, and one turning the other computer's sound on and off
-//! here. It is drawn here, in software, into a window
+//! here; at the bottom, how good the connection is, with a signal meter
+//! and its numbers. It is drawn here, in software, into a window
 //! with per-pixel alpha (rounded corners, a soft shadow, springs and eased
 //! animation, crisp at any scale), and never takes the keyboard from the
 //! viewer.
@@ -46,7 +47,7 @@ use windows::core::{PCWSTR, w};
 use crate::Result;
 use crate::clipboard::os_error;
 use crate::input::Shortcut;
-use crate::screen::{Frame, Monitor};
+use crate::screen::{Frame, Monitor, Signal};
 
 const CLASS: PCWSTR = w!("OtherdeskViewerNotch");
 /// The pointer left a window that asked to be told (`TrackMouseEvent`).
@@ -119,6 +120,19 @@ const KEYCAP_GAP: f32 = 3.0;
 const KEY_RADIUS: f32 = 8.0;
 const KEYS_TOP: f32 = 4.0;
 const KEYS_BOTTOM: f32 = 10.0;
+/// The connection's line: its height, the room above it under the rest
+/// and below it, and its signal meter (bars, their width and the room
+/// between them and after the meter) and the room between its words and
+/// numbers.
+const LINE_H: f32 = 22.0;
+const LINE_TOP: f32 = 4.0;
+const LINE_BOTTOM: f32 = 8.0;
+const BARS: u8 = 4;
+const BAR_W: f32 = 3.0;
+const BAR_GAP: f32 = 2.0;
+const BARS_H: f32 = 12.0;
+const METER_GAP: f32 = 8.0;
+const WORDS_GAP: f32 = 8.0;
 /// The concave curves joining the panel to the screen's edge.
 const EAR: f32 = 10.0;
 const SHADOW_BLUR: f32 = 30.0;
@@ -229,6 +243,11 @@ impl Notch {
     /// `None` without one (it doesn't share its sound).
     pub fn set_sound(&self, sound: Option<bool>) {
         with(|s| s.set_sound(sound));
+    }
+
+    /// How the connection is doing, shown at the bottom; `None` hides it.
+    pub fn set_signal(&self, signal: Option<Signal>) {
+        with(|s| s.set_signal(signal));
     }
 
     /// A new thumbnail of monitor `monitor`.
@@ -512,12 +531,15 @@ struct Layout {
     cards: Vec<Card>,
     /// The shortcuts' buttons, in a row under the cards.
     keys: Vec<Button>,
+    /// The connection's line, at the bottom.
+    line: Option<Button>,
 }
 
 impl Layout {
-    /// For `monitors` and shortcut buttons `keys` wide (in pixels) at
-    /// `scale` (1 at 100%), no wider than `room`.
-    fn new(monitors: &[Monitor], keys: &[f32], scale: f32, room: f32) -> Layout {
+    /// For `monitors`, shortcut buttons `keys` wide and the connection's
+    /// line `line` wide (in pixels) at `scale` (1 at 100%), no wider than
+    /// `room`.
+    fn new(monitors: &[Monitor], keys: &[f32], line: Option<f32>, scale: f32, room: f32) -> Layout {
         let widths: Vec<f32> = monitors
             .iter()
             .map(|m| {
@@ -535,7 +557,7 @@ impl Layout {
         let cards_w: Vec<f32> = widths.iter().map(|w| (w * fit * scale).round()).collect();
         let row = |widths: &[f32]| widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0).max(0.0);
         let (cards_row, keys_row) = (row(&cards_w), row(keys));
-        let panel_w = 2.0 * pad + cards_row.max(keys_row);
+        let panel_w = 2.0 * pad + cards_row.max(keys_row).max(line.unwrap_or(0.0));
         // Down the panel: the cards, their labels, then the shortcuts.
         let mut y = (PAD_TOP * scale).round();
         let cards_y = y;
@@ -544,10 +566,17 @@ impl Layout {
         }
         let keys_y = if cards_w.is_empty() { y } else { y + (KEYS_TOP * scale).round() };
         let key_h = (KEY_H * scale).round();
-        let panel_h = if keys.is_empty() {
-            y + (PAD_BOTTOM * scale).round()
-        } else {
-            keys_y + key_h + (KEYS_BOTTOM * scale).round()
+        let line_h = (LINE_H * scale).round();
+        // The connection's line under everything else.
+        let line_y = match (cards_w.is_empty(), keys.is_empty()) {
+            (true, true) => y,
+            (_, false) => keys_y + key_h + (LINE_TOP * scale).round(),
+            (false, true) => y + (LINE_TOP * scale).round(),
+        };
+        let panel_h = match line {
+            Some(_) => line_y + line_h + (LINE_BOTTOM * scale).round(),
+            None if keys.is_empty() => y + (PAD_BOTTOM * scale).round(),
+            None => keys_y + key_h + (KEYS_BOTTOM * scale).round(),
         };
         let width = (panel_w + 2.0 * (MARGIN * scale).round()).max(HOT_W * scale).ceil() as i32 & !1;
         let height = (panel_h + (MARGIN * scale + SHADOW_Y * scale).round()).ceil() as i32;
@@ -571,7 +600,8 @@ impl Layout {
             .collect();
         let keys =
             lay(keys, keys_row).into_iter().zip(keys).map(|(x, &w)| Button { x, y: keys_y, w, h: key_h }).collect();
-        Layout { scale, width, height, middle, panel_w, panel_h, cards, keys }
+        let line = line.map(|w| Button { x: (middle - w / 2.0).round(), y: line_y, w, h: line_h });
+        Layout { scale, width, height, middle, panel_w, panel_h, cards, keys, line }
     }
 
     /// The biggest thumbnail any card shows, in pixels.
@@ -614,6 +644,29 @@ struct KeyLabel {
     on: bool,
 }
 
+/// The connection's line, made for one scale: its words and numbers.
+struct LineLabel {
+    words: Text,
+    detail: Text,
+}
+
+impl LineLabel {
+    /// How wide the line is, in pixels at `scale`: the meter, the words,
+    /// the numbers.
+    fn width(&self, scale: f32) -> f32 {
+        meter_width(scale)
+            + (METER_GAP * scale).round()
+            + self.words.width as f32
+            + if self.detail.width > 0 { (WORDS_GAP * scale).round() + self.detail.width as f32 } else { 0.0 }
+    }
+}
+
+/// How wide the signal meter is, in pixels at `scale`.
+fn meter_width(scale: f32) -> f32 {
+    let n = f32::from(BARS);
+    ((BAR_W * n + BAR_GAP * (n - 1.0)) * scale).round()
+}
+
 impl KeyLabel {
     /// How wide its button is, in pixels at `scale`.
     fn width(&self, scale: f32) -> f32 {
@@ -636,6 +689,12 @@ struct State {
     /// Whether the other computer's sound plays here, when it shares it:
     /// its button comes after the shortcuts.
     sound: Option<bool>,
+    /// How the connection is doing, while streaming: a line at the bottom.
+    signal: Option<Signal>,
+    line_label: Option<(f32, LineLabel)>,
+    /// The widest the line has been since it came: it only grows, so the
+    /// panel doesn't change size as its numbers do.
+    line_room: f32,
     /// Any of them: the notch shows.
     wanted: bool,
     shown: bool,
@@ -686,9 +745,12 @@ impl State {
             picking: false,
             keys: Vec::new(),
             sound: None,
+            signal: None,
+            line_label: None,
+            line_room: 0.0,
             wanted: false,
             shown: false,
-            layout: Layout::new(&[], &[], 1.0, f32::MAX),
+            layout: Layout::new(&[], &[], None, 1.0, f32::MAX),
             at: POINT::default(),
             open: Tween::still(0.0),
             opening: false,
@@ -751,10 +813,31 @@ impl State {
         }
     }
 
+    fn set_signal(&mut self, signal: Option<Signal>) {
+        if signal == self.signal {
+            return;
+        }
+        let came_or_went = signal.is_some() != self.signal.is_some();
+        self.signal = signal;
+        self.line_label = None;
+        if came_or_went {
+            self.line_room = 0.0;
+            self.refresh(false);
+            return;
+        }
+        // Laid out again only if the line grew; redrawn only if it shows.
+        let scale = self.layout.scale;
+        if self.line_width(scale).is_some_and(|w| w > self.line_room) {
+            self.relayout();
+        } else if self.opening || self.animating {
+            self.redraw();
+        }
+    }
+
     /// Shows or hides the notch and lays it out for what it offers now;
     /// `restart` asks a new stream for thumbnails again.
     fn refresh(&mut self, restart: bool) {
-        self.wanted = self.picking || !self.keys.is_empty() || self.sound.is_some();
+        self.wanted = self.picking || !self.keys.is_empty() || self.sound.is_some() || self.signal.is_some();
         if !self.wanted {
             self.close_now();
         }
@@ -786,8 +869,12 @@ impl State {
         };
         let scale = dpi as f32 / 96.0;
         let keys = self.key_widths(scale);
+        let line = self.line_width(scale).map(|w| {
+            self.line_room = self.line_room.max(w);
+            self.line_room
+        });
         let cards: &[Monitor] = if self.picking { &self.monitors } else { &[] };
-        let layout = Layout::new(cards, &keys, scale, (r.right - r.left) as f32);
+        let layout = Layout::new(cards, &keys, line, scale, (r.right - r.left) as f32);
         let spots = layout.cards.len() + layout.keys.len();
         if self.hovers.len() != spots {
             self.hovers = vec![Tween::still(0.0); spots];
@@ -797,6 +884,7 @@ impl State {
         if layout != self.layout {
             if layout.scale != self.layout.scale {
                 self.labels = None;
+                self.line_room = 0.0;
             }
             for t in self.thumbs.iter_mut().flatten() {
                 t.fitted = None;
@@ -1200,6 +1288,19 @@ impl State {
         self.key_labels.as_ref().map_or_else(Vec::new, |(_, l)| l.iter().map(|k| k.width(scale)).collect())
     }
 
+    /// The connection's line's width at `scale`, its label made for it;
+    /// `None` without one.
+    fn line_width(&mut self, scale: f32) -> Option<f32> {
+        let signal = self.signal.as_ref()?;
+        if self.line_label.as_ref().is_none_or(|(s, _)| *s != scale) {
+            let fonts = Fonts::new(scale);
+            let label =
+                LineLabel { words: fonts.text(&signal.words, false), detail: fonts.text(&signal.detail, false) };
+            self.line_label = Some((scale, label));
+        }
+        self.line_label.as_ref().map(|(_, l)| l.width(scale))
+    }
+
     /// Paints the notch into `px` (premultiplied BGRA, the window's size):
     /// true while something still moves.
     fn paint(&mut self, px: &mut [u8], now: Instant) -> bool {
@@ -1240,7 +1341,44 @@ impl State {
         if p > 0.25 && !l.keys.is_empty() {
             self.paint_keys(&mut canvas, &shape, p, fade, now);
         }
+        if p > 0.25 && l.line.is_some() {
+            self.paint_line(&mut canvas, &shape, p, fade);
+        }
         moving
+    }
+
+    /// The connection's line: a signal meter, its quality in words, then
+    /// its numbers, softer.
+    fn paint_line(&mut self, canvas: &mut Canvas, shape: &Shape, p: f32, fade: f32) {
+        let l = self.layout.clone();
+        let s = l.scale;
+        let (Some(line), Some(signal)) = (l.line, self.signal.as_ref()) else { return };
+        let bars = signal.bars;
+        if self.line_label.as_ref().is_none_or(|(at, _)| *at != s) {
+            self.line_width(s);
+        }
+        let Some((_, label)) = self.line_label.take() else { return };
+        let c = self.content(l.cards.len() + l.keys.len(), p, fade);
+        if c > 0.0 {
+            let y = line.y + self.settle(c, fade);
+            let right = line.x + line.w;
+            // The line's own width, in the middle of the room kept for it.
+            let x0 = (line.x + (line.w - label.width(s)) / 2.0).round();
+            let (bar_w, gap, most) = ((BAR_W * s).round(), (BAR_GAP * s).round(), BARS_H * s);
+            let bottom = (y + (line.h + most) / 2.0).round();
+            for i in 0..BARS {
+                let h = (most * f32::from(i + 1) / f32::from(BARS)).round();
+                let x = x0 + f32::from(i) * (bar_w + gap);
+                let (color, alpha) = if i < bars { (INK, 1.0) } else { (WHITE, 0.18) };
+                canvas.fill_box(shape, x, bottom - h, bar_w, h, 1.0 * s, color, alpha * c);
+            }
+            let middle = |t: &Text| (y + (line.h - t.height as f32) / 2.0).round();
+            let x = x0 + meter_width(s) + (METER_GAP * s).round();
+            canvas.text(shape, &label.words, x, middle(&label.words), INK, c, right);
+            let x = x + label.words.width as f32 + (WORDS_GAP * s).round();
+            canvas.text(shape, &label.detail, x, middle(&label.detail), INK_SOFT, c, right);
+        }
+        self.line_label = Some((s, label));
     }
 
     /// How far the content of spot `i` (cards, then shortcuts) has come
@@ -2038,7 +2176,7 @@ mod tests {
 
     #[test]
     fn cards_take_their_monitors_shape_and_fit_the_screen() {
-        let l = Layout::new(&monitors(), &[], 1.0, 1920.0);
+        let l = Layout::new(&monitors(), &[], None, 1.0, 1920.0);
         assert_eq!(l.cards.len(), 2);
         assert_eq!((l.cards[0].w, l.cards[0].h), (147.0, 92.0));
         assert_eq!(l.cards[1].w, 164.0);
@@ -2047,17 +2185,17 @@ mod tests {
         // Centred in the window.
         assert!((l.cards[0].x - (l.middle - l.panel_w / 2.0 + PAD_X)).abs() <= 1.0);
         // At 150% everything is half again as big.
-        let big = Layout::new(&monitors(), &[], 1.5, 2880.0);
+        let big = Layout::new(&monitors(), &[], None, 1.5, 2880.0);
         assert_eq!(big.cards[0].h, 138.0);
         assert_eq!(big.thumbnail_size(), (245, 138));
         // Eight monitors on a small screen still fit.
-        let many = Layout::new(&[monitors()[1]; 8], &[], 1.0, 1024.0);
+        let many = Layout::new(&[monitors()[1]; 8], &[], None, 1.0, 1024.0);
         assert!(many.width <= 1024, "{}", many.width);
     }
 
     #[test]
     fn shortcuts_sit_in_a_row_under_the_cards_or_alone() {
-        let l = Layout::new(&monitors(), &[150.0, 90.0], 1.0, 1920.0);
+        let l = Layout::new(&monitors(), &[150.0, 90.0], None, 1.0, 1920.0);
         let (card, a, b) = (l.cards[0], l.keys[0], l.keys[1]);
         assert!(a.y >= card.y + card.h + LABEL_H, "{a:?} over {card:?}");
         assert_eq!((a.y, a.h, b.x - (a.x + a.w)), (b.y, KEY_H, GAP));
@@ -2065,13 +2203,28 @@ mod tests {
         // Both rows in the middle of the panel.
         assert!(((a.x + b.x + b.w) / 2.0 - l.middle).abs() <= 1.0);
         // A row wider than the cards widens the panel.
-        let wide = Layout::new(&monitors(), &[400.0, 300.0], 1.0, 1920.0);
+        let wide = Layout::new(&monitors(), &[400.0, 300.0], None, 1.0, 1920.0);
         assert_eq!(wide.panel_w, 400.0 + 300.0 + GAP + 2.0 * PAD_X);
         // With one monitor, only the shortcuts.
-        let alone = Layout::new(&[], &[150.0, 90.0], 1.0, 1920.0);
+        let alone = Layout::new(&[], &[150.0, 90.0], None, 1.0, 1920.0);
         assert!(alone.cards.is_empty());
         assert_eq!(alone.keys[0].y, PAD_TOP);
         assert_eq!(alone.panel_h, PAD_TOP + KEY_H + KEYS_BOTTOM);
+    }
+
+    #[test]
+    fn the_connection_goes_at_the_bottom() {
+        let l = Layout::new(&monitors(), &[150.0, 90.0], Some(260.0), 1.0, 1920.0);
+        let (key, line) = (l.keys[0], l.line.unwrap());
+        assert_eq!(line.y, key.y + KEY_H + LINE_TOP);
+        assert_eq!(l.panel_h, line.y + LINE_H + LINE_BOTTOM);
+        assert!(((line.x + line.w / 2.0) - l.middle).abs() <= 1.0);
+        // Wider than the rest, it widens the panel.
+        let wide = Layout::new(&[], &[150.0], Some(400.0), 1.0, 1920.0);
+        assert_eq!(wide.panel_w, 400.0 + 2.0 * PAD_X);
+        // Alone, at the top.
+        let alone = Layout::new(&[], &[], Some(200.0), 1.0, 1920.0);
+        assert_eq!(alone.line.unwrap().y, PAD_TOP);
     }
 
     #[test]
@@ -2164,11 +2317,17 @@ mod tests {
         s.picking = true;
         s.keys = Shortcut::ALL.to_vec();
         s.sound = Some(true);
+        s.signal = Some(Signal {
+            bars: 4,
+            words: "Excellent connection".into(),
+            detail: "3 ms \u{00B7} 18.4 Mbit/s \u{00B7} 60 fps".into(),
+        });
         s.wanted = true;
         s.animations = true;
         for scale in [1.0, 1.5] {
             let keys = s.key_widths(scale);
-            s.layout = Layout::new(&s.monitors, &keys, scale, 3000.0);
+            let line = s.line_width(scale);
+            s.layout = Layout::new(&s.monitors, &keys, line, scale, 3000.0);
             s.labels = None;
             s.ensure_labels();
             for (i, m) in s.monitors.clone().iter().enumerate() {
