@@ -6,6 +6,22 @@ under **This computer**.
 
 ---
 
+## Version 0.3.3 - December 17, 2026
+
+### See how good the connection is
+
+Next to **Connected**, each paired computer now shows how good its connection to this one is: **Excellent**, **Good**, **Fair** or **Poor**, with four bars. While you watch another computer's screen, the bar at the top of the screen shows it too.
+
+### The numbers, if you want them
+
+Under **Screen & streaming**, the new **Connections** section shows how many milliseconds a message takes to each connected computer and back. While a computer's screen shows here, it also shows what its stream carries: megabits a second, pictures a second, size and codec.
+
+### A hint when the connection can't keep up
+
+When the connection is **Fair** or **Poor** and the streaming quality is set to the highest, **Connections** suggests **Balanced** or **Data saver**, which may keep the picture smoother.
+
+---
+
 ## Version 0.3.2 - December 17, 2026
 
 ### Your computers find each other from afar
