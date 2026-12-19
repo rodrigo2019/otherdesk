@@ -151,7 +151,18 @@ The main monitor of the other computer shows first. When it has more than
 one, a small tab sits at the top middle of the window: point at it and it
 opens into a button for each monitor (its number and size, a star on the
 main one); click one to see it instead. The pointer and clicks then land on
-that monitor. The same tab, shown whenever your mouse and keyboard
+that monitor.
+
+To move something to another of its monitors (a browser tab, a window, a
+file, selected text), drag it there as you would sitting at it: hold the
+button, take it to the edge of the picture on the side where that monitor
+is, and rest against the edge for a moment. The other monitor shows, the
+pointer comes in from that side at the same height, and the drag goes on
+there; let go where you want it. As on the computer itself, it only crosses
+where a monitor touches that edge, so dragging a window to an outer edge
+still snaps it there. Both computers need this version: one on an older
+version doesn't say where its monitors are, and the drag stays on its
+monitor. The same tab, shown whenever your mouse and keyboard
 work the other computer, has a button for each shortcut Windows keeps here:
 Lock (`Win+L`), Task Manager (`Ctrl+Shift+Esc`) and, with the service,
 Security (`Ctrl+Alt+Del`).
@@ -357,6 +368,7 @@ nothing is copied ahead of time.
 - [x] Show the peer's screen on its desktop (Windows)
 - [x] Mouse and keyboard on the peer's screen (Windows)
 - [x] Pick which of the other computer's monitors to see
+- [x] Drag things from one of the other computer's monitors to another
 - [x] The other computer's files in Explorer, next to This PC, its drives as disks (Windows, with WinFsp)
 - [ ] Adapt video quality to the network
 - [x] The lock and sign-in screens, UAC prompts and Ctrl+Alt+Del, with a Windows service

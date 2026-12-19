@@ -7,13 +7,13 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use otherdesk_platform::{
-    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, PlatformError, PointerShape, Rate, SOUND_FRAME,
-    ScreenArea, Screens, Signal, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, VideoCodec, VideoFormat,
-    VideoOptions, Viewer, enlarge_to_fit, video_size,
+    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, Monitor, PlatformError, PointerShape, Rate,
+    SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, VideoCodec,
+    VideoFormat, VideoOptions, Viewer, enlarge_to_fit, video_size,
 };
 use otherdesk_proto::{
     Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate, StreamQuality, read_message, read_update, write_message,
@@ -60,6 +60,8 @@ const MOST_IN_FLIGHT: u8 = 3;
 const MOVING: Duration = Duration::from_millis(600);
 /// How many of the watcher's latest pointer positions count as its own.
 const POINTER_TRAIL: usize = 8;
+/// The longest the watcher's input waits for another monitor to show.
+const MONITOR_WAIT: Duration = Duration::from_secs(1);
 /// How often thumbnails of the monitors are taken while the watcher asks.
 const THUMBNAIL_EVERY: Duration = Duration::from_millis(350);
 /// The biggest thumbnail a watcher may ask for, and accept.
@@ -86,6 +88,8 @@ pub(crate) struct Request {
     /// Whether it wants this computer's sound now; `None` from a watcher
     /// that knows nothing of sound, which is never sent any.
     pub sound: Option<bool>,
+    /// It can read where the monitors are ([`Monitor::place`]).
+    pub places: bool,
 }
 
 /// How a quality is made: the video settings to try, best first (the
@@ -146,8 +150,12 @@ struct FromWatcher {
     /// When Windows last refused the watcher's input (a program running
     /// as administrator in front, say).
     refused_at: Mutex<Option<Instant>>,
-    /// The monitor the watcher asked to see, until it shows.
-    monitor: Mutex<Option<usize>>,
+    /// The monitor the watcher asked to see, until the stream takes it,
+    /// and whether it is still switching to it: input waits meanwhile, so
+    /// what the watcher sends after asking (a drag carried over) lands
+    /// on the monitor it asked for.
+    monitor: Mutex<(Option<usize>, bool)>,
+    switched: Condvar,
     /// Where the monitor showing is, for the pointer to land on it.
     area: Mutex<Option<ScreenArea>>,
     /// The size of thumbnails the watcher asks for, while it does.
@@ -156,6 +164,27 @@ struct FromWatcher {
     thumbnails_ready: Mutex<Vec<(u8, Vec<u8>)>>,
     /// The watcher wants this computer's sound.
     sound: AtomicBool,
+}
+
+impl FromWatcher {
+    /// Waits, a while at most, until the monitor the watcher asked for
+    /// shows (or can't).
+    fn wait_for_monitor(&self) {
+        let asked = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .switched
+            .wait_timeout_while(asked, MONITOR_WAIT, |(_, switching)| *switching && !self.done.load(Ordering::SeqCst));
+    }
+
+    /// The monitor asked for shows now, unless another was asked for
+    /// since.
+    fn monitor_switched(&self) {
+        let mut asked = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.0.is_none() {
+            asked.1 = false;
+            self.switched.notify_all();
+        }
+    }
 }
 
 /// The connection to the watcher, which the pictures and the sound share,
@@ -221,7 +250,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                 match msg {
                     Message::Keyframe => from.keyframe.store(true, Ordering::SeqCst),
                     Message::ShowMonitor(i) => {
-                        *from.monitor.lock().unwrap_or_else(|e| e.into_inner()) = Some(usize::from(i));
+                        *from.monitor.lock().unwrap_or_else(|e| e.into_inner()) = (Some(usize::from(i)), true);
                     }
                     Message::Thumbnails(size) => {
                         let size = size.map(|(w, h)| {
@@ -243,6 +272,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                     }
                     Message::Sound(on) => from.sound.store(on, Ordering::SeqCst),
                     Message::Input(event) => {
+                        from.wait_for_monitor();
                         if let InputEvent::MouseTo { x, y } = event {
                             let mut trail = from.pointer.lock().unwrap_or_else(|e| e.into_inner());
                             if trail.len() == POINTER_TRAIL {
@@ -318,24 +348,32 @@ fn stream(
         for (monitor, png) in thumbnails {
             out.put(&ScreenUpdate::Thumbnail { monitor, png })?;
         }
-        let asked = from.monitor.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(i) = asked.filter(|&i| i != capture.showing()) {
-            // Kept on the one showing if the other can't be captured.
-            if let Ok(other) = screens.capture(Some(i)) {
+        let asked = from.monitor.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+        if let Some(i) = asked {
+            if i != capture.showing()
+                // Kept on the one showing if the other can't be captured.
+                && let Ok(other) = screens.capture(Some(i))
+            {
                 // The one left goes back to its own display mode.
                 drop(std::mem::replace(&mut capture, other));
                 if request.match_screen {
                     capture.match_screen(request.most);
                 }
+                *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
                 from.keyframe.store(true, Ordering::SeqCst);
                 dirty = true;
             }
+            from.monitor_switched();
         }
         let monitors = (capture.monitors(), capture.showing());
         if monitors_told.as_ref() != Some(&monitors) {
             let (list, showing) = &monitors;
             let showing = u8::try_from(*showing).unwrap_or(0);
-            let list = list.iter().take(usize::from(u8::MAX)).copied().collect();
+            let list = list
+                .iter()
+                .take(usize::from(u8::MAX))
+                .map(|m| Monitor { place: m.place.filter(|_| request.places), ..*m })
+                .collect();
             out.put(&ScreenUpdate::Monitors { showing, monitors: list })?;
             monitors_told = Some(monitors);
         }
@@ -980,6 +1018,7 @@ fn open_stream(
         codecs,
         match_screen: wanted.match_resolution,
         sound: Some(hearing.on()),
+        places: true,
     };
     hearing.asking().0 = hearing.on();
     write_message(&mut ch.writer, &watch).map_err(|e| text(&e))?;
@@ -1253,6 +1292,36 @@ mod tests {
     use crate::node::{Node, NodeConfig};
     use crate::settings::Settings;
     use otherdesk_platform::{Frame, InputEvent, MemoryDesktops, MemoryScreens, MemoryViewer, MouseButton, Shortcut};
+
+    #[test]
+    fn input_after_asking_for_another_monitor_waits_until_it_shows() {
+        let from = Arc::new(FromWatcher::default());
+        // Nothing asked: nothing to wait for.
+        let started = Instant::now();
+        from.wait_for_monitor();
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        *from.monitor.lock().unwrap() = (Some(2), true);
+        let waiter = {
+            let from = from.clone();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                from.wait_for_monitor();
+                started.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        // The stream takes the monitor asked for, and shows it.
+        assert_eq!(from.monitor.lock().unwrap().0.take(), Some(2));
+        from.monitor_switched();
+        let waited = waiter.join().unwrap();
+        assert!(waited >= Duration::from_millis(100) && waited < MONITOR_WAIT, "{waited:?}");
+
+        // Another asked for while switching: still waits for that one.
+        *from.monitor.lock().unwrap() = (Some(1), true);
+        from.monitor_switched();
+        assert!(from.monitor.lock().unwrap().1);
+    }
 
     /// Where the screen host of the test that starts one listens: watchers
     /// in every test try it first, and go on when another computer answers.
@@ -1578,6 +1647,7 @@ mod tests {
             codecs: vec![VideoCodec::Lossless],
             match_screen: false,
             sound: None,
+            places: false,
         };
         write_message(&mut ch.writer, &watch).unwrap();
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
@@ -1613,6 +1683,7 @@ mod tests {
             codecs: vec![VideoCodec::H264],
             match_screen: true,
             sound: None,
+            places: false,
         };
         write_message(&mut ch.writer, &watch).unwrap();
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));

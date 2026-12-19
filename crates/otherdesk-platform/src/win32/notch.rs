@@ -2169,8 +2169,8 @@ mod tests {
 
     fn monitors() -> Vec<Monitor> {
         vec![
-            Monitor { width: 2880, height: 1800, primary: true },
-            Monitor { width: 1920, height: 1080, primary: false },
+            Monitor { width: 2880, height: 1800, primary: true, place: Some((0, 0)) },
+            Monitor { width: 1920, height: 1080, primary: false, place: Some((2880, 0)) },
         ]
     }
 

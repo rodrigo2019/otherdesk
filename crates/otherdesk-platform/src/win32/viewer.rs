@@ -10,7 +10,8 @@
 //! computer too. Ctrl+Win+Left/Right still switch desktops here (the
 //! viewer presses them itself); leaving lets go of every key on the other
 //! side. A small tab at the top picks which of the other computer's
-//! monitors shows.
+//! monitors shows; a drag held against the edge of one goes on to the
+//! monitor that touches it there, as it would over there.
 
 #![allow(unsafe_code)]
 
@@ -18,6 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -31,10 +33,11 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FillRect, GetMonitorInfoW,
-    GetStockObject, HBRUSH, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FillRect,
+    GetMonitorInfoW, GetStockObject, HBRUSH, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -52,14 +55,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
     GetWindowThreadProcessId, HC_ACTION, HWND_TOP, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP,
     IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LWA_ALPHA, LoadCursorW, MSG, MoveWindow, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    PostThreadMessageW, RegisterClassW, SC_KEYMENU, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_POPUP, WindowFromPoint,
+    KillTimer, LLKHF_EXTENDED, LWA_ALPHA, LoadCursorW, MSG, MoveWindow, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_KEYMENU, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetCursor, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
+    WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, w};
 
@@ -69,7 +72,7 @@ use crate::Result;
 use crate::clipboard::os_error;
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputSink, MouseButton, Shortcut};
-use crate::screen::{Frame, Monitor, PickSink, PointerShape, Signal, SoundSink, ThumbnailSink, Viewer};
+use crate::screen::{Frame, Monitor, PickSink, PointerShape, Signal, SoundSink, ThumbnailSink, Viewer, crossing};
 
 const WM_UPDATE: u32 = WM_APP + 1;
 const WM_QUIT_VIEWER: u32 = WM_APP + 2;
@@ -81,6 +84,18 @@ const WM_THUMBNAILS: u32 = WM_APP + 5;
 const WM_INPUT_CHANGED: u32 = WM_APP + 6;
 /// How the connection is doing changed.
 const WM_SIGNAL: u32 = WM_APP + 7;
+/// The window's timer for a drag resting against an edge.
+const TIMER_CROSS: usize = 1;
+/// How long a drag rests against the edge of the monitor showing before
+/// it goes on to the one that touches it there: long enough that
+/// reaching the edge on the way to something there doesn't.
+const CROSS_AFTER: Duration = Duration::from_millis(300);
+/// After it went on to another monitor, how long before it can go on
+/// again: that one's picture takes a moment to come.
+const CROSS_AGAIN_AFTER: Duration = Duration::from_millis(700);
+/// Just after going on, the pointer's place comes from Windows rather
+/// than from moves made before it was put down over there.
+const LANDING: Duration = Duration::from_millis(150);
 const FRAME_CLASS: PCWSTR = w!("OtherdeskViewer");
 const PICTURE_CLASS: PCWSTR = w!("OtherdeskViewerPicture");
 
@@ -270,6 +285,14 @@ struct Window {
     keys: Option<KeyThread>,
     /// The tab at the top that picks which monitor shows.
     notch: Notch,
+    /// The other computer's monitors, and which one shows.
+    monitors: Vec<Monitor>,
+    showing: usize,
+    /// A drag resting against an edge: the monitor it goes on to once it
+    /// rested there long enough.
+    crossing: Option<usize>,
+    /// When a drag last went on to another monitor.
+    crossed: Option<Instant>,
 }
 
 struct Gpu {
@@ -364,6 +387,10 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                 pointer: None,
                 keys: None,
                 notch,
+                monitors: Vec::new(),
+                showing: 0,
+                crossing: None,
+                crossed: None,
             })
         });
         // The keyboard hook stays as long as the window: Windows doesn't
@@ -536,8 +563,14 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 };
                 lock(&w.slot).monitors = None;
                 if let Some((list, showing)) = given {
+                    w.monitors.clone_from(&list);
+                    w.showing = showing;
                     w.notch.set_monitors(list, showing, wanted);
                 }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == TIMER_CROSS => {
+                w.cross();
                 Some(LRESULT(0))
             }
             WM_INPUT_CHANGED => {
@@ -1039,6 +1072,7 @@ impl Window {
     }
 
     fn activated(&mut self, active: bool) {
+        self.stop_crossing();
         if active {
             // A fresh hook, in case Windows quietly took the old one off
             // (it does, with hooks it thinks too slow). It also reads Caps
@@ -1076,27 +1110,125 @@ impl Window {
         key(&self.slot, scan, extended, pressed, "window").then_some(LRESULT(0))
     }
 
-    /// Where `lparam`'s point in the picture window is, 0 to 65535 both
-    /// ways.
-    fn spot(&self, lparam: LPARAM) -> (u16, u16) {
-        let (x, y) = (i32::from(lparam.0 as u16 as i16), i32::from((lparam.0 >> 16) as u16 as i16));
+    /// The picture window's size.
+    fn picture_size(&self) -> (i32, i32) {
         let mut r = RECT::default();
         // SAFETY: our own window.
         unsafe {
             let _ = GetClientRect(self.picture, &mut r);
         }
+        (r.right - r.left, r.bottom - r.top)
+    }
+
+    /// Where the pointer is now, in the picture window (outside it while
+    /// a drag holds the mouse).
+    fn pointer_now(&self) -> Option<(i32, i32)> {
+        let mut p = POINT::default();
+        // SAFETY: plain queries.
+        unsafe {
+            (GetCursorPos(&mut p).is_ok() && ScreenToClient(self.picture, &mut p).as_bool()).then_some((p.x, p.y))
+        }
+    }
+
+    /// Where point `at` of the picture window is, 0 to 65535 both ways.
+    fn spot(&self, (x, y): (i32, i32)) -> (u16, u16) {
+        let (w, h) = self.picture_size();
         let scale = |v: i32, size: i32| {
             let last = (size - 1).max(1);
             (i64::from(v.clamp(0, last)) * 65535 / i64::from(last)) as u16
         };
-        (scale(x, r.right - r.left), scale(y, r.bottom - r.top))
+        (scale(x, w), scale(y, h))
     }
 
     fn pointer_to(&mut self, lparam: LPARAM) {
-        let (x, y) = self.spot(lparam);
+        let mut at = (i32::from(lparam.0 as u16 as i16), i32::from((lparam.0 >> 16) as u16 as i16));
+        // Just after a drag went on to another monitor, a move from
+        // before may still come: it would land back on the edge there.
+        if self.crossed.is_some_and(|t| t.elapsed() < LANDING)
+            && let Some(now) = self.pointer_now()
+        {
+            at = now;
+        }
+        let (x, y) = self.spot(at);
         if self.pointer != Some((x, y)) {
             self.pointer = Some((x, y));
             self.send(InputEvent::MouseTo { x, y });
+        }
+        self.feel_edge(at);
+    }
+
+    /// The monitor a drag at `at` goes on to if it rests there, if any.
+    fn beyond(&self, at: (i32, i32)) -> Option<(usize, (f64, f64))> {
+        let dragging = {
+            let s = lock(&self.slot);
+            s.held.buttons() > 0 && s.pick.is_some()
+        };
+        if !dragging {
+            return None;
+        }
+        crossing(&self.monitors, self.showing, at, self.picture_size())
+    }
+
+    /// Starts waiting for a drag that came against an edge with another
+    /// monitor beyond it, or stops when it left.
+    fn feel_edge(&mut self, at: (i32, i32)) {
+        let goes = self.beyond(at).map(|(to, _)| to);
+        if goes == self.crossing {
+            return;
+        }
+        self.crossing = goes;
+        // SAFETY: our own window's timer.
+        unsafe {
+            if goes.is_some() {
+                let again = self.crossed.map_or(Duration::ZERO, |t| CROSS_AGAIN_AFTER.saturating_sub(t.elapsed()));
+                SetTimer(Some(self.hwnd), TIMER_CROSS, CROSS_AFTER.max(again).as_millis() as u32, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_CROSS);
+            }
+        }
+    }
+
+    fn stop_crossing(&mut self) {
+        if self.crossing.take().is_some() {
+            // SAFETY: our own window's timer.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_CROSS);
+            }
+        }
+    }
+
+    /// The drag rested against the edge: it goes on to the monitor beyond,
+    /// coming in where it went out, and the pointer here with it.
+    fn cross(&mut self) {
+        let Some(to) = self.crossing.take() else { return };
+        // SAFETY: our own window's timer.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CROSS);
+        }
+        let Some(at) = self.pointer_now() else { return };
+        let pick = lock(&self.slot).pick.clone();
+        let (Some(pick), Some((again, (fx, fy)))) = (pick, self.beyond(at)) else { return };
+        if again != to {
+            return;
+        }
+        trace(format!("a drag goes on from monitor {} to {to}", self.showing));
+        pick(to);
+        self.showing = to;
+        self.crossed = Some(Instant::now());
+        self.notch.set_monitors(self.monitors.clone(), to, true);
+        let (w, h) = self.picture_size();
+        let landing = ((fx * f64::from(w)) as i32, (fy * f64::from(h)) as i32);
+        // Over there first, after the monitor asked for: input waits
+        // there until it shows.
+        let (x, y) = self.spot(landing);
+        self.pointer = Some((x, y));
+        self.send(InputEvent::MouseTo { x, y });
+        let mut p = POINT { x: landing.0, y: landing.1 };
+        // SAFETY: our own window; moving the pointer this computer shows.
+        unsafe {
+            if ClientToScreen(self.picture, &mut p).as_bool() {
+                let _ = SetCursorPos(p.x, p.y);
+            }
         }
     }
 
@@ -1130,6 +1262,9 @@ impl Window {
             } else if before > 0 && now == 0 {
                 let _ = ReleaseCapture();
             }
+        }
+        if lock(&self.slot).held.buttons() == 0 {
+            self.stop_crossing();
         }
     }
 

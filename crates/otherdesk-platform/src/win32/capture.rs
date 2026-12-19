@@ -99,6 +99,9 @@ pub(crate) struct DesktopCapture {
     settling: Option<Instant>,
     /// Every monitor, and which of them this captures.
     monitors: Vec<Monitor>,
+    /// Their GDI names, in the same order, to find them again after a
+    /// display mode changed their sizes and places.
+    monitor_names: Vec<[u16; 32]>,
     showing: usize,
     area: ScreenArea,
 }
@@ -125,15 +128,9 @@ impl DesktopCapture {
             let mut all = outputs(&factory);
             let main = all.iter().position(|(_, _, r)| (r.left, r.top) == (0, 0)).unwrap_or(0);
             let showing = monitor.filter(|&i| i < all.len()).unwrap_or(main);
-            let monitors = all
-                .iter()
-                .enumerate()
-                .map(|(i, (_, _, r))| Monitor {
-                    width: u16::try_from(r.right - r.left).unwrap_or(u16::MAX),
-                    height: u16::try_from(r.bottom - r.top).unwrap_or(u16::MAX),
-                    primary: i == main,
-                })
-                .collect();
+            let monitors = all.iter().enumerate().map(|(i, (_, _, r))| monitor_at(r, i == main)).collect();
+            let monitor_names =
+                all.iter().map(|(_, o, _)| o.GetDesc().map(|d| d.DeviceName).unwrap_or_default()).collect();
             if all.is_empty() {
                 return Err(fail("no screen found"));
             }
@@ -182,6 +179,7 @@ impl DesktopCapture {
                 retry_at: None,
                 settling: None,
                 monitors,
+                monitor_names,
                 showing,
                 area,
             };
@@ -250,7 +248,10 @@ impl DesktopCapture {
             if let Some(m) = self.monitors.get_mut(self.showing) {
                 m.width = u16::try_from(self.area.width).unwrap_or(u16::MAX);
                 m.height = u16::try_from(self.area.height).unwrap_or(u16::MAX);
+                m.place = Some((r.left, r.top));
             }
+            // Windows moves the others to keep them touching it.
+            self.replace_monitors();
             self.dup = Some(dup);
             Ok(())
         }
@@ -555,6 +556,34 @@ pub(crate) fn thumbnails(most: (u32, u32)) -> Result<Vec<Frame>> {
 
 /// Every monitor showing part of the desktop: its adapter, its output and
 /// where it is, left to right then top to bottom.
+impl DesktopCapture {
+    /// Reads every monitor's size and place again (a factory made before
+    /// a display mode changed may still give the old ones).
+    fn replace_monitors(&mut self) {
+        // SAFETY: plain queries.
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return };
+        for (_, output, r) in outputs(&factory) {
+            // SAFETY: a plain query.
+            let Ok(name) = (unsafe { output.GetDesc() }).map(|d| d.DeviceName) else { continue };
+            if let Some(i) = self.monitor_names.iter().position(|n| *n == name)
+                && let Some(m) = self.monitors.get_mut(i)
+            {
+                *m = monitor_at(&r, m.primary);
+            }
+        }
+    }
+}
+
+/// A monitor covering `r` of the desktop.
+fn monitor_at(r: &RECT, primary: bool) -> Monitor {
+    Monitor {
+        width: u16::try_from(r.right - r.left).unwrap_or(u16::MAX),
+        height: u16::try_from(r.bottom - r.top).unwrap_or(u16::MAX),
+        primary,
+        place: Some((r.left, r.top)),
+    }
+}
+
 fn outputs(factory: &IDXGIFactory1) -> Vec<(IDXGIAdapter1, IDXGIOutput1, RECT)> {
     let mut all = Vec::new();
     // SAFETY: enumerations stop at the first error (no more items).

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-pub use otherdesk_proto::{Monitor, PointerShape, VideoCodec, VideoFormat};
+pub use otherdesk_proto::{Monitor, PointerShape, Side, VideoCodec, VideoFormat};
 
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputInjector, InputSink, Shortcut};
@@ -126,6 +126,49 @@ pub trait Capture: Send {
     fn area(&self) -> Option<ScreenArea> {
         None
     }
+}
+
+/// How far in from the edge it came through a drag carried on to another
+/// monitor lands, as a share of that monitor: in enough not to be on the
+/// edge, so it isn't carried straight back.
+const LANDING_IN: f64 = 0.03;
+
+/// Where a drag held against an edge of monitor `showing` goes on, the
+/// way the pointer passes from one monitor to the next on the computer
+/// itself: the monitor that touches it there, and where on that one (0 to
+/// 1 across and down), just in from the edge it came through. `at` is the
+/// pointer in a picture of the monitor `size` big; on or past its edge
+/// counts as against it. `None` away from the edges, where no monitor
+/// touches that one, or where their places aren't known.
+pub fn crossing(monitors: &[Monitor], showing: usize, at: (i32, i32), size: (i32, i32)) -> Option<(usize, (f64, f64))> {
+    let a = monitors.get(showing)?;
+    let (ax, ay) = a.place?;
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let (x, y) = at;
+    // Where along each way, in the monitor's own pixels.
+    let share = |v: i32, len: i32| (f64::from(v.clamp(0, len - 1)) + 0.5) / f64::from(len);
+    let across = ax + (share(x, w) * f64::from(a.width)) as i32;
+    let down = ay + (share(y, h) * f64::from(a.height)) as i32;
+    let sides = [
+        (x <= 0, Side::Left, down),
+        (x >= w - 1, Side::Right, down),
+        (y <= 0, Side::Top, across),
+        (y >= h - 1, Side::Bottom, across),
+    ];
+    sides.into_iter().filter(|(on, _, _)| *on).find_map(|(_, side, along)| {
+        let to = Monitor::beside(monitors, showing, side, along)?;
+        let b = monitors[to];
+        let (bx, by) = b.place?;
+        let into =
+            |v: i32, start: i32, len: u16| ((f64::from(v - start) + 0.5) / f64::from(len.max(1))).clamp(0.0, 1.0);
+        let landing = match side {
+            Side::Left => (1.0 - LANDING_IN, into(along, by, b.height)),
+            Side::Right => (LANDING_IN, into(along, by, b.height)),
+            Side::Top => (into(along, bx, b.width), 1.0 - LANDING_IN),
+            Side::Bottom => (into(along, bx, b.width), LANDING_IN),
+        };
+        Some((to, landing))
+    })
 }
 
 /// A monitor's place on this computer's desktop, in pixels.
@@ -1092,6 +1135,39 @@ impl Viewer for MemoryViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_against_an_edge_goes_on_to_the_monitor_there() {
+        // Three side by side, the middle one main and taller:
+        // [ 0: 1920x1080 at -1920,180 ][ 1: 2560x1440 ][ 2: 1920x1080 at 2560,0 ]
+        let m = |w, h, x, y| Monitor { width: w, height: h, primary: (x, y) == (0, 0), place: Some((x, y)) };
+        let all = [m(1920, 1080, -1920, 180), m(2560, 1440, 0, 0), m(1920, 1080, 2560, 0)];
+        // Shown at 1280x720 (half size); against the right edge halfway
+        // down, row 720 of monitor 1: row 720 of monitor 2, just in from
+        // its left edge.
+        let (to, (x, y)) = crossing(&all, 1, (1279, 360), (1280, 720)).unwrap();
+        assert_eq!(to, 2);
+        assert!((x - LANDING_IN).abs() < 1e-9);
+        assert!((y - 720.5 / 1080.0).abs() < 1e-3, "{y}");
+        // Past the edge (the pointer outside the picture) counts too.
+        assert_eq!(crossing(&all, 1, (1400, 360), (1280, 720)).map(|c| c.0), Some(2));
+        // To the left, at row 720 of monitor 0's 180..1260: its row 540.
+        let (to, (x, y)) = crossing(&all, 1, (0, 360), (1280, 720)).unwrap();
+        assert_eq!(to, 0);
+        assert!((x - (1.0 - LANDING_IN)).abs() < 1e-9);
+        assert!((y - 540.5 / 1080.0).abs() < 1e-3, "{y}");
+        // Left of the top of monitor 1, monitor 0 isn't there: nowhere.
+        assert_eq!(crossing(&all, 1, (0, 40), (1280, 720)), None);
+        // Away from the edges, above or below them: nowhere.
+        assert_eq!(crossing(&all, 1, (640, 360), (1280, 720)), None);
+        assert_eq!(crossing(&all, 1, (640, 0), (1280, 720)), None);
+        assert_eq!(crossing(&all, 1, (640, 719), (1280, 720)), None);
+        // And back from monitor 2.
+        assert_eq!(crossing(&all, 2, (0, 500), (1920, 1080)).map(|c| c.0), Some(1));
+        // Without places (an older computer): nowhere.
+        let unknown = all.map(|m| Monitor { place: None, ..m });
+        assert_eq!(crossing(&unknown, 1, (1279, 360), (1280, 720)), None);
+    }
 
     #[test]
     fn colors_survive_nv12_both_ways() {
