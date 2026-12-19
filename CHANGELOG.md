@@ -9,6 +9,10 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Changed
+
+- Two paired computers connected over the internet move to the local network as soon as they are on the same one again (a laptop back home, say), instead of staying on the internet until they disconnect. Each tries a computer it reaches over the internet on the local network when discovery sees it there (at once), and every 15 seconds where it listened when last connected on it; a connection there takes the place of the one over the internet on both computers, whichever dialed. A screen showing over the internet starts again on the local network, and drives open again over it. A computer reached straight at a public IPv6 address under the same /64 as one of this computer's says **Local network** rather than **Internet, direct over IPv6**: the router gives every computer on a network an address under the same prefix. Protocol stays 15.
+
 ## [0.3.3] - 2026-12-17
 
 ### Added

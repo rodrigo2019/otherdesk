@@ -1013,6 +1013,8 @@ struct View {
 struct Stream {
     /// What it asked the other computer for.
     settings: StreamSettings,
+    /// How the computer was connected when it started, if it was.
+    route: Option<Route>,
     closer: Arc<Mutex<Option<TcpStream>>>,
     stopping: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -1111,16 +1113,17 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
         let stream_settings = node.settings().stream;
         for (desktop, view) in &mut views {
             let name = computer_name(&node, view.computer);
-            let (connected, known, can_wake, last) = {
+            let (route, known, can_wake, last) = {
                 let st = node.state();
                 let paired = st.paired.get(&view.computer);
                 (
-                    st.sessions.get(&view.computer).is_some_and(|s| s.phase == Phase::Connected),
+                    st.sessions.get(&view.computer).filter(|s| s.phase == Phase::Connected).map(|s| s.route),
                     paired.is_some_and(|p| !p.addrs.is_empty()),
                     paired.is_some_and(|p| !p.macs.is_empty()),
                     paired.map(|p| p.addrs.clone()).unwrap_or_default(),
                 )
             };
+            let connected = route.is_some();
             let visible = current.as_ref() == Some(desktop);
             // Its packets reach it only from its own network.
             let away = can_wake && !connected && visible && !crate::wake::on_its_network(&last);
@@ -1135,6 +1138,14 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
             }
             // Asked for another quality: start again, right away.
             if let Some(s) = view.stream.as_ref().filter(|s| s.settings.restarts_for(&stream_settings)) {
+                s.stop();
+                view.stream = None;
+                view.retry_at = None;
+            }
+            // Over the internet, and connected on the local network now:
+            // start again there, right away.
+            let closer = matches!(route, Some(Route::Lan(_)));
+            if let Some(s) = view.stream.as_ref().filter(|s| closer && s.route == Some(Route::Internet)) {
                 s.stop();
                 view.stream = None;
                 view.retry_at = None;
@@ -1204,8 +1215,10 @@ fn computer_name(inner: &Inner, id: DeviceId) -> String {
 /// window unless `quietly`.
 fn start_stream(inner: &Arc<Inner>, view: &mut View, name: &str, quietly: bool) -> Stream {
     let settings = inner.settings().stream;
+    let route = inner.state().sessions.get(&view.computer).filter(|s| s.phase == Phase::Connected).map(|s| s.route);
     let stream = Stream {
         settings,
+        route,
         closer: Arc::default(),
         stopping: Arc::default(),
         finished: Arc::default(),
