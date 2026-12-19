@@ -232,7 +232,10 @@ pub trait Encoder: Send {
     /// it sharper (`true`), or the screen changes again (`false`).
     fn sharpen(&mut self, _still: bool) {}
     /// Change a quality-mode encoder in place, retaining reference frames.
-    fn set_qp(&mut self, _qp: u8) {}
+    /// False when the driver cannot apply it to every part of the picture.
+    fn set_qp(&mut self, _qp: u8) -> bool {
+        false
+    }
     /// How the data it makes is compressed.
     fn format(&self) -> VideoFormat {
         VideoFormat::default()

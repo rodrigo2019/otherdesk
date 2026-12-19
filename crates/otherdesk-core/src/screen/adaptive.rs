@@ -158,6 +158,13 @@ impl Flow {
         late || transfer - age.as_secs_f64() > 0.024
     }
 
+    pub(super) fn fixed_quality(&mut self) {
+        if self.mode == Adaptive::Motion {
+            self.mode = Adaptive::Detail;
+            self.compression = 0;
+        }
+    }
+
     pub(super) fn motion_qp(&self) -> Option<u8> {
         (self.mode != Adaptive::Off).then_some(MOTION[self.compression])
     }
@@ -233,6 +240,18 @@ mod tests {
         assert_eq!(f.motion_qp(), Some(18));
         assert_eq!(f.refine_qp(1), Some(4));
         assert!(f.period(60) > Duration::from_secs(1) / 60);
+    }
+
+    #[test]
+    fn an_encoder_refusing_motion_changes_falls_back_to_pacing() {
+        let mut f = Flow::new(Adaptive::Motion, 2);
+        let now = run(&mut f, Instant::now(), 1, 5, 8);
+        let now = run(&mut f, now, 15, 90, 8);
+        assert_ne!(f.motion_qp(), Some(18));
+        f.fixed_quality();
+        run(&mut f, now, 15, 90, 8);
+        assert_eq!(f.motion_qp(), Some(18));
+        assert!(f.period(60) > 17 * MS);
     }
 
     #[test]

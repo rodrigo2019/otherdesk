@@ -368,6 +368,7 @@ fn stream(
     let (videos, fps) = video_for(request.quality, &request.codecs);
     let mut last_encoded = Instant::now() - Duration::from_secs(1);
     let mut applied_qp = None;
+    let mut can_set_qp = true;
     let mut previous: Option<Frame> = None;
     // After a scroll, sharpen with small lossless strips until all rows
     // are exact. A new change can interrupt after any strip.
@@ -557,6 +558,7 @@ fn stream(
             encoder = Some((make_encoder(screens, w, h, &videos)?, w, h));
             sharpening = false;
             applied_qp = None;
+            can_set_qp = true;
             key = true;
         }
         let (enc, _, _) = encoder.as_mut().expect("just made");
@@ -570,10 +572,19 @@ fn stream(
             qp = Some(4);
         }
         if let Some(qp) = qp
+            && can_set_qp
             && applied_qp != Some(qp)
         {
-            enc.set_qp(qp);
-            applied_qp = Some(qp);
+            if enc.set_qp(qp) {
+                applied_qp = Some(qp);
+            } else {
+                // A driver can accept only one half. Restore Best on
+                // both and adapt cadence alone for this session.
+                enc.sharpen(still);
+                can_set_qp = false;
+                from.flow().fixed_quality();
+                eprintln!("otherdesk: encoder refused QP {qp}, using frame pacing");
+            }
         }
         last_encoded = Instant::now();
         // Only a native-size frame with a known video reference works.
@@ -883,7 +894,7 @@ fn watch(
             Err(e) => why = e,
         }
     }
-    let (mut ch, serial, route, target) = opened.ok_or(why)?;
+    let (ch, serial, route, target) = opened.ok_or(why)?;
     let enhanced = serial.is_some();
     let mut audio_session = serial;
     let mut allow_scroll = enhanced && inner.settings().stream.adaptive != Adaptive::Off;
@@ -967,12 +978,27 @@ fn watch(
     let mut shared = false;
     let mut sound_shown = None;
     let playback = audio::Playback::default();
+    // The reader can receive one complete packet while the window's
+    // previous picture decodes. A rendezvous bounds read-ahead without
+    // losing interdependent packets. Dropping the receiver ends the worker.
+    let (ready, updates) = mpsc::sync_channel(0);
+    let mut reader = ch.reader;
+    spawn("otherdesk-video-in", move || {
+        loop {
+            let update = read_update(&mut reader);
+            let end = update.is_err();
+            if ready.send((Instant::now(), update)).is_err() || end {
+                break;
+            }
+        }
+    });
     let mut showing = false;
     while !stopping.load(Ordering::SeqCst) {
         if meter.ping_due(Instant::now()) {
             let _ = out.send(Message::Ping);
         }
-        let update = read_update(&mut ch.reader).map_err(|e| text(&e))?;
+        let (arrived, update) = updates.recv().map_err(|e| text(&e))?;
+        let update = update.map_err(|e| text(&e))?;
         meter.arrived(playback.take_bytes());
         meter.arrived(match &update {
             ScreenUpdate::Video { data, .. } => data.len(),
@@ -982,7 +1008,6 @@ fn watch(
         });
         match update {
             ScreenUpdate::Video { .. } | ScreenUpdate::Scroll(_) => {
-                let arrived = Instant::now();
                 meter.received_picture();
                 let decoded = match update {
                     ScreenUpdate::Video { width, height, format, data, .. } => {
@@ -1071,7 +1096,7 @@ fn watch(
             // Sent before the other computer heard it should stop.
             ScreenUpdate::Audio(_) => {}
             ScreenUpdate::Pong => {
-                meter.trips.answered(Instant::now());
+                meter.trips.answered(arrived);
             }
         }
         if let Some(reading) = meter.reading(Instant::now()) {
