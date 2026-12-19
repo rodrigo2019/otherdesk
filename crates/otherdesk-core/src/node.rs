@@ -1527,7 +1527,7 @@ fn run_connection(
             return Ok(());
         }
         // A paired computer showing our screen.
-        Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound } if !dialed => {
+        Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound, places } if !dialed => {
             let request = crate::screen::Request {
                 most: (u32::from(width), u32::from(height)),
                 quality,
@@ -1535,6 +1535,7 @@ fn run_connection(
                 codecs,
                 match_screen,
                 sound,
+                places,
             };
             crate::screen::serve(inner, remote, ch, request);
             return Ok(());

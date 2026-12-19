@@ -103,6 +103,11 @@ pub enum Message {
         /// Older watchers leave it out, and are never sent sound.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sound: Option<bool>,
+        /// The watcher wants to know where each monitor is on the desktop
+        /// ([`Monitor::place`]), to carry a drag from one to the next.
+        /// Older watchers leave it out, and are sent monitors without.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        places: bool,
     },
     /// The screen stream starts after this frame.
     ScreenStart,
@@ -471,6 +476,8 @@ pub enum ScreenUpdate {
     /// shape of the program's own) or hidden.
     Pointer(Option<PointerShape>),
     /// The monitors there are, left to right, and which one is showing.
+    /// Their places go only to watchers that asked (`Watch { places }`):
+    /// older ones can't read them.
     Monitors { showing: u8, monitors: Vec<Monitor> },
     /// A small picture of monitor `monitor` (an index into the last
     /// [`ScreenUpdate::Monitors`]), as a PNG file.
@@ -500,6 +507,43 @@ pub struct Monitor {
     pub height: u16,
     /// The main one, where the taskbar's clock is.
     pub primary: bool,
+    /// Where its top left corner is on the desktop, in pixels (the main
+    /// monitor's is 0, 0): which monitors touch, and where. `None` from
+    /// computers that don't say.
+    pub place: Option<(i32, i32)>,
+}
+
+impl Monitor {
+    /// The monitor that touches `monitors[from]` on `side` at `along` (a
+    /// point of that edge, in desktop pixels: a row for the left and right
+    /// sides, a column for the top and bottom), as the pointer passes from
+    /// one monitor to another there; `None` where no monitor does, or
+    /// places are unknown.
+    pub fn beside(monitors: &[Monitor], from: usize, side: Side, along: i32) -> Option<usize> {
+        let a = monitors.get(from)?;
+        let (ax, ay) = a.place?;
+        let (aw, ah) = (i32::from(a.width), i32::from(a.height));
+        monitors.iter().enumerate().find_map(|(i, b)| {
+            let (bx, by) = b.place?;
+            let (bw, bh) = (i32::from(b.width), i32::from(b.height));
+            let touches = match side {
+                Side::Left => bx + bw == ax && (by..by + bh).contains(&along),
+                Side::Right => bx == ax + aw && (by..by + bh).contains(&along),
+                Side::Top => by + bh == ay && (bx..bx + bw).contains(&along),
+                Side::Bottom => by == ay + ah && (bx..bx + bw).contains(&along),
+            };
+            (i != from && touches).then_some(i)
+        })
+    }
+}
+
+/// A side of a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
 }
 
 /// The standard pointer shapes, as every system has them.
@@ -560,6 +604,8 @@ const UPDATE_SHORTCUTS: u8 = 8;
 const UPDATE_SOUND: u8 = 9;
 const UPDATE_AUDIO: u8 = 10;
 const UPDATE_PONG: u8 = 11;
+/// [`ScreenUpdate::Monitors`] with their places, each monitor 13 bytes.
+const UPDATE_PLACED_MONITORS: u8 = 12;
 
 /// Writes a [`ScreenUpdate`]: a 4-byte length, a kind byte, then for video
 /// a 2-byte width and height, a format byte (the codec, plus 0x80 for full
@@ -570,14 +616,20 @@ pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Resu
     let body: &[u8] = match update {
         ScreenUpdate::Monitors { showing, monitors } => {
             let count = u8::try_from(monitors.len()).map_err(|_| ProtoError::TooLarge(monitors.len()))?;
-            head.extend([UPDATE_MONITORS, *showing, count]);
+            // With places only when every monitor has one.
+            let placed = !monitors.is_empty() && monitors.iter().all(|m| m.place.is_some());
+            head.extend([if placed { UPDATE_PLACED_MONITORS } else { UPDATE_MONITORS }, *showing, count]);
             list = monitors
                 .iter()
                 .flat_map(|m| {
-                    let mut b = [0u8; 5];
-                    b[..2].copy_from_slice(&m.width.to_be_bytes());
-                    b[2..4].copy_from_slice(&m.height.to_be_bytes());
-                    b[4] = u8::from(m.primary);
+                    let mut b = Vec::with_capacity(13);
+                    b.extend_from_slice(&m.width.to_be_bytes());
+                    b.extend_from_slice(&m.height.to_be_bytes());
+                    b.push(u8::from(m.primary));
+                    if let (true, Some((x, y))) = (placed, m.place) {
+                        b.extend_from_slice(&x.to_be_bytes());
+                        b.extend_from_slice(&y.to_be_bytes());
+                    }
                     b
                 })
                 .collect::<Vec<u8>>();
@@ -658,15 +710,22 @@ pub fn read_update<R: Read + ?Sized>(r: &mut R) -> Result<ScreenUpdate, ProtoErr
         }),
         Some(UPDATE_STATUS) => String::from_utf8(body.split_off(1)).map(ScreenUpdate::Status).map_err(|_| bad()),
         Some(UPDATE_IDLE) => Ok(ScreenUpdate::Idle),
-        Some(UPDATE_MONITORS) if body.len() >= 3 && body.len() == 3 + usize::from(body[2]) * 5 => {
+        Some(kind @ (UPDATE_MONITORS | UPDATE_PLACED_MONITORS))
+            if body.len() >= 3 && {
+                let each = if kind == UPDATE_PLACED_MONITORS { 13 } else { 5 };
+                body.len() == 3 + usize::from(body[2]) * each
+            } =>
+        {
+            let each = if kind == UPDATE_PLACED_MONITORS { 13 } else { 5 };
             let monitors = body[3..]
-                .as_chunks::<5>()
-                .0
-                .iter()
+                .chunks_exact(each)
                 .map(|m| Monitor {
                     width: u16::from_be_bytes([m[0], m[1]]),
                     height: u16::from_be_bytes([m[2], m[3]]),
                     primary: m[4] != 0,
+                    place: (each == 13).then(|| {
+                        (i32::from_be_bytes([m[5], m[6], m[7], m[8]]), i32::from_be_bytes([m[9], m[10], m[11], m[12]]))
+                    }),
                 })
                 .collect();
             Ok(ScreenUpdate::Monitors { showing: body[1], monitors })
@@ -945,6 +1004,7 @@ mod tests {
                 codecs: vec![VideoCodec::H264, VideoCodec::Av1],
                 match_screen: true,
                 sound: None,
+                places: false,
             },
             Message::Watch {
                 width: 1,
@@ -954,6 +1014,7 @@ mod tests {
                 codecs: vec![],
                 match_screen: false,
                 sound: Some(false),
+                places: true,
             },
             Message::Sound(true),
             Message::Sound(false),
@@ -1036,8 +1097,15 @@ mod tests {
             ScreenUpdate::Monitors {
                 showing: 1,
                 monitors: vec![
-                    Monitor { width: 1920, height: 1080, primary: false },
-                    Monitor { width: 2880, height: 1800, primary: true },
+                    Monitor { width: 1920, height: 1080, primary: false, place: None },
+                    Monitor { width: 2880, height: 1800, primary: true, place: None },
+                ],
+            },
+            ScreenUpdate::Monitors {
+                showing: 0,
+                monitors: vec![
+                    Monitor { width: 1920, height: 1080, primary: false, place: Some((-1920, 360)) },
+                    Monitor { width: 2880, height: 1800, primary: true, place: Some((0, 0)) },
                 ],
             },
             ScreenUpdate::Monitors { showing: 0, monitors: vec![] },
@@ -1079,8 +1147,10 @@ mod tests {
             codecs: vec![],
             match_screen: false,
             sound: None,
+            places: false,
         };
         assert!(!serde_json::to_string(&quiet).unwrap().contains("sound"));
+        assert!(!serde_json::to_string(&quiet).unwrap().contains("places"));
 
         // `Watch` as builds before sound read it.
         #[derive(Deserialize)]
@@ -1099,9 +1169,55 @@ mod tests {
         let Message::Watch { width, height, quality, in_flight, codecs, match_screen, .. } = quiet else {
             unreachable!()
         };
-        let asking = Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound: Some(true) };
+        let asking =
+            Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound: Some(true), places: true };
         let json = serde_json::to_vec(&asking).unwrap();
         assert!(matches!(serde_json::from_slice(&json).unwrap(), Before::Watch { width: 8, .. }));
+    }
+
+    /// Places come without a new protocol version too: a watcher from
+    /// before them sends no `places` and is sent monitors as before.
+    #[test]
+    fn monitors_without_places_read_as_before() {
+        let old = br#"{"Watch":{"width":8,"height":8,"quality":"Max","in_flight":1,"codecs":["H264"]}}"#;
+        let Message::Watch { places, .. } = serde_json::from_slice(old).unwrap() else { panic!("not a Watch") };
+        assert!(!places);
+        // One monitor without a place: none are sent, in the old layout.
+        let mixed = ScreenUpdate::Monitors {
+            showing: 0,
+            monitors: vec![
+                Monitor { width: 1920, height: 1080, primary: true, place: Some((0, 0)) },
+                Monitor { width: 1280, height: 1024, primary: false, place: None },
+            ],
+        };
+        let mut wire = Vec::new();
+        write_update(&mut wire, &mixed).unwrap();
+        assert_eq!(wire[4], UPDATE_MONITORS);
+        assert_eq!(wire.len(), 4 + 3 + 2 * 5);
+        let ScreenUpdate::Monitors { monitors, .. } = read_update(&mut wire.as_slice()).unwrap() else {
+            panic!("not monitors")
+        };
+        assert!(monitors.iter().all(|m| m.place.is_none()));
+    }
+
+    #[test]
+    fn a_drag_passes_to_the_monitor_that_touches_that_edge_there() {
+        //  [ 0: 1920x1080 at -1920,120 ][ 1: 2560x1440 main ][ 2: 1080x1920 at 2560,-240 ]
+        //                               [ 3: 1920x1080 at 320,1440 ]
+        let m = |w, h, x, y| Monitor { width: w, height: h, primary: (x, y) == (0, 0), place: Some((x, y)) };
+        let all = [m(1920, 1080, -1920, 120), m(2560, 1440, 0, 0), m(1080, 1920, 2560, -240), m(1920, 1080, 320, 1440)];
+        assert_eq!(Monitor::beside(&all, 1, Side::Left, 500), Some(0));
+        // Above monitor 0's top edge: nothing there to pass into.
+        assert_eq!(Monitor::beside(&all, 1, Side::Left, 60), None);
+        assert_eq!(Monitor::beside(&all, 1, Side::Right, 0), Some(2));
+        assert_eq!(Monitor::beside(&all, 1, Side::Bottom, 1000), Some(3));
+        assert_eq!(Monitor::beside(&all, 1, Side::Bottom, 100), None);
+        assert_eq!(Monitor::beside(&all, 1, Side::Top, 1000), None);
+        assert_eq!(Monitor::beside(&all, 0, Side::Right, 500), Some(1));
+        assert_eq!(Monitor::beside(&all, 3, Side::Top, 2000), Some(1));
+        // Places unknown: nowhere.
+        let unknown = all.map(|m| Monitor { place: None, ..m });
+        assert_eq!(Monitor::beside(&unknown, 1, Side::Left, 500), None);
     }
 
     #[test]
