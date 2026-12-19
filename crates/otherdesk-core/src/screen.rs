@@ -844,6 +844,42 @@ fn send_sound(
     }
 }
 
+/// A high-polling mouse can outrun the network. Combine only adjacent
+/// relative moves still waiting for the writer, never across a click, key
+/// or control message. An idle writer wakes on the very first move.
+#[derive(Clone)]
+struct Outbox {
+    ready: mpsc::Sender<()>,
+    pending: Arc<Mutex<VecDeque<Message>>>,
+}
+
+impl Outbox {
+    fn channel() -> (Self, impl Iterator<Item = Message>) {
+        let (ready, wake) = mpsc::channel();
+        let out = Self { ready, pending: Arc::default() };
+        let pending = out.pending.clone();
+        let messages = wake.into_iter().map(move |()| {
+            pending.lock().unwrap_or_else(|e| e.into_inner()).pop_front().expect("one wake per message")
+        });
+        (out, messages)
+    }
+
+    fn send(&self, message: Message) -> Result<(), mpsc::SendError<()>> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Message::Input(InputEvent::MouseMove { dx, dy }) = &message
+            && let Some(Message::Input(InputEvent::MouseMove { dx: x, dy: y })) = pending.back_mut()
+        {
+            *x = x.saturating_add(*dx);
+            *y = y.saturating_add(*dy);
+            return Ok(());
+        }
+        // The receiver takes this same lock before popping the message.
+        self.ready.send(())?;
+        pending.push_back(message);
+        Ok(())
+    }
+}
+
 /// Shows `peer`'s screen in `viewer` until the connection ends or
 /// `stopping` is set; `closer` gets the connection so another thread can
 /// end it sooner. (Shutting a socket down from another thread doesn't
@@ -906,10 +942,10 @@ fn watch(
 
     // What we send goes through a thread of its own, so the window's
     // input never waits for the network.
-    let (out, to_send) = mpsc::channel::<Message>();
+    let (out, to_send) = Outbox::channel();
     let mut writer = ch.writer;
     spawn("otherdesk-screen-out", move || {
-        while let Ok(msg) = to_send.recv() {
+        for msg in to_send {
             if write_message(&mut writer, &msg).is_err() {
                 break;
             }
@@ -1156,7 +1192,7 @@ struct Hearing {
     understood: AtomicBool,
     enhanced: AtomicBool,
     /// What it was last asked for, and the way to ask it while streaming.
-    asked: Mutex<(bool, Option<mpsc::Sender<Message>>)>,
+    asked: Mutex<(bool, Option<Outbox>)>,
 }
 
 impl Hearing {
@@ -1168,7 +1204,7 @@ impl Hearing {
         self.wanted.load(Ordering::SeqCst) && self.visible.load(Ordering::SeqCst)
     }
 
-    fn asking(&self) -> std::sync::MutexGuard<'_, (bool, Option<mpsc::Sender<Message>>)> {
+    fn asking(&self) -> std::sync::MutexGuard<'_, (bool, Option<Outbox>)> {
         self.asked.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1400,6 +1436,7 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
             if visible {
                 view.left_at = None;
             } else if view.left_at.is_none() {
+                view.viewer.leave_desktop();
                 view.left_at = Some(now);
             }
             if view.stream.as_ref().is_some_and(|s| s.finished.load(Ordering::SeqCst)) {
@@ -1534,6 +1571,26 @@ mod tests {
     use otherdesk_platform::{Frame, InputEvent, MemoryDesktops, MemoryScreens, MemoryViewer, MouseButton, Shortcut};
 
     #[test]
+    fn fast_mouse_motion_keeps_its_distance_and_order_around_buttons_and_keys() {
+        let (out, mut messages) = Outbox::channel();
+        let motion = |dx, dy| Message::Input(InputEvent::MouseMove { dx, dy });
+        let click = Message::Input(InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+        let key = Message::Input(InputEvent::Key { usage: 0x1A, pressed: true });
+        out.send(motion(1, 0)).unwrap();
+        assert_eq!(messages.next(), Some(motion(1, 0)));
+        for _ in 0..8000 {
+            out.send(motion(-2, 3)).unwrap();
+        }
+        out.send(click.clone()).unwrap();
+        out.send(motion(1, 3)).unwrap();
+        out.send(motion(2, -3)).unwrap();
+        out.send(key.clone()).unwrap();
+        out.send(motion(4, 5)).unwrap();
+        drop(out);
+        assert_eq!(messages.collect::<Vec<_>>(), [motion(-16000, 24000), click, motion(3, 0), key, motion(4, 5)]);
+    }
+
+    #[test]
     fn input_after_asking_for_another_monitor_waits_until_it_shows() {
         let from = Arc::new(FromWatcher::default());
         // Nothing asked: nothing to wait for.
@@ -1637,6 +1694,7 @@ mod tests {
         // Mouse and keyboard on the window reach B.
         let click = [
             InputEvent::MouseTo { x: 100, y: 65535 },
+            InputEvent::MouseMove { dx: -17, dy: 42 },
             InputEvent::MouseButton { button: MouseButton::Left, pressed: true },
             InputEvent::MouseButton { button: MouseButton::Left, pressed: false },
             InputEvent::Key { usage: 0xE1, pressed: true },

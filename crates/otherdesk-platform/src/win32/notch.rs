@@ -178,6 +178,8 @@ pub(crate) struct Hooks {
     pub sound: Box<dyn Fn(bool)>,
     /// Keep the connection's stats on the screen, or not.
     pub pin: Box<dyn Fn(bool)>,
+    /// Capture the keyboard and mouse for a game.
+    pub game: Box<dyn Fn()>,
 }
 
 thread_local! {
@@ -252,6 +254,17 @@ impl Notch {
     /// button; `None` without one.
     pub fn set_pin(&self, pin: Option<bool>) {
         with(|s| s.set_pin(pin));
+    }
+
+    /// Offer game controls while connected. Hide the tab during play.
+    pub fn set_game(&self, game: Option<bool>) {
+        with(|s| {
+            if s.game != game {
+                s.game = game;
+                s.key_labels = None;
+                s.refresh(false);
+            }
+        });
     }
 
     /// How the connection is doing, shown at the bottom; `None` hides it.
@@ -538,7 +551,7 @@ struct Layout {
     panel_w: f32,
     panel_h: f32,
     cards: Vec<Card>,
-    /// The shortcuts' buttons, in a row under the cards.
+    /// The buttons under the cards, in reading order.
     keys: Vec<Button>,
     /// The connection's line, at the bottom.
     line: Option<Button>,
@@ -565,7 +578,15 @@ impl Layout {
         let (pad, gap) = ((PAD_X * scale).round(), (GAP * scale).round());
         let cards_w: Vec<f32> = widths.iter().map(|w| (w * fit * scale).round()).collect();
         let row = |widths: &[f32]| widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0).max(0.0);
-        let (cards_row, keys_row) = (row(&cards_w), row(keys));
+        // Keep Game and the exit hint reachable at high display scaling.
+        // Prefer balanced rows when the buttons no longer fit side by side.
+        let available = room - 2.0 * (pad + (MARGIN * scale).round());
+        let columns = (1..=keys.len())
+            .map(|rows| keys.len().div_ceil(rows))
+            .find(|&n| keys.chunks(n).all(|buttons| row(buttons) <= available))
+            .unwrap_or(1);
+        let cards_row = row(&cards_w);
+        let keys_row = keys.chunks(columns).map(row).fold(0.0, f32::max);
         let panel_w = 2.0 * pad + cards_row.max(keys_row).max(line.unwrap_or(0.0));
         // Down the panel: the cards, their labels, then the shortcuts.
         let mut y = (PAD_TOP * scale).round();
@@ -575,17 +596,18 @@ impl Layout {
         }
         let keys_y = if cards_w.is_empty() { y } else { y + (KEYS_TOP * scale).round() };
         let key_h = (KEY_H * scale).round();
+        let keys_bottom = keys_y + key_h + keys.len().div_ceil(columns).saturating_sub(1) as f32 * (key_h + gap);
         let line_h = (LINE_H * scale).round();
         // The connection's line under everything else.
         let line_y = match (cards_w.is_empty(), keys.is_empty()) {
             (true, true) => y,
-            (_, false) => keys_y + key_h + (LINE_TOP * scale).round(),
+            (_, false) => keys_bottom + (LINE_TOP * scale).round(),
             (false, true) => y + (LINE_TOP * scale).round(),
         };
         let panel_h = match line {
             Some(_) => line_y + line_h + (LINE_BOTTOM * scale).round(),
             None if keys.is_empty() => y + (PAD_BOTTOM * scale).round(),
-            None => keys_y + key_h + (KEYS_BOTTOM * scale).round(),
+            None => keys_bottom + (KEYS_BOTTOM * scale).round(),
         };
         let width = (panel_w + 2.0 * (MARGIN * scale).round()).max(HOT_W * scale).ceil() as i32 & !1;
         let height = (panel_h + (MARGIN * scale + SHADOW_Y * scale).round()).ceil() as i32;
@@ -607,8 +629,14 @@ impl Layout {
             .zip(&cards_w)
             .map(|(x, &w)| Card { x, y: cards_y, w, h: thumb_h })
             .collect();
-        let keys =
-            lay(keys, keys_row).into_iter().zip(keys).map(|(x, &w)| Button { x, y: keys_y, w, h: key_h }).collect();
+        let keys = keys
+            .chunks(columns)
+            .enumerate()
+            .flat_map(|(i, buttons)| {
+                let y = keys_y + i as f32 * (key_h + gap);
+                lay(buttons, row(buttons)).into_iter().zip(buttons).map(move |(x, &w)| Button { x, y, w, h: key_h })
+            })
+            .collect();
         let line = line.map(|w| Button { x: (middle - w / 2.0).round(), y: line_y, w, h: line_h });
         Layout { scale, width, height, middle, panel_w, panel_h, cards, keys, line }
     }
@@ -699,8 +727,9 @@ struct State {
     /// its button comes after the shortcuts.
     sound: Option<bool>,
     /// Whether the connection's stats stay on the screen, while there is a
-    /// connection to show: its button comes last.
+    /// connection to show.
     pin: Option<bool>,
+    game: Option<bool>,
     /// How the connection is doing, while streaming: a line at the bottom.
     signal: Option<Signal>,
     line_label: Option<(f32, LineLabel)>,
@@ -758,6 +787,7 @@ impl State {
             keys: Vec::new(),
             sound: None,
             pin: None,
+            game: None,
             signal: None,
             line_label: None,
             line_room: 0.0,
@@ -858,11 +888,16 @@ impl State {
     /// Shows or hides the notch and lays it out for what it offers now;
     /// `restart` asks a new stream for thumbnails again.
     fn refresh(&mut self, restart: bool) {
-        self.wanted = self.picking
-            || !self.keys.is_empty()
-            || self.sound.is_some()
-            || self.pin.is_some()
-            || self.signal.is_some();
+        self.wanted = match self.game {
+            Some(playing) => !playing,
+            None => {
+                self.picking
+                    || !self.keys.is_empty()
+                    || self.sound.is_some()
+                    || self.pin.is_some()
+                    || self.signal.is_some()
+            }
+        };
         if !self.wanted {
             self.close_now();
         }
@@ -1141,7 +1176,7 @@ impl State {
         let cards = self.layout.cards.len();
         if self.spot_at(x, y) == Some(i) {
             if i >= cards {
-                // The shortcuts, then the sound's button, then the stats'.
+                // Keep in the same order as key_widths.
                 let k = i - cards;
                 let sound_at = self.keys.len();
                 let pin_at = sound_at + usize::from(self.sound.is_some());
@@ -1154,6 +1189,8 @@ impl State {
                 } else if let Some(on) = self.pin.filter(|_| k == pin_at) {
                     self.set_pin(Some(!on));
                     (self.hooks.pin)(!on);
+                } else if self.game == Some(false) && k == pin_at + usize::from(self.pin.is_some()) {
+                    (self.hooks.game)();
                 }
             } else if i != self.showing {
                 (self.hooks.pick)(i);
@@ -1295,8 +1332,7 @@ impl State {
         self.labels = Some((scale, labels));
     }
 
-    /// The buttons' widths at `scale` (the shortcuts', then the sound's
-    /// and the stats'), their labels made for it.
+    /// The buttons' widths at `scale`, their labels made for it.
     fn key_widths(&mut self, scale: f32) -> Vec<f32> {
         if self.key_labels.as_ref().is_none_or(|(s, _)| *s != scale) {
             let fonts = Fonts::new(scale);
@@ -1317,6 +1353,11 @@ impl State {
                 })
                 .chain(sound)
                 .chain(pin)
+                .chain((self.game == Some(false)).then(|| KeyLabel {
+                    name: fonts.text("Game", true),
+                    caps: vec![fonts.tag("F8 exits")],
+                    on: false,
+                }))
                 .collect();
             self.key_labels = Some((scale, labels));
         }
@@ -2255,6 +2296,18 @@ mod tests {
     }
 
     #[test]
+    fn game_and_exit_hint_stay_on_screen_on_small_displays() {
+        let widths = [177.0, 221.0, 112.0, 97.0, 89.0, 121.0];
+        let layout = Layout::new(&monitors(), &widths, Some(320.0), 1.0, 800.0);
+        assert!(layout.width <= 800);
+        assert_eq!(layout.keys.len(), widths.len());
+        let game = *layout.keys.last().unwrap();
+        assert!(game.y >= layout.keys[0].y + KEY_H);
+        assert!(game.x + game.w <= layout.width as f32);
+        assert!(layout.line.unwrap().y > game.y + game.h);
+    }
+
+    #[test]
     fn the_connection_goes_at_the_bottom() {
         let l = Layout::new(&monitors(), &[150.0, 90.0], Some(260.0), 1.0, 1920.0);
         let (key, line) = (l.keys[0], l.line.unwrap());
@@ -2350,17 +2403,19 @@ mod tests {
             shortcut: Box::new(|_| {}),
             sound: Box::new(|_| {}),
             pin: Box::new(|_| {}),
+            game: Box::new(|| {}),
         };
         let mut s = State::new(HWND::default(), HWND::default(), hooks);
         s.monitors = monitors();
         s.thumbs = vec![None, None];
         // The second monitor and the Lock button under the pointer.
-        s.hovers = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(Tween::still).to_vec();
+        s.hovers = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0].map(Tween::still).to_vec();
         s.hover = Some(1);
         s.picking = true;
         s.keys = Shortcut::ALL.to_vec();
         s.sound = Some(true);
         s.pin = Some(false);
+        s.game = Some(false);
         s.signal = Some(Signal {
             bars: 4,
             words: "Excellent connection".into(),
@@ -2371,7 +2426,7 @@ mod tests {
         for scale in [1.0, 1.5] {
             let keys = s.key_widths(scale);
             let line = s.line_width(scale);
-            s.layout = Layout::new(&s.monitors, &keys, line, scale, 3000.0);
+            s.layout = Layout::new(&s.monitors, &keys, line, scale, 1280.0);
             s.labels = None;
             s.ensure_labels();
             for (i, m) in s.monitors.clone().iter().enumerate() {

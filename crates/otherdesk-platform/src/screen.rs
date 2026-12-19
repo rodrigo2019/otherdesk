@@ -280,6 +280,8 @@ pub trait Viewer: Send + Sync {
     /// Sends the mouse and keyboard input the window catches to `sink`,
     /// or keeps it to itself with `None`.
     fn set_input(&self, sink: Option<InputSink>);
+    /// Release local game controls even when a desktop switch skips a focus notification.
+    fn leave_desktop(&self) {}
     /// The pointer to show over the picture, standing in for the other
     /// computer's; none while that one is in the picture.
     fn pointer(&self, _shape: Option<PointerShape>) {}

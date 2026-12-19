@@ -148,6 +148,25 @@ doesn't let this reach the other computer's lock screen, UAC prompts or
 programs running as administrator (Task Manager among them) unless the
 Otherdesk service is installed there (see below).
 
+### Playing games on Windows
+
+Open the game on the other computer. In the full-screen viewer, move to
+the tab at the top and click **Game**. The tab and local pointer disappear.
+You can hold keys such as W and Shift together and turn the camera as
+far as you like with a mouse. Key positions follow the other computer's
+layout. Mouse buttons and the wheel still work.
+
+Press **F8** to release the mouse and return to normal typing and pointing.
+Use this for chat, menus or switching monitors. F8 stays local during play.
+Switching desktops with `Ctrl+Win+←/→`, losing focus or disconnecting also
+ends game mode and releases held controls. Select **Game** again to resume.
+
+The viewer uses relative mouse motion. Absolute pointing devices such as
+pens cannot steer the camera. Games that reject Windows simulated input
+may still ignore controls.
+
+### Choosing a monitor
+
 The main monitor of the other computer shows first. When it has more than
 one, a small tab sits at the top middle of the window: point at it and it
 opens into a button for each monitor (its number and size, a star on the
