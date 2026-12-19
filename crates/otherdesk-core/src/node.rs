@@ -23,7 +23,7 @@ use crate::identity::{DeviceId, Identity};
 use crate::internet::{Bind, Handlers, Internet, Path, Peer, Reach, Servers, Target};
 use crate::quality::{Latency, Quality, RoundTrips, Streaming};
 use crate::secure::{self, PairingCode, SecureReader, SecureWriter};
-use crate::settings::Settings;
+use crate::settings::{Settings, StreamSettings};
 use crate::store::PairedStore;
 use crate::{Error, Result};
 
@@ -871,12 +871,24 @@ impl Inner {
     /// Plays other computers' sound here, or not, from the window showing
     /// one: kept like any setting.
     pub(crate) fn set_stream_sound(&self, on: bool) {
+        self.change_stream(|stream| stream.sound = on);
+    }
+
+    /// Keeps how the connection is doing over other computers' screens, or
+    /// not, from the window showing one: kept like any setting.
+    pub(crate) fn set_stream_overlay(&self, on: bool) {
+        self.change_stream(|stream| stream.overlay = on);
+    }
+
+    /// Changes how screens are streamed here, saved if that changed it.
+    fn change_stream(&self, change: impl FnOnce(&mut StreamSettings)) {
         let settings = {
             let mut settings = lock(&self.settings);
-            if settings.stream.sound == on {
+            let before = settings.stream;
+            change(&mut settings.stream);
+            if settings.stream == before {
                 return;
             }
-            settings.stream.sound = on;
             settings.clone()
         };
         if let Err(e) = settings.save(&self.home) {

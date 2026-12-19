@@ -68,11 +68,14 @@ use windows::core::{GUID, HSTRING, Interface, PCWSTR, w};
 
 use super::keymap::{usage, usage_of};
 use super::notch::{self, Notch};
+use super::stats::Stats;
 use crate::Result;
 use crate::clipboard::os_error;
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputSink, MouseButton, Shortcut};
-use crate::screen::{Frame, Monitor, PickSink, PointerShape, Signal, SoundSink, ThumbnailSink, Viewer, crossing};
+use crate::screen::{
+    Frame, Monitor, PickSink, PinSink, PointerShape, Signal, SoundSink, ThumbnailSink, Viewer, crossing,
+};
 
 const WM_UPDATE: u32 = WM_APP + 1;
 const WM_QUIT_VIEWER: u32 = WM_APP + 2;
@@ -80,7 +83,7 @@ const WM_POINTER_SHAPE: u32 = WM_APP + 3;
 const WM_MONITORS: u32 = WM_APP + 4;
 const WM_THUMBNAILS: u32 = WM_APP + 5;
 /// Input started or stopped going to the other computer, or what the
-/// notch's buttons offer changed.
+/// notch's buttons offer changed (the stats kept on the screen too).
 const WM_INPUT_CHANGED: u32 = WM_APP + 6;
 /// How the connection is doing changed.
 const WM_SIGNAL: u32 = WM_APP + 7;
@@ -132,8 +135,12 @@ struct Slot {
     sound: Option<bool>,
     /// Where to tell the person's choice to play it or not.
     choose_sound: Option<SoundSink>,
-    /// How the connection is doing, for the notch.
+    /// How the connection is doing, for the notch and the stats.
     signal: Option<Signal>,
+    /// Whether the connection's stats stay on the screen.
+    pinned: bool,
+    /// Where to tell the person's choice to keep them there or not.
+    choose_pin: Option<PinSink>,
 }
 
 pub(crate) struct WindowViewer {
@@ -252,6 +259,17 @@ impl Viewer for WindowViewer {
         }
     }
 
+    fn pin_signal(&self, pinned: bool) {
+        let before = std::mem::replace(&mut self.slot().pinned, pinned);
+        if before != pinned {
+            self.post(WM_INPUT_CHANGED);
+        }
+    }
+
+    fn set_pin_signal(&self, choose: Option<PinSink>) {
+        self.slot().choose_pin = choose;
+    }
+
     fn thumbnail(&self, monitor: usize, frame: Frame) {
         let mut slot = self.slot();
         slot.thumbnails_came.retain(|(m, _)| *m != monitor);
@@ -285,6 +303,8 @@ struct Window {
     keys: Option<KeyThread>,
     /// The tab at the top that picks which monitor shows.
     notch: Notch,
+    /// The connection's stats, in a corner, when asked for.
+    stats: Stats,
     /// The other computer's monitors, and which one shows.
     monitors: Vec<Monitor>,
     showing: usize,
@@ -346,6 +366,10 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
         )
         .map_err(fail)?;
         let (pick_slot, ask_slot, key_slot, sound_slot) = (slot.clone(), slot.clone(), slot.clone(), slot.clone());
+        let pin_slot = slot.clone();
+        let owner = hwnd.0 as isize;
+        // Made first, so the notch opens over it.
+        let stats = Stats::create(hwnd, instance)?;
         let notch = Notch::create(
             hwnd,
             instance,
@@ -374,6 +398,19 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                         choose(on);
                     }
                 }),
+                pin: Box::new(move |on| {
+                    let choose = {
+                        let mut slot = lock(&pin_slot);
+                        slot.pinned = on;
+                        slot.choose_pin.clone()
+                    };
+                    if let Some(choose) = choose {
+                        choose(on);
+                    }
+                    // The stats follow, from the window's own messages
+                    // (posting to it is harmless once it is gone).
+                    let _ = PostMessageW(Some(HWND(owner as *mut _)), WM_INPUT_CHANGED, WPARAM(0), LPARAM(0));
+                }),
             },
         )?;
         WINDOW.with(|w| {
@@ -387,6 +424,7 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                 pointer: None,
                 keys: None,
                 notch,
+                stats,
                 monitors: Vec::new(),
                 showing: 0,
                 crossing: None,
@@ -580,11 +618,11 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 };
                 w.notch.set_keys(keys);
                 w.notch.set_sound(sound);
+                w.show_signal();
                 Some(LRESULT(0))
             }
             WM_SIGNAL => {
-                let signal = lock(&w.slot).signal.clone();
-                w.notch.set_signal(signal);
+                w.show_signal();
                 Some(LRESULT(0))
             }
             WM_THUMBNAILS => {
@@ -616,6 +654,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             WM_SIZE => {
                 w.layout();
                 w.notch.place();
+                w.stats.place();
                 None
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -1032,6 +1071,20 @@ fn typed(slot: &Mutex<Slot>, held: &Held, scan: u32, extended: bool, layout: HKL
 }
 
 impl Window {
+    /// How the connection is doing, in the notch and, if the person keeps
+    /// them there, in the stats; the notch offers to keep them while there
+    /// is a connection to show.
+    fn show_signal(&self) {
+        let (signal, pinned) = {
+            let slot = lock(&self.slot);
+            (slot.signal.clone(), slot.pinned)
+        };
+        self.notch.set_pin(signal.is_some().then_some(pinned));
+        self.notch.set_signal(signal.clone());
+        self.stats.set_pinned(pinned);
+        self.stats.set_signal(signal);
+    }
+
     fn sink(&self) -> Option<InputSink> {
         lock(&self.slot).input.clone()
     }

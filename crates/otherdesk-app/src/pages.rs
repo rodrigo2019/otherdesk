@@ -728,6 +728,23 @@ fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
             })
         }),
     ));
+    let overlay = stream.overlay;
+    rows.push(switch_row(
+        p,
+        "stream/overlay",
+        "Keep connection stats on their screen",
+        Some(caption(
+            p,
+            "Delay, Mbit/s and pictures a second in a corner of their screen, not only in the notch. The Stats button at the top of their screen turns it on and off too.",
+        )),
+        overlay,
+        act(move |s, _| {
+            s.with_node(|n| {
+                let now = n.settings();
+                n.set_settings(Settings { stream: StreamSettings { overlay: !overlay, ..now.stream }, ..now })
+            })
+        }),
+    ));
 
     let open = s.advanced;
     rows.push(

@@ -185,6 +185,17 @@ them hear this computer's sound** under screen sharing (`otherdesk sound
 on|off`) keeps a computer's sound to itself. It plays one way only, from the
 computer shown to the one watching it; there's no microphone.
 
+### Connection stats
+
+The bottom of the tab at the top of the screen says how good the connection
+is, with four bars and its numbers: the delay, megabits a second and
+pictures a second. To keep them in sight, press **Stats** in the same tab:
+they stay in a small pill in the top right corner of the screen, which the
+mouse goes through and which fades almost away when the pointer comes near.
+**Keep connection stats on their screen** under streaming quality, and
+`otherdesk stats on|off`, do the same; the choice is kept for every
+computer's screen.
+
 ### Locked, signing in, UAC prompts: the service
 
 Windows keeps the lock and sign-in screens, UAC prompts and programs run as

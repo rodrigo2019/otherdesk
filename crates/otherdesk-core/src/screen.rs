@@ -1044,6 +1044,10 @@ struct View {
     left_at: Option<Instant>,
     retry_at: Option<Instant>,
     told: String,
+    /// Whether the window was last told to keep the connection's numbers
+    /// on the screen: told again only when the setting changes, so a
+    /// choice made in the window isn't undone before it is saved.
+    pinned: Option<bool>,
     /// Since when, and when last, it was sent Wake-on-LAN packets while
     /// not connected.
     waking: Option<(Instant, Instant)>,
@@ -1131,6 +1135,14 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
             let name = computer_name(&node, *computer);
             match screens.viewer(&format!("{name} – Otherdesk"), Some(desktop)) {
                 Ok(viewer) => {
+                    // Kept for the next time, and for every computer's
+                    // screen.
+                    let home = Arc::downgrade(&node);
+                    viewer.set_pin_signal(Some(Arc::new(move |on| {
+                        if let Some(inner) = home.upgrade() {
+                            inner.set_stream_overlay(on);
+                        }
+                    })));
                     views.insert(
                         desktop.clone(),
                         View {
@@ -1140,6 +1152,7 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
                             left_at: None,
                             retry_at: None,
                             told: String::new(),
+                            pinned: None,
                             waking: None,
                         },
                     );
@@ -1188,6 +1201,10 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
                 s.stop();
                 view.stream = None;
                 view.retry_at = None;
+            }
+            if view.pinned != Some(stream_settings.overlay) {
+                view.viewer.pin_signal(stream_settings.overlay);
+                view.pinned = Some(stream_settings.overlay);
             }
             // Heard only while it shows, as the setting says now.
             if let Some(s) = &view.stream {
@@ -1484,6 +1501,7 @@ mod tests {
             codec: None,
             match_resolution: false,
             sound: true,
+            overlay: false,
         };
         a.set_settings(Settings { stream: saver, ..a.settings() }).unwrap();
 
@@ -1627,6 +1645,33 @@ mod tests {
         b.set_settings(Settings { share_sound: false, ..b.settings() }).unwrap();
         wait_for("the window to stop offering sound", || viewer.sound_shown().is_none());
         wait_for("B to stop capturing", || !screens_b.capturing_sound());
+    }
+
+    #[test]
+    fn the_connections_numbers_stay_on_the_screen_as_chosen() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (screens_a, screens_b) = (MemoryScreens::new(), MemoryScreens::new());
+        let (desks_a, desks_b) = (MemoryDesktops::new(&["Main", "Laptop"]), MemoryDesktops::new(&["Main"]));
+        let a = node_with_screens(ha.path(), "desk-a", &screens_a, &desks_a);
+        let b = node_with_screens(hb.path(), "desk-b", &screens_b, &desks_b);
+        pair(&a, &b);
+
+        let laptop = desks_a.id(1);
+        a.set_desktop(&laptop, Some(b.id())).unwrap();
+        wait_for("a window on that desktop", || viewer_on(&screens_a, &laptop).is_some());
+        let viewer = viewer_on(&screens_a, &laptop).unwrap();
+        assert!(!viewer.signal_pinned(), "kept on the screen before it was asked");
+
+        // On from the settings.
+        let on = StreamSettings { overlay: true, ..a.settings().stream };
+        a.set_settings(Settings { stream: on, ..a.settings() }).unwrap();
+        wait_for("the window to keep them on the screen", || viewer.signal_pinned());
+
+        // Off from the window's button: kept, and not undone.
+        assert!(viewer.choose_pin(false));
+        wait_for("the choice to be kept", || !a.settings().stream.overlay);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!viewer.signal_pinned(), "the window's choice was undone");
     }
 
     #[test]
