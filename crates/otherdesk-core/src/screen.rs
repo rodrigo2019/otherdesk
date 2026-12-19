@@ -3,21 +3,30 @@
 //! showing (and a little after, so switching back is instant) the window
 //! streams video from it over a connection of its own.
 
+mod adaptive;
+mod audio;
+#[cfg(all(test, windows))]
+mod loopback;
+#[cfg(all(test, windows))]
+mod simulation;
+
+use adaptive::Flow;
+use otherdesk_platform::scroll;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use otherdesk_platform::{
     Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, Monitor, PlatformError, PointerShape, Rate,
     SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, VideoCodec,
-    VideoFormat, VideoOptions, Viewer, enlarge_to_fit, video_size,
+    VideoFormat, VideoOptions, Viewer, video_size,
 };
 use otherdesk_proto::{
-    Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate, StreamQuality, read_message, read_update, write_message,
-    write_update,
+    Adaptive, Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate, StreamQuality, read_message, read_update,
+    write_message, write_update,
 };
 
 use crate::identity::DeviceId;
@@ -90,6 +99,7 @@ pub(crate) struct Request {
     pub sound: Option<bool>,
     /// It can read where the monitors are ([`Monitor::place`]).
     pub places: bool,
+    pub adaptive: Option<Adaptive>,
 }
 
 /// How a quality is made: the video settings to try, best first (the
@@ -142,7 +152,9 @@ fn video_for(quality: StreamQuality, codecs: &[VideoCodec]) -> (Vec<VideoOptions
 struct FromWatcher {
     keyframe: AtomicBool,
     done: AtomicBool,
-    shown: AtomicU64,
+    flow: Mutex<Flow>,
+    no_scroll: AtomicBool,
+    input_at: Mutex<Option<Instant>>,
     /// Where the watcher put the pointer lately, latest last.
     pointer: Mutex<VecDeque<(u16, u16)>>,
     /// When the watcher last moved the pointer.
@@ -167,6 +179,9 @@ struct FromWatcher {
 }
 
 impl FromWatcher {
+    fn flow(&self) -> std::sync::MutexGuard<'_, Flow> {
+        self.flow.lock().unwrap_or_else(|e| e.into_inner())
+    }
     /// Waits, a while at most, until the monitor the watcher asked for
     /// shows (or can't).
     fn wait_for_monitor(&self) {
@@ -217,10 +232,22 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
         Ok(c) => c,
         Err(e) => return refuse(ch, &e.to_string()),
     };
-    if write_message(&mut ch.writer, &Message::ScreenStart).is_err() {
+    let serial = inner.next_serial.fetch_add(1, Ordering::SeqCst);
+    let (link, audio) = mpsc::sync_channel(1);
+    let ready = if request.adaptive.is_some() {
+        if request.sound.is_some() {
+            inner.state().audio_links.insert((remote, serial), link);
+        }
+        Message::ScreenReady(serial)
+    } else {
+        Message::ScreenStart
+    };
+    let auto = if request.quality == StreamQuality::Max { request.adaptive.unwrap_or_default() } else { Adaptive::Off };
+    let flow = Mutex::new(Flow::new(auto, request.in_flight));
+    if write_message(&mut ch.writer, &ready).is_err() {
+        inner.state().audio_links.remove(&(remote, serial));
         return;
     }
-    let serial = inner.next_serial.fetch_add(1, Ordering::SeqCst);
     inner.state().watchers.push((serial, name));
     inner.changed();
 
@@ -229,6 +256,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
     // still held down is let go of then, when the injector goes.
     let from = Arc::new(FromWatcher {
         keyframe: AtomicBool::new(true),
+        flow,
         sound: AtomicBool::new(request.sound == Some(true)),
         ..Default::default()
     });
@@ -248,7 +276,11 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
             let mut area = None;
             while let Ok(msg) = read_message(&mut reader) {
                 match msg {
-                    Message::Keyframe => from.keyframe.store(true, Ordering::SeqCst),
+                    Message::Keyframe => {
+                        // Avoid using a potentially buffered frame as a reference.
+                        from.no_scroll.store(true, Ordering::SeqCst);
+                        from.keyframe.store(true, Ordering::SeqCst);
+                    }
                     Message::ShowMonitor(i) => {
                         *from.monitor.lock().unwrap_or_else(|e| e.into_inner()) = (Some(usize::from(i)), true);
                     }
@@ -264,7 +296,13 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                         }
                     }
                     Message::Shown => {
-                        from.shown.fetch_add(1, Ordering::SeqCst);
+                        from.flow().ack(Instant::now(), Duration::ZERO, false);
+                    }
+                    Message::FrameDone { decode_us, busy } => {
+                        from.flow().ack(Instant::now(), Duration::from_micros(decode_us.into()), busy);
+                    }
+                    Message::Visible(visible) => {
+                        from.flow().visible(visible, Instant::now());
                     }
                     // Behind whatever is being sent: that delay counts.
                     Message::Ping => {
@@ -272,6 +310,9 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                     }
                     Message::Sound(on) => from.sound.store(on, Ordering::SeqCst),
                     Message::Input(event) => {
+                        if !matches!(event, InputEvent::MouseTo { .. }) {
+                            *from.input_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                        }
                         from.wait_for_monitor();
                         if let InputEvent::MouseTo { x, y } = event {
                             let mut trail = from.pointer.lock().unwrap_or_else(|e| e.into_inner());
@@ -305,13 +346,14 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
         // Only a watcher that knows of sound is offered it.
         if request.sound.is_some() {
             let (inner, screens, out, from) = (inner.clone(), screens.clone(), out.clone(), from.clone());
-            spawn("otherdesk-sound", move || send_sound(&inner, &*screens, &out, &from));
+            spawn("otherdesk-sound", move || send_sound(&inner, &*screens, &out, &from, audio));
         }
         let _ = stream(&*screens, capture, &out, &from, &request);
     }
     from.done.store(true, Ordering::SeqCst);
     out.0.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
 
+    inner.state().audio_links.remove(&(remote, serial));
     inner.state().watchers.retain(|(s, _)| *s != serial);
     inner.changed();
 }
@@ -324,10 +366,15 @@ fn stream(
     request: &Request,
 ) -> crate::Result<()> {
     let (videos, fps) = video_for(request.quality, &request.codecs);
-    let in_flight = u64::from(request.in_flight.clamp(1, MOST_IN_FLIGHT));
-    // Pictures come no closer together than this.
-    let gap = Duration::from_secs(1) / fps;
-    let mut last_encoded = Instant::now() - gap;
+    let mut last_encoded = Instant::now() - Duration::from_secs(1);
+    let mut applied_qp = None;
+    let mut previous: Option<Frame> = None;
+    // After a scroll, sharpen with small lossless strips until all rows
+    // are exact. A new change can interrupt after any strip.
+    let mut exact_rows: Option<usize> = None;
+    // One outstanding input is still an unambiguous reference as long
+    // as we drain its output before submitting another input.
+    let mut pending_reference: Option<bool> = None;
     let mut encoder: Option<(Box<dyn Encoder>, u32, u32)> = None;
     let mut refine = 0;
     // The encoder is sharpening a still picture.
@@ -335,7 +382,6 @@ fn stream(
     let mut told: Option<String> = None;
     let mut last_sent = Instant::now();
     let mut pointer_told = None;
-    let mut sent = 0u64;
     // The picture changed since it was last sent.
     let mut dirty = false;
     let mut trail = Vec::with_capacity(POINTER_TRAIL);
@@ -377,15 +423,19 @@ fn stream(
             out.put(&ScreenUpdate::Monitors { showing, monitors: list })?;
             monitors_told = Some(monitors);
         }
-        let waiting = sent.saturating_sub(from.shown.load(Ordering::SeqCst)) >= in_flight;
+        let (waiting, gap) = {
+            let flow = from.flow();
+            (flow.waiting(Instant::now()), flow.period(fps))
+        };
         let early = gap.saturating_sub(last_encoded.elapsed());
         trail.clear();
         trail.extend(from.pointer.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
         capture.pointer_put_at(&trail);
         let timeout = match (waiting, refine > 0) {
+            _ if pending_reference.is_some() => Duration::from_millis(2),
             (true, _) => Duration::from_millis(2),
             // A change waits for its turn.
-            _ if dirty => early.max(Duration::from_millis(1)),
+            _ if dirty => early.clamp(Duration::from_millis(1), Duration::from_millis(33)),
             (false, true) => Duration::from_millis(33),
             (false, false) => Duration::from_millis(100),
         };
@@ -420,11 +470,13 @@ fn stream(
         }
         if changed {
             dirty = true;
-            refine = REFINE;
+            refine = from.flow().passes();
         }
-        let early = gap.saturating_sub(last_encoded.elapsed());
+        let early = from.flow().period(fps).saturating_sub(last_encoded.elapsed());
+        // An ACK may have arrived during capture. Never hold the flow lock
+        // across capture, encoding, or a blocking write.
         let frame = match capture.frame() {
-            Some(f) if told.is_none() && !waiting && early.is_zero() => f,
+            Some(f) if told.is_none() && early.is_zero() && !from.flow().waiting(Instant::now()) => f,
             _ => {
                 if last_sent.elapsed() > IDLE_EVERY {
                     out.put(&ScreenUpdate::Idle)?;
@@ -433,11 +485,49 @@ fn stream(
                 continue;
             }
         };
+        if let Some(was_key) = pending_reference {
+            let (enc, w, h) = encoder.as_mut().expect("waiting for encoder output");
+            let late = enc.pending()?;
+            if !late.is_empty() {
+                pending_reference = None;
+                from.flow().sent(Instant::now(), late.len(), false, Duration::ZERO);
+                send_video(out, *w, *h, was_key, enc.format(), late)?;
+                last_sent = Instant::now();
+                continue;
+            }
+            // The first hardware keyframe often finishes just after the
+            // encoder's 40 ms collection window. Never wait indefinitely
+            // for a codec which needs more input to make progress.
+            if last_encoded.elapsed() < Duration::from_millis(100) {
+                continue;
+            }
+            pending_reference = None;
+            from.no_scroll.store(true, Ordering::SeqCst);
+            previous = None;
+        }
         let mut key = from.keyframe.swap(false, Ordering::SeqCst);
+        let recent_input = from.input_at.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed());
+        let since_change = if exact_rows.is_some_and(|r| r > 0) { Duration::MAX } else { last_encoded.elapsed() };
+        let quiet = recent_input.unwrap_or(Duration::MAX).min(since_change);
+        let mut qp = from.flow().motion_qp();
         let still = if dirty {
             dirty = false;
             false
-        } else if !key && refine > 0 {
+        } else if !key && refine > 0 && from.flow().can_refine(quiet) {
+            if let Some(row) = exact_rows
+                && let Some((packet, next)) = scroll::refine(frame, row)
+            {
+                last_encoded = Instant::now();
+                from.flow().sent(last_encoded, packet.len(), false, Duration::ZERO);
+                out.put(&ScreenUpdate::Scroll(packet))?;
+                exact_rows = Some(next);
+                if next >= frame.height as usize {
+                    refine = 0;
+                }
+                last_sent = Instant::now();
+                continue;
+            }
+            qp = from.flow().refine_qp(refine);
             refine -= 1;
             true
         } else if !key {
@@ -450,8 +540,8 @@ fn stream(
             if let Some((e, w, h)) = &encoder
                 && !late.is_empty()
             {
+                from.flow().sent(Instant::now(), late.len(), false, Duration::ZERO);
                 send_video(out, *w, *h, false, e.format(), late)?;
-                sent += 1;
                 last_sent = Instant::now();
             } else if last_sent.elapsed() > IDLE_EVERY {
                 out.put(&ScreenUpdate::Idle)?;
@@ -466,18 +556,67 @@ fn stream(
         if encoder.as_ref().is_none_or(|(_, ew, eh)| (*ew, *eh) != (w, h)) {
             encoder = Some((make_encoder(screens, w, h, &videos)?, w, h));
             sharpening = false;
+            applied_qp = None;
             key = true;
         }
         let (enc, _, _) = encoder.as_mut().expect("just made");
         if still != sharpening {
             enc.sharpen(still);
+            applied_qp = None;
             sharpening = still;
         }
+        // A requested keyframe of a still desktop keeps the sharp setting.
+        if key && still && qp.is_some() {
+            qp = Some(4);
+        }
+        if let Some(qp) = qp
+            && applied_qp != Some(qp)
+        {
+            enc.set_qp(qp);
+            applied_qp = Some(qp);
+        }
         last_encoded = Instant::now();
+        // Only a native-size frame with a known video reference works.
+        // A buffering codec (or a receiver that lost sync) stays on video.
+        let use_scroll = qp.is_some()
+            && enc.format().codec == VideoCodec::H264
+            && (frame.width, frame.height) == (w, h)
+            && scroll::supported(frame)
+            && !from.no_scroll.load(Ordering::SeqCst);
+        if use_scroll
+            && !key
+            && !still
+            && let Some(old) = &mut previous
+            && let Some((packet, moved)) = scroll::encode(old, frame, exact_rows.is_some())
+        {
+            if exact_rows == Some(frame.height as usize) {
+                refine = 0;
+            } else if moved {
+                exact_rows = Some(0);
+            }
+            old.bgra.copy_from_slice(&frame.bgra);
+            from.flow().sent(Instant::now(), packet.len(), true, last_encoded.elapsed());
+            out.put(&ScreenUpdate::Scroll(packet))?;
+            last_sent = Instant::now();
+            continue;
+        }
+        exact_rows = None;
         let data = enc.encode(frame, key)?;
+        if data.is_empty() && use_scroll {
+            pending_reference = Some(key);
+        }
+        if !use_scroll {
+            previous = None;
+        } else if let Some(old) = &mut previous
+            && (old.width, old.height) == (frame.width, frame.height)
+        {
+            old.bgra.copy_from_slice(&frame.bgra);
+        } else {
+            previous = Some(frame.clone());
+        }
         if !data.is_empty() {
+            from.flow().sent(Instant::now(), data.len(), !key && !still, last_encoded.elapsed());
             send_video(out, w, h, key, enc.format(), data)?;
-            sent += 1;
             last_sent = Instant::now();
         }
     }
@@ -552,13 +691,17 @@ fn encode_thumbnail(frame: &Frame) -> Option<Vec<u8>> {
 /// A thumbnail sent by [`encode_thumbnail`], no bigger than any asked for.
 fn decode_thumbnail(bytes: &[u8]) -> Option<Frame> {
     let most = THUMBNAIL_MOST.0 as usize * THUMBNAIL_MOST.1 as usize * 4;
+    decode_png(bytes, THUMBNAIL_MOST, most)
+}
+
+fn decode_png(bytes: &[u8], limit: (u32, u32), most: usize) -> Option<Frame> {
     let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), png::Limits { bytes: most });
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width, info.height);
-    if w > THUMBNAIL_MOST.0 || h > THUMBNAIL_MOST.1 {
+    if w > limit.0 || h > limit.1 {
         return None;
     }
     let pixels = &buf[..info.buffer_size()];
@@ -600,7 +743,14 @@ fn send_video(
 /// Sends this computer's sound while the watcher wants it and this
 /// computer shares it, telling the watcher whether it does, until the
 /// stream ends. Captured only while sent.
-fn send_sound(inner: &Inner, screens: &dyn Screens, out: &ToWatcher, from: &FromWatcher) {
+fn send_sound(
+    inner: &Inner,
+    screens: &dyn Screens,
+    out: &ToWatcher,
+    from: &FromWatcher,
+    link: mpsc::Receiver<SecureWriter>,
+) {
+    let mut dedicated = None;
     let mut told = None;
     let mut checked: Option<Instant> = None;
     let mut shared = false;
@@ -665,7 +815,18 @@ fn send_sound(inner: &Inner, screens: &dyn Screens, out: &ToWatcher, from: &From
                 },
             };
             let Ok(packet) = enc.encode(&frame) else { continue };
-            if out.put(&ScreenUpdate::Audio(packet)).is_err() {
+            let update = ScreenUpdate::Audio(packet);
+            if let Ok(writer) = link.try_recv() {
+                dedicated = Some(writer);
+            }
+            if let Some(writer) = &mut dedicated {
+                if write_update(writer, &update).is_ok() {
+                    continue;
+                }
+                writer.shutdown();
+                dedicated = None;
+            }
+            if out.put(&update).is_err() {
                 return;
             }
         }
@@ -715,14 +876,18 @@ fn watch(
             return Ok(());
         }
         match open_stream(inner, peer, name, viewer, closer, (route, target, timeout), hearing) {
-            Ok(ch) => {
-                opened = Some(ch);
+            Ok((ch, serial)) => {
+                opened = Some((ch, serial, route, target));
                 break;
             }
             Err(e) => why = e,
         }
     }
-    let mut ch = opened.ok_or(why)?;
+    let (mut ch, serial, route, target) = opened.ok_or(why)?;
+    let enhanced = serial.is_some();
+    let mut audio_session = serial;
+    let mut allow_scroll = enhanced && inner.settings().stream.adaptive != Adaptive::Off;
+    let mut previous: Option<Frame> = None;
     let text = |e: &dyn std::fmt::Display| e.to_string();
     ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT)).map_err(|e| text(&e))?;
     // Made for the format the pictures come in.
@@ -754,6 +919,10 @@ fn watch(
         let _ = peek.send(Message::Thumbnails(size));
     })));
     hearing.asking().1 = Some(out.clone());
+    hearing.enhanced.store(enhanced, Ordering::SeqCst);
+    if enhanced {
+        let _ = out.send(Message::Visible(hearing.visible.load(Ordering::SeqCst)));
+    }
     let (choice, home) = (hearing.clone(), Arc::downgrade(inner));
     viewer.set_sound(Some(Arc::new(move |on| {
         // Kept for the next time, and for every computer's screen.
@@ -797,42 +966,77 @@ fn watch(
     // shows of it, and what plays it here, made when first heard.
     let mut shared = false;
     let mut sound_shown = None;
-    let mut speakers: Option<(Box<dyn SoundPlayer>, SoundDecoder)> = None;
-    let mut no_speakers = false;
+    let playback = audio::Playback::default();
     let mut showing = false;
     while !stopping.load(Ordering::SeqCst) {
         if meter.ping_due(Instant::now()) {
             let _ = out.send(Message::Ping);
         }
         let update = read_update(&mut ch.reader).map_err(|e| text(&e))?;
+        meter.arrived(playback.take_bytes());
         meter.arrived(match &update {
             ScreenUpdate::Video { data, .. } => data.len(),
-            ScreenUpdate::Audio(packet) => packet.len(),
+            ScreenUpdate::Audio(packet) | ScreenUpdate::Scroll(packet) => packet.len(),
             ScreenUpdate::Thumbnail { png, .. } => png.len(),
             _ => 0,
         });
         match update {
-            ScreenUpdate::Video { width, height, format, data, .. } => {
-                if decoder.as_ref().is_none_or(|(_, f)| *f != format) {
-                    decoder = Some((screens.decoder(format).map_err(|e| text(&e))?, format));
+            ScreenUpdate::Video { .. } | ScreenUpdate::Scroll(_) => {
+                let arrived = Instant::now();
+                meter.received_picture();
+                let decoded = match update {
+                    ScreenUpdate::Video { width, height, format, data, .. } => {
+                        if decoder.as_ref().is_none_or(|(_, f)| *f != format) {
+                            decoder = Some((screens.decoder(format).map_err(|e| text(&e))?, format));
+                        }
+                        let (dec, _) = decoder.as_mut().expect("just made");
+                        dec.decode(&data, u32::from(width), u32::from(height))
+                    }
+                    ScreenUpdate::Scroll(packet) => previous
+                        .as_ref()
+                        .and_then(|old| scroll::apply(old, &packet))
+                        .map(Some)
+                        .ok_or(PlatformError::Unsupported),
+                    _ => unreachable!(),
+                };
+                // A decoder that buffers output has no unambiguous base for
+                // a copy. Recover with an ordinary keyframe if a copy arrives.
+                if !matches!(decoded, Ok(Some(_))) {
+                    allow_scroll = false;
                 }
-                let (dec, _) = decoder.as_mut().expect("just made");
-                let decoded = dec.decode(&data, u32::from(width), u32::from(height));
-                let _ = out.send(Message::Shown);
+                if allow_scroll
+                    && decoder.as_ref().is_some_and(|(_, f)| f.codec == VideoCodec::H264)
+                    && let Ok(Some(frame)) = &decoded
+                    && scroll::supported(frame)
+                {
+                    if let Some(old) = &mut previous
+                        && (old.width, old.height) == (frame.width, frame.height)
+                    {
+                        old.bgra.copy_from_slice(&frame.bgra);
+                    } else {
+                        previous = Some(frame.clone());
+                    }
+                } else {
+                    previous = None;
+                }
+                let _ = out.send(if enhanced {
+                    Message::FrameDone {
+                        decode_us: arrived.elapsed().as_micros().min(u32::MAX.into()) as u32,
+                        busy: meter.display_busy(),
+                    }
+                } else {
+                    Message::Shown
+                });
                 match decoded {
                     Ok(Some(frame)) => {
-                        meter.shown(width, height, format.codec);
                         if !showing {
                             viewer.status("");
                             showing = true;
                         }
-                        // A picture smaller than this screen is made to
-                        // fit here, sharper than the window would.
-                        let frame = match viewer.screen_size() {
-                            Some(screen) => enlarge_to_fit(frame, screen),
-                            None => frame,
-                        };
-                        viewer.show(frame);
+                        let format = decoder.as_ref().expect("decoded picture").1;
+                        let presented =
+                            meter.presenting(frame.width as u16, frame.height as u16, format.codec, arrived);
+                        viewer.present(frame, presented);
                     }
                     Ok(None) => {}
                     Err(_) => {
@@ -861,25 +1065,8 @@ fn watch(
                 hearing.understood.store(true, Ordering::SeqCst);
                 hearing.ask();
             }
-            ScreenUpdate::Audio(packet) if shared && hearing.on() && !no_speakers => {
-                if speakers.is_none() {
-                    match screens
-                        .speakers()
-                        .map_err(|e| e.to_string())
-                        .and_then(|player| Ok((player, SoundDecoder::new().map_err(|e| e.to_string())?)))
-                    {
-                        Ok(made) => speakers = Some(made),
-                        Err(e) => {
-                            eprintln!("otherdesk: can't play {name}'s sound: {e}");
-                            no_speakers = true;
-                        }
-                    }
-                }
-                if let Some((player, decoder)) = &mut speakers
-                    && let Ok(samples) = decoder.decode(&packet)
-                {
-                    player.play(samples);
-                }
+            ScreenUpdate::Audio(packet) if shared && hearing.on() => {
+                playback.inline(&*screens, &packet);
             }
             // Sent before the other computer heard it should stop.
             ScreenUpdate::Audio(_) => {}
@@ -903,9 +1090,12 @@ fn watch(
             viewer.sound(show);
             sound_shown = show;
         }
-        // Silent at once, and the speakers let go of.
-        if !(shared && hearing.on()) {
-            speakers = None;
+        playback.set_shared(shared, hearing.on());
+        if shared
+            && hearing.on()
+            && let Some(serial) = audio_session.take()
+        {
+            playback.connect(inner, peer, route, target, serial, hearing);
         }
     }
     Ok(())
@@ -939,6 +1129,7 @@ struct Hearing {
     /// The other computer offers sound, so it may be asked for it (one on
     /// an older version knows nothing of it, and must not be).
     understood: AtomicBool,
+    enhanced: AtomicBool,
     /// What it was last asked for, and the way to ask it while streaming.
     asked: Mutex<(bool, Option<mpsc::Sender<Message>>)>,
 }
@@ -990,7 +1181,7 @@ fn open_stream(
     closer: &Mutex<Option<TcpStream>>,
     to: (Route, Target, Duration),
     hearing: &Hearing,
-) -> std::result::Result<Channel, String> {
+) -> std::result::Result<(Channel, Option<u64>), String> {
     let screens = inner.screens.clone().ok_or("this computer can't show screens")?;
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let (route, target, timeout) = to;
@@ -1019,6 +1210,7 @@ fn open_stream(
         match_screen: wanted.match_resolution,
         sound: Some(hearing.on()),
         places: true,
+        adaptive: Some(wanted.adaptive),
     };
     hearing.asking().0 = hearing.on();
     write_message(&mut ch.writer, &watch).map_err(|e| text(&e))?;
@@ -1027,12 +1219,13 @@ fn open_stream(
         Message::Hello { .. } => return Err(format!("{name} runs an incompatible Otherdesk")),
         _ => return Err(format!("{name} answered something unexpected")),
     }
-    match read_message(&mut ch.reader).map_err(|e| text(&e))? {
-        Message::ScreenStart => {}
+    let serial = match read_message(&mut ch.reader).map_err(|e| text(&e))? {
+        Message::ScreenStart => None,
+        Message::ScreenReady(id) => Some(id),
         Message::ScreenError(e) => return Err(e),
         _ => return Err(format!("{name} answered something unexpected")),
-    }
-    Ok(ch)
+    };
+    Ok((ch, serial))
 }
 
 /// A desktop tied to a computer: its window, and the stream into it.
@@ -1191,7 +1384,12 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
             }
             // Heard only while it shows, as the setting says now.
             if let Some(s) = &view.stream {
-                s.hearing.visible.store(visible, Ordering::SeqCst);
+                if s.hearing.visible.swap(visible, Ordering::SeqCst) != visible
+                    && s.hearing.enhanced.load(Ordering::SeqCst)
+                    && let Some(out) = &s.hearing.asking().1
+                {
+                    let _ = out.send(Message::Visible(visible));
+                }
                 s.hearing.wanted.store(stream_settings.sound, Ordering::SeqCst);
                 s.hearing.ask();
             }
@@ -1480,6 +1678,7 @@ mod tests {
         screens_b.set_screen(Frame::filled(64, 32, [255, 0, 0, 255]));
         let saver = StreamSettings {
             quality: StreamQuality::Saver,
+            adaptive: Adaptive::Off,
             in_flight: 1,
             codec: None,
             match_resolution: false,
@@ -1630,6 +1829,83 @@ mod tests {
     }
 
     #[test]
+    fn feedback_stream_keeps_audio_independent_and_recovers_from_lost_references() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let screens = MemoryScreens::new();
+        let mut frame = Frame::new(512, 256);
+        for (i, row) in frame.bgra.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
+            row.fill(i as u8);
+        }
+        screens.set_screen(frame.clone());
+        let a = node_with_screens(ha.path(), "desk-a", &screens, &MemoryDesktops::new(&["Main"]));
+        let b = crate::node::tests::node(hb.path(), "desk-b");
+        pair(&a, &b);
+        let dial = || {
+            let tcp = TcpStream::connect(crate::node::tests::addr(&a)).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut ch = secure::connect(tcp, &b.0.me).unwrap();
+            assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { trusted: true, .. }));
+            ch
+        };
+        let mut ch = dial();
+        write_message(
+            &mut ch.writer,
+            &Message::Watch {
+                width: 512,
+                height: 256,
+                quality: StreamQuality::Max,
+                in_flight: 1,
+                codecs: vec![VideoCodec::H264],
+                match_screen: false,
+                sound: Some(true),
+                places: false,
+                adaptive: Some(Adaptive::Detail),
+            },
+        )
+        .unwrap();
+        let Message::ScreenReady(serial) = read_message(&mut ch.reader).unwrap() else { panic!("no feedback") };
+        write_message(&mut ch.writer, &Message::Visible(true)).unwrap();
+        let mut audio = dial();
+        write_message(&mut audio.writer, &Message::Listen(serial)).unwrap();
+        wait_for("a separate sound channel", || a.0.state().audio_links.is_empty() && screens.capturing_sound());
+        let until = |ch: &mut Channel, wanted: fn(&ScreenUpdate) -> bool| {
+            let start = Instant::now();
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(4), "expected stream packet");
+                let u = read_update(&mut ch.reader).unwrap();
+                if wanted(&u) {
+                    break u;
+                }
+            }
+        };
+        until(&mut ch, |u| matches!(u, ScreenUpdate::Video { .. }));
+        // Hold the only video credit. Sound still plays and returns to
+        // the screen channel if its own socket is closed.
+        screens.play_sound(&tone());
+        assert!(matches!(read_update(&mut audio.reader).unwrap(), ScreenUpdate::Audio(_)));
+        audio.writer.shutdown();
+        drop(audio);
+        std::thread::sleep(Duration::from_millis(60));
+        screens.play_sound(&tone());
+        until(&mut ch, |u| matches!(u, ScreenUpdate::Audio(_)));
+        let mut next = frame.clone();
+        next.bgra.rotate_left(512 * 4 * 5);
+        screens.set_screen(next.clone());
+        std::thread::sleep(Duration::from_millis(30));
+        let credit = Message::FrameDone { decode_us: 500, busy: false };
+        write_message(&mut ch.writer, &credit).unwrap();
+        let picture = |u: &ScreenUpdate| matches!(u, ScreenUpdate::Video { .. } | ScreenUpdate::Scroll(_));
+        let ScreenUpdate::Scroll(data) = until(&mut ch, picture) else { panic!("expected a scroll") };
+        assert!(scroll::apply(&frame, &data).unwrap() == next);
+        write_message(&mut ch.writer, &credit).unwrap();
+        let ScreenUpdate::Scroll(strip) = until(&mut ch, picture) else { panic!("expected a refinement") };
+        assert!(strip.len() <= 48 * 1024);
+        write_message(&mut ch.writer, &Message::Keyframe).unwrap();
+        write_message(&mut ch.writer, &credit).unwrap();
+        assert!(matches!(until(&mut ch, picture), ScreenUpdate::Video { keyframe: true, .. }));
+    }
+
+    #[test]
     fn a_watcher_on_an_older_version_is_sent_no_sound() {
         let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let screens = MemoryScreens::new();
@@ -1648,6 +1924,7 @@ mod tests {
             match_screen: false,
             sound: None,
             places: false,
+            adaptive: None,
         };
         write_message(&mut ch.writer, &watch).unwrap();
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
@@ -1684,6 +1961,7 @@ mod tests {
             match_screen: true,
             sound: None,
             places: false,
+            adaptive: None,
         };
         write_message(&mut ch.writer, &watch).unwrap();
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use otherdesk_proto::{StreamQuality, VideoCodec};
+use otherdesk_proto::{Adaptive, StreamQuality, VideoCodec};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -44,6 +44,10 @@ pub struct Settings {
 #[serde(default)]
 pub struct StreamSettings {
     pub quality: StreamQuality,
+    /// Automatic is Best with live feedback. Preserve existing manual
+    /// selections when reading settings written before this option.
+    #[serde(default)]
+    pub adaptive: Adaptive,
     /// Pictures on their way at once (1 to 3): 1 shows each picture
     /// soonest, more keep motion smoother on a slow network or decoder.
     pub in_flight: u8,
@@ -70,7 +74,14 @@ impl StreamSettings {
 
 impl Default for StreamSettings {
     fn default() -> Self {
-        StreamSettings { quality: StreamQuality::Max, in_flight: 2, codec: None, match_resolution: true, sound: true }
+        StreamSettings {
+            quality: StreamQuality::Max,
+            adaptive: Adaptive::Detail,
+            in_flight: 2,
+            codec: None,
+            match_resolution: true,
+            sound: true,
+        }
     }
 }
 
@@ -142,6 +153,7 @@ mod tests {
             desktops: [("{D1}".to_owned(), "ab".repeat(32))].into(),
             stream: StreamSettings {
                 quality: StreamQuality::Saver,
+                adaptive: Adaptive::Off,
                 in_flight: 1,
                 codec: Some(VideoCodec::Av1),
                 match_resolution: false,
@@ -154,6 +166,14 @@ mod tests {
         // A file from an older version, without the newer settings.
         std::fs::write(home.path().join("settings.json"), "{}").unwrap();
         assert_eq!(Settings::load(home.path()).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn existing_stream_choices_stay_manual() {
+        let old: StreamSettings = serde_json::from_str(r#"{"quality":"Max","in_flight":1}"#).unwrap();
+        assert_eq!(old.adaptive, Adaptive::Off);
+        assert_eq!(old.in_flight, 1);
+        assert_eq!(StreamSettings::default().adaptive, Adaptive::Detail);
     }
 
     #[test]

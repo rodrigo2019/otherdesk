@@ -116,8 +116,9 @@ Windows 11 23H2 and 24H2 and later. On other versions, make a desktop with
 `Ctrl+Win+D`, name it in Task View (`Win+Tab`), and pick which computer it
 shows in the same section. From then on that desktop holds a
 full-screen window with the other computer's screen, live; it streams while
-the desktop shows and for 30 seconds after you switch away, so switching back
-is instant. The video is made by the graphics card when it can, and
+the desktop shows and for 30 seconds after you switch away. With two updated
+computers, a hidden desktop sends at most two pictures a second and pauses
+still-picture refinements. The video is made by the graphics card when it can, and
 travels over the same encrypted connections as everything else. A screen
 bigger than the one showing it is sent at that screen's size (a 2880×1800
 notebook as 1728×1080 on a Full HD screen), since more pixels only add
@@ -183,7 +184,12 @@ here** under streaming quality and `otherdesk hear on|off`. Sound stops while
 another desktop shows, and nothing is captured while nobody listens. **Let
 them hear this computer's sound** under screen sharing (`otherdesk sound
 on|off`) keeps a computer's sound to itself. It plays one way only, from the
-computer shown to the one watching it; there's no microphone.
+computer shown to the one watching it. There's no microphone.
+
+When both computers support it, sound travels over a separate encrypted
+connection tied to the same paired computer and screen session. This lets
+sound continue while a large picture is in transit. If the connection
+can't open or a write fails, sound travels with the pictures again.
 
 ### Locked, signing in, UAC prompts: the service
 
@@ -244,10 +250,30 @@ asked, and a change takes effect at once.
 
 | Quality | For | Pictures a second | While text scrolls | When the screen stops |
 |---|---|---|---|---|
-| **Best (LAN)** (default) | a wired local network | 60 | about 50 Mbit/s | the same as the screen to the eye |
+| **Auto** (new installations) | connections that change | up to 60 | depends on the scene and connection | Best detail or exact pixels after a supported scroll |
+| **Best (LAN)** | a wired local network | 60 | about 50 Mbit/s | the same as the screen to the eye |
 | **Balanced** | Wi-Fi | 60 | about 20 Mbit/s | the same as the screen to the eye |
 | **Data saver** | a VPN or the internet | 30 | a few Mbit/s | sharp text, after a moment |
 | **Lossless** | a wired gigabit network | 60 | about 280 Mbit/s | exactly the screen, always |
+
+**Auto** starts with the same resolution, color and compression settings
+as Best. It limits queued data and adjusts the frame rate based on the time
+pictures take to arrive, decode and reach the window. A slower connection
+can still reduce smoothness. Enable **Prefer smoother motion** to also allow
+more compression during movement. Leave it off to prioritize fine text.
+Previous quality selections are preserved. Choose Auto on the computer
+you watch from. Older hosts treat it as Best.
+
+When scrolling vertically at native resolution with H.264, Auto can reuse
+unchanged areas and send only the newly exposed pixels and edits. It checks
+each span before reusing it. After such a scroll, small strips restore
+the exact picture while the screen stays still. A new change takes priority.
+Resized streams, buffered codecs and complex motion use regular video.
+
+Connection details show received packets, decoded pictures, skipped
+pictures and the presented frame rate. Local p95 covers decoding through the
+presentation call for 95% of presented pictures in the measurement window.
+Network travel, physical monitor refresh and input latency are excluded.
 
 **Lossless** sends no video at all: the screen is cut into 64×64 squares,
 only the squares that changed are sent, every pixel exactly, compressed
@@ -266,20 +292,18 @@ What makes it sharp:
   the color of the rest. Any H.264, HEVC or AV1 encoder and decoder can make
   and show them; where the graphics card can't run two encoders at once,
   the stream falls back to 4:2:0.
-- **A fixed quantizer instead of a fixed bitrate.** Each preset keeps detail
-  at one level however much it costs, rather than blurring whatever doesn't
-  fit a budget.
-- **Still pictures refined.** When the screen stops changing, three more
-  pictures go at a much finer quantizer, so text left on screen ends up as
-  sharp as the original.
+- **Consistent detail.** Manual video presets and Auto use a fixed motion
+  quantizer unless you enable **Prefer smoother motion** in Auto.
+- **Still pictures refined.** Regular video uses three final passes at a
+  finer quantizer. Auto waits for a quiet interval and an empty video queue
+  before refining.
 - **Shrinking by area.** A screen sent smaller is resampled with each
   pixel's exact coverage (BT.709 color throughout) instead of averaging
   whole blocks of pixels.
 - **Enlarging sharply.** A screen smaller than the one showing it (a Full
   HD desktop on a 2880×1800 notebook) is made bigger by Otherdesk with a
-  Catmull-Rom filter, to exactly the size it shows at, instead of being
-  left to Windows' bilinear stretch, which blurs text. It can't add detail
-  the smaller screen doesn't have: text there is drawn with fewer pixels.
+  Catmull-Rom filter at the size it shows at. On Windows the viewer uses
+  Direct3D 11 for this step and falls back to the CPU if needed.
 - **The other computer's resolution matched to this screen.** While its
   screen shows here, the other computer switches its monitor to a display
   mode of its own with this screen's shape (16:9, 16:10…), or the nearest
@@ -318,7 +342,8 @@ network or decoder lags, **Smoothest** lets two wait. **Codec** (CLI:
 `codec auto|h264|hevc|av1`) is H.264 unless you pick another: HEVC needs
 less data but Microsoft's decoder holds each picture back by one, AV1 needs
 the least but encodes slower; a codec either computer lacks falls back to
-H.264. CLI: `quality best|balanced|saver|lossless`.
+H.264. Use `quality auto|motion|best|balanced|saver|lossless` in the CLI.
+`motion` selects Auto with **Prefer smoother motion** on.
 
 The two computers must run the same protocol version of Otherdesk (protocol 15).
 
@@ -370,7 +395,7 @@ nothing is copied ahead of time.
 - [x] Pick which of the other computer's monitors to see
 - [x] Drag things from one of the other computer's monitors to another
 - [x] The other computer's files in Explorer, next to This PC, its drives as disks (Windows, with WinFsp)
-- [ ] Adapt video quality to the network
+- [x] Adapt video quality to the network
 - [x] The lock and sign-in screens, UAC prompts and Ctrl+Alt+Del, with a Windows service
 - [x] Wake a paired computer over the network (Wake-on-LAN)
 - [x] The other computer's sound, while its screen shows

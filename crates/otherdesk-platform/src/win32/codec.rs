@@ -610,6 +610,16 @@ impl Encoder for MfVideoEncoder {
         }
     }
 
+    fn set_qp(&mut self, qp: u8) {
+        let rate = self.options.rate;
+        if matches!(rate, Rate::Quality { .. }) {
+            self.main.quantizer(rate, qp);
+            if let Some(aux) = &mut self.aux {
+                aux.quantizer(rate, qp);
+            }
+        }
+    }
+
     fn format(&self) -> VideoFormat {
         self.options.format
     }

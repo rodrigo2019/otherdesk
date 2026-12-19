@@ -15,6 +15,8 @@
 
 #![allow(unsafe_code)]
 
+mod scale;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -99,10 +101,15 @@ const LANDING: Duration = Duration::from_millis(150);
 const FRAME_CLASS: PCWSTR = w!("OtherdeskViewer");
 const PICTURE_CLASS: PCWSTR = w!("OtherdeskViewerPicture");
 
+struct PendingFrame {
+    image: Frame,
+    done: Box<dyn FnOnce(bool) + Send>,
+}
+
 /// What other threads hand the window.
 #[derive(Default)]
 struct Slot {
-    frame: Option<Frame>,
+    frame: Option<PendingFrame>,
     status: Option<String>,
     input: Option<InputSink>,
     /// The shortcuts the other computer can do, offered while it takes
@@ -180,9 +187,14 @@ impl WindowViewer {
 
 impl Viewer for WindowViewer {
     fn show(&self, frame: Frame) {
-        let first = self.slot().frame.replace(frame).is_none();
-        // One message wakes the window for however many pictures arrived.
-        if first {
+        self.present(frame, Box::new(|_| {}));
+    }
+
+    fn present(&self, frame: Frame, done: Box<dyn FnOnce(bool) + Send>) {
+        let replaced = self.slot().frame.replace(PendingFrame { image: frame, done });
+        if let Some(old) = replaced {
+            (old.done)(false);
+        } else {
             self.post(WM_UPDATE);
         }
     }
@@ -299,6 +311,8 @@ struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap: Option<(IDXGISwapChain1, u32, u32)>,
+    scaler: Option<scale::Scaler>,
+    software_scale: bool,
 }
 
 thread_local! {
@@ -1284,10 +1298,16 @@ impl Window {
                 let _ = InvalidateRect(Some(self.hwnd), None, true);
             }
         }
-        if let Some(frame) = frame
-            && self.status.is_empty()
-            && let Err(e) = self.draw(&frame)
-        {
+        let Some(frame) = frame else {
+            return;
+        };
+        if !self.status.is_empty() {
+            (frame.done)(false);
+            return;
+        }
+        let result = self.draw(&frame.image);
+        (frame.done)(result.is_ok());
+        if let Err(e) = result {
             self.status = format!("Can't show the picture: {e}");
             // SAFETY: our own windows.
             unsafe {
@@ -1298,7 +1318,9 @@ impl Window {
     }
 
     fn draw(&mut self, frame: &Frame) -> windows::core::Result<()> {
-        let (width, height) = (frame.width, frame.height);
+        let r = main_screen();
+        let screen = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+        let (width, height) = crate::screen::enlarged_size(frame, screen);
         if self.gpu.is_none() {
             self.gpu = Some(Gpu::new()?);
         }
@@ -1320,7 +1342,26 @@ impl Window {
                 }
             };
             let back: ID3D11Texture2D = swap.GetBuffer(0)?;
-            gpu.context.UpdateSubresource(&back, 0, None, frame.bgra.as_ptr().cast(), width * 4, 0);
+            let size = (width, height);
+            let enlarge = size != (frame.width, frame.height);
+            if enlarge
+                && !gpu.software_scale
+                && let Err(e) = gpu.upscale(frame, &back, size)
+            {
+                eprintln!("otherdesk: GPU enlargement unavailable, using CPU: {e}");
+                gpu.software_scale = true;
+                gpu.scaler = None;
+            }
+            if !enlarge || gpu.software_scale {
+                let scaled;
+                let picture = if enlarge {
+                    scaled = crate::screen::resize(frame, width, height);
+                    &scaled
+                } else {
+                    frame
+                };
+                gpu.context.UpdateSubresource(&back, 0, None, picture.bgra.as_ptr().cast(), width * 4, 0);
+            }
             swap.Present(0, DXGI_PRESENT(0)).ok()?;
         }
         if self.size != Some((width, height)) {
@@ -1408,7 +1449,16 @@ impl Gpu {
             device: device.expect("D3D11CreateDevice succeeded"),
             context: context.expect("D3D11CreateDevice succeeded"),
             swap: None,
+            scaler: None,
+            software_scale: false,
         })
+    }
+
+    fn upscale(&mut self, frame: &Frame, target: &ID3D11Texture2D, size: (u32, u32)) -> windows::core::Result<()> {
+        if self.scaler.is_none() {
+            self.scaler = Some(scale::Scaler::new(&self.device)?);
+        }
+        self.scaler.as_mut().unwrap().draw(&self.device, &self.context, frame, target, size)
     }
 
     /// A swap chain the size of the picture; the window it draws in is

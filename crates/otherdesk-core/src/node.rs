@@ -395,6 +395,7 @@ pub(crate) struct State {
     last_clip: Option<ClipboardActivity>,
     /// Computers watching this one's screen: (connection serial, name).
     pub(crate) watchers: Vec<(u64, String)>,
+    pub(crate) audio_links: HashMap<(DeviceId, u64), std::sync::mpsc::SyncSender<SecureWriter>>,
     /// This computer's virtual desktops, as last seen.
     pub(crate) desktops: Vec<DesktopView>,
     /// Paired computers' drives shown here.
@@ -509,6 +510,7 @@ impl Node {
                 waking: HashMap::new(),
                 last_clip: None,
                 watchers: Vec::new(),
+                audio_links: HashMap::new(),
                 desktops: Vec::new(),
                 mounts: HashMap::new(),
                 browsers: Vec::new(),
@@ -1505,7 +1507,7 @@ fn run_connection(
     write_message(&mut ch.writer, &hello(inner, trusted_here))?;
     let (name, trusted_there, port) = match read_message(&mut ch.reader)? {
         // The screen host only shows the screen, and updates Otherdesk.
-        msg if inner.screen_host && !matches!(msg, Message::Watch { .. } | Message::Update) => {
+        msg if inner.screen_host && !matches!(msg, Message::Watch { .. } | Message::Listen(_) | Message::Update) => {
             return Err(Error::Protocol);
         }
         Message::Hello { version, name, trusted, port, app } => {
@@ -1526,8 +1528,17 @@ fn run_connection(
             serve_file(inner, remote, ch, offer, index, offset);
             return Ok(());
         }
+        // Only the authenticated peer that owns the live Watch may attach.
+        Message::Listen(serial) if !dialed && trusted_here && inner.settings().share_screen => {
+            ch.reader.tcp().set_write_timeout(Some(Duration::from_millis(500)))?;
+            let link = inner.state().audio_links.remove(&(remote, serial)).ok_or(Error::Protocol)?;
+            link.try_send(ch.writer).map_err(|_| Error::Protocol)?;
+            return Ok(());
+        }
         // A paired computer showing our screen.
-        Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound, places } if !dialed => {
+        Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound, places, adaptive }
+            if !dialed =>
+        {
             let request = crate::screen::Request {
                 most: (u32::from(width), u32::from(height)),
                 quality,
@@ -1536,6 +1547,7 @@ fn run_connection(
                 match_screen,
                 sound,
                 places,
+                adaptive,
             };
             crate::screen::serve(inner, remote, ch, request);
             return Ok(());
@@ -1757,6 +1769,10 @@ fn read_loop(
             | Message::FileError(_)
             | Message::Watch { .. }
             | Message::ScreenStart
+            | Message::ScreenReady(_)
+            | Message::Listen(_)
+            | Message::Visible(_)
+            | Message::FrameDone { .. }
             | Message::ScreenError(_)
             | Message::Keyframe
             | Message::Shown

@@ -15,6 +15,7 @@ mod input;
 mod lossless;
 mod net;
 mod screen;
+pub mod scroll;
 pub mod service;
 mod sound;
 #[cfg(windows)]

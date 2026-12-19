@@ -11,9 +11,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
-    Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Link, Node, NodeConfig, RemoteUpdate, Settings,
-    Status, StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake, computer_name, default_home, human_bytes,
-    service, system_screens, wake_paired,
+    Adaptive, Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Link, Node, NodeConfig, RemoteUpdate,
+    Settings, Status, StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake, computer_name, default_home,
+    human_bytes, service, system_screens, wake_paired,
 };
 
 #[derive(Parser)]
@@ -107,7 +107,7 @@ commands:
   wake N             wake computer N up (Wake-on-LAN)
   update N           have computer N update to the newest Otherdesk, even one on
                      another version that can't connect
-  quality Q          how other screens stream here: best (wired LAN), balanced, saver or lossless
+  quality Q          how other screens stream here: auto, motion, best, balanced, saver or lossless
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
   resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
@@ -368,6 +368,8 @@ fn settings(node: &Node) {
     println!("drives: {}", if s.share_drives { "paired computers may open them" } else { "not shared" });
     println!("sound: {}", if s.share_sound { "heard with the screen" } else { "not shared" });
     let quality = match s.stream.quality {
+        StreamQuality::Max if s.stream.adaptive == Adaptive::Detail => "auto",
+        StreamQuality::Max if s.stream.adaptive == Adaptive::Motion => "motion",
         StreamQuality::Max => "best",
         StreamQuality::Balanced => "balanced",
         StreamQuality::Saver => "saver",
@@ -400,7 +402,7 @@ fn settings(node: &Node) {
 /// changed.
 fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result<StreamSettings> {
     match (what, value) {
-        ("quality", "best" | "max" | "lan") => stream.quality = StreamQuality::Max,
+        ("quality", "auto" | "motion" | "best" | "max" | "lan") => stream.quality = StreamQuality::Max,
         ("quality", "balanced") => stream.quality = StreamQuality::Balanced,
         ("quality", "saver") => stream.quality = StreamQuality::Saver,
         ("quality", "lossless") => stream.quality = StreamQuality::Lossless,
@@ -412,10 +414,17 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("resolution", "match" | "keep") => stream.match_resolution = value == "match",
         ("hear", "on" | "off") => stream.sound = value == "on",
         ("hear", _) => bail!("expected `hear on` or `hear off`"),
-        ("quality", _) => bail!("expected `quality best`, `balanced`, `saver` or `lossless`"),
+        ("quality", _) => bail!("expected `quality auto`, `motion`, `best`, `balanced`, `saver` or `lossless`"),
         ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
         ("resolution", _) => bail!("expected `resolution match` or `resolution keep`"),
         _ => bail!("expected `codec auto`, `codec h264`, `codec hevc` or `codec av1`"),
+    }
+    if what == "quality" {
+        stream.adaptive = match value {
+            "auto" => Adaptive::Detail,
+            "motion" => Adaptive::Motion,
+            _ => Adaptive::Off,
+        };
     }
     Ok(stream)
 }

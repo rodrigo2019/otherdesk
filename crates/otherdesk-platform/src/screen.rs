@@ -231,6 +231,8 @@ pub trait Encoder: Send {
     /// The pictures from now on are the same one, encoded again to make
     /// it sharper (`true`), or the screen changes again (`false`).
     fn sharpen(&mut self, _still: bool) {}
+    /// Change a quality-mode encoder in place, retaining reference frames.
+    fn set_qp(&mut self, _qp: u8) {}
     /// How the data it makes is compressed.
     fn format(&self) -> VideoFormat {
         VideoFormat::default()
@@ -260,6 +262,11 @@ pub struct Signal {
 pub trait Viewer: Send + Sync {
     /// Shows a new picture of the other screen, scaled to fit.
     fn show(&self, frame: Frame);
+    /// Report whether a queued picture reached presentation.
+    fn present(&self, frame: Frame, done: Box<dyn FnOnce(bool) + Send>) {
+        self.show(frame);
+        done(true);
+    }
     /// Shows a line of text instead of the picture (while connecting, say);
     /// an empty one goes back to the picture.
     fn status(&self, text: &str);
@@ -606,13 +613,18 @@ pub fn resize(frame: &Frame, width: u32, height: u32) -> Frame {
 /// window, which would blur text it stretches. Bigger frames stay as they
 /// are.
 pub fn enlarge_to_fit(frame: Frame, screen: (u32, u32)) -> Frame {
+    let (w, h) = enlarged_size(&frame, screen);
+    if (w, h) == (frame.width, frame.height) { frame } else { resize(&frame, w, h) }
+}
+
+pub(crate) fn enlarged_size(frame: &Frame, screen: (u32, u32)) -> (u32, u32) {
     let (w, h) = (f64::from(frame.width), f64::from(frame.height));
     let scale = (f64::from(screen.0) / w).min(f64::from(screen.1) / h);
     let (fw, fh) = ((w * scale).round() as u32, (h * scale).round() as u32);
     if !scale.is_finite() || fw <= frame.width || fh <= frame.height {
-        return frame;
+        return (frame.width, frame.height);
     }
-    resize(&frame, fw, fh)
+    (fw, fh)
 }
 
 // BT.709 in limited range, the usual for HD video, in 8.8 fixed point.
