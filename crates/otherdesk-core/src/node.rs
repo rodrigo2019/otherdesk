@@ -23,7 +23,7 @@ use crate::identity::{DeviceId, Identity};
 use crate::internet::{Bind, Handlers, Internet, Path, Peer, Reach, Servers, Target};
 use crate::quality::{Latency, Quality, RoundTrips, Streaming};
 use crate::secure::{self, PairingCode, SecureReader, SecureWriter};
-use crate::settings::Settings;
+use crate::settings::{Settings, StreamSettings};
 use crate::store::PairedStore;
 use crate::{Error, Result};
 
@@ -44,6 +44,9 @@ pub(crate) const INTERNET_TIMEOUT: Duration = Duration::from_secs(15);
 /// Between two looks for a paired computer at their meeting point: it is
 /// there only while it doesn't know how to reach this one.
 const MEET_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+/// Between two tries, at the same addresses, to reach a computer connected
+/// over the internet on the local network instead: it may be back on it.
+const LAN_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 /// How long a computer may take to wake up before it is said not to.
 pub(crate) const WAKING_FOR: Duration = Duration::from_secs(150);
 /// How long "didn't wake up" is said afterwards.
@@ -296,11 +299,12 @@ impl Link {
         self != Link::Local
     }
 
-    fn of(path: Path) -> Link {
+    /// The link a path is, with `ours` this computer's addresses.
+    fn of(path: Path, ours: &[IpAddr]) -> Link {
         match path {
             Path::Relay => Link::Relay,
             Path::Direct(ip) => match ip.to_canonical() {
-                ip if is_local(ip) => Link::Local,
+                ip if is_local(ip) || same_ipv6_network(ip, ours) => Link::Local,
                 IpAddr::V4(_) => Link::Ipv4,
                 IpAddr::V6(_) => Link::Ipv6,
             },
@@ -314,6 +318,14 @@ fn is_local(ip: IpAddr) -> bool {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unique_local(),
     }
+}
+
+/// Whether `ip` is a public IPv6 address on one of this computer's networks
+/// (`ours`): the router hands every computer on a network an address under
+/// the same /64, so the two are side by side, whatever the address says.
+fn same_ipv6_network(ip: IpAddr, ours: &[IpAddr]) -> bool {
+    let IpAddr::V6(ip) = ip else { return false };
+    ours.iter().any(|o| matches!(o, IpAddr::V6(o) if o.segments()[..4] == ip.segments()[..4]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -383,6 +395,7 @@ pub(crate) struct State {
     last_clip: Option<ClipboardActivity>,
     /// Computers watching this one's screen: (connection serial, name).
     pub(crate) watchers: Vec<(u64, String)>,
+    pub(crate) audio_links: HashMap<(DeviceId, u64), std::sync::mpsc::SyncSender<SecureWriter>>,
     /// This computer's virtual desktops, as last seen.
     pub(crate) desktops: Vec<DesktopView>,
     /// Paired computers' drives shown here.
@@ -395,6 +408,9 @@ pub(crate) struct State {
     updates: HashMap<DeviceId, RemoteUpdate>,
     /// When each paired computer was last looked for at their meeting point.
     met: HashMap<DeviceId, Instant>,
+    /// When each computer connected over the internet was last tried on the
+    /// local network, and where.
+    tried_lan: HashMap<DeviceId, (Instant, Vec<SocketAddr>)>,
     /// Paired computers whose screens show here: what each stream carries.
     pub(crate) streams: HashMap<DeviceId, Streaming>,
 }
@@ -494,12 +510,14 @@ impl Node {
                 waking: HashMap::new(),
                 last_clip: None,
                 watchers: Vec::new(),
+                audio_links: HashMap::new(),
                 desktops: Vec::new(),
                 mounts: HashMap::new(),
                 browsers: Vec::new(),
                 versions: HashMap::new(),
                 updates: HashMap::new(),
                 met: HashMap::new(),
+                tried_lan: HashMap::new(),
                 streams: HashMap::new(),
             }),
             notify,
@@ -557,6 +575,7 @@ impl Node {
     pub fn snapshot(&self) -> Snapshot {
         let inner = &self.0;
         let internet = inner.internet();
+        let ours = std::cell::OnceCell::new();
         let networks = std::cell::OnceCell::new();
         let here = |addrs: &[SocketAddr]| crate::wake::among(addrs, networks.get_or_init(crate::wake::networks));
         let st = inner.state();
@@ -605,7 +624,8 @@ impl Node {
                             Route::Lan(_) => Some(Link::Local),
                             Route::Internet => {
                                 let peer = paired.and_then(|p| p.internet.as_ref()).and_then(peer_of)?;
-                                internet.as_ref()?.path(&peer.key).map(Link::of)
+                                let path = internet.as_ref()?.path(&peer.key)?;
+                                Some(Link::of(path, ours.get_or_init(local_addresses)))
                             }
                         }),
                         internet: paired.is_some_and(|p| p.internet.is_some()),
@@ -853,12 +873,24 @@ impl Inner {
     /// Plays other computers' sound here, or not, from the window showing
     /// one: kept like any setting.
     pub(crate) fn set_stream_sound(&self, on: bool) {
+        self.change_stream(|stream| stream.sound = on);
+    }
+
+    /// Keeps how the connection is doing over other computers' screens, or
+    /// not, from the window showing one: kept like any setting.
+    pub(crate) fn set_stream_overlay(&self, on: bool) {
+        self.change_stream(|stream| stream.overlay = on);
+    }
+
+    /// Changes how screens are streamed here, saved if that changed it.
+    fn change_stream(&self, change: impl FnOnce(&mut StreamSettings)) {
         let settings = {
             let mut settings = lock(&self.settings);
-            if settings.stream.sound == on {
+            let before = settings.stream;
+            change(&mut settings.stream);
+            if settings.stream == before {
                 return;
             }
-            settings.stream.sound = on;
             settings.clone()
         };
         if let Err(e) = settings.save(&self.home) {
@@ -1047,6 +1079,31 @@ impl State {
     fn meeting_due(&self, id: &DeviceId) -> bool {
         self.met.get(id).is_none_or(|at| at.elapsed() >= MEET_EVERY)
     }
+
+    /// Where to try paired computer `id` on the local network now, when it
+    /// is connected over the internet and may be on this network too:
+    /// discovery sees it here, or it listened here when last connected on
+    /// it. Each place is tried once every [`LAN_EVERY`]; somewhere new, at
+    /// once. Kept as tried.
+    fn lan_due(&mut self, id: &DeviceId) -> Option<Vec<SocketAddr>> {
+        let over_internet =
+            self.sessions.get(id).is_some_and(|s| s.phase == Phase::Connected && s.route == Route::Internet);
+        let addrs = self.addrs_of(id);
+        if !over_internet || addrs.is_empty() {
+            return None;
+        }
+        if self.tried_lan.get(id).is_some_and(|(at, tried)| at.elapsed() < LAN_EVERY && *tried == addrs) {
+            return None;
+        }
+        self.tried_lan.insert(*id, (Instant::now(), addrs.clone()));
+        Some(addrs)
+    }
+
+    /// [`State::lan_due`] for every computer connected over the internet.
+    fn lans_due(&mut self) -> Vec<(DeviceId, Vec<SocketAddr>)> {
+        let ids: Vec<DeviceId> = self.sessions.keys().copied().collect();
+        ids.into_iter().filter_map(|id| Some((id, self.lan_due(&id)?))).collect()
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1220,16 +1277,19 @@ fn upkeep_loop(inner: Weak<Inner>) {
         }
         wait_at_meeting_points(&node);
         let online = node.internet().is_some();
-        let (writers, to_dial) = {
-            let st = node.state();
+        let (writers, to_dial, closer) = {
+            let mut st = node.state();
             let writers: Vec<_> = st.sessions.iter().map(|(id, s)| (*id, s.serial, s.writer.clone())).collect();
-            (writers, st.to_redial(online))
+            (writers, st.to_redial(online), st.lans_due())
         };
         for (id, serial, w) in writers {
             ping(&node, id, serial, &w);
         }
         for (id, addrs) in to_dial {
             dial(&node, Some(id), addrs);
+        }
+        for (id, addrs) in closer {
+            dial_lan(&node, id, addrs);
         }
     }
 }
@@ -1291,21 +1351,26 @@ fn clipboard_loop(inner: Weak<Inner>) {
 
 fn on_found(inner: &Arc<Inner>, found: Found) {
     let online = inner.internet().is_some();
-    let dial_now = {
+    let (dial_now, closer) = {
         let mut st = inner.state();
         match found {
             Found::Up { id, name, addrs, fullname, protocol } => {
                 st.found.insert(id, FoundComputer { name, addrs, fullname, protocol });
-                st.to_redial(online).into_iter().find(|(redial, _)| *redial == id)
+                // Connected over the internet, and here on this network too.
+                let closer = st.lan_due(&id).map(|addrs| (id, addrs));
+                (st.to_redial(online).into_iter().find(|(redial, _)| *redial == id), closer)
             }
             Found::Down { fullname } => {
                 st.found.retain(|_, f| f.fullname != fullname);
-                None
+                (None, None)
             }
         }
     };
     if let Some((id, addrs)) = dial_now {
         dial(inner, Some(id), addrs);
+    }
+    if let Some((id, addrs)) = closer {
+        dial_lan(inner, id, addrs);
     }
     inner.changed();
 }
@@ -1358,6 +1423,30 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
                 if shows {
                     inner.changed();
                 }
+            }
+        }
+    });
+}
+
+/// Tries paired computer `id`, connected over the internet, at `addrs` on
+/// the local network, on a background thread. A connection there takes the
+/// place of the one over the internet, on both computers (see
+/// [`run_connection`]): the local network is faster, and goes on working
+/// when the internet doesn't.
+fn dial_lan(inner: &Arc<Inner>, id: DeviceId, addrs: Vec<SocketAddr>) {
+    let inner = inner.clone();
+    spawn("otherdesk-dial", move || {
+        for addr in addrs {
+            let over_internet = inner.state().sessions.get(&id).is_some_and(|s| s.route == Route::Internet);
+            if !over_internet || inner.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            let Ok(tcp) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
+                continue;
+            };
+            // Another network's computer at that address, say: the next.
+            if run_connection(&inner, tcp, true, Some(id), false).is_ok() {
+                return;
             }
         }
     });
@@ -1430,7 +1519,7 @@ fn run_connection(
     write_message(&mut ch.writer, &hello(inner, trusted_here))?;
     let (name, trusted_there, port) = match read_message(&mut ch.reader)? {
         // The screen host only shows the screen, and updates Otherdesk.
-        msg if inner.screen_host && !matches!(msg, Message::Watch { .. } | Message::Update) => {
+        msg if inner.screen_host && !matches!(msg, Message::Watch { .. } | Message::Listen(_) | Message::Update) => {
             return Err(Error::Protocol);
         }
         Message::Hello { version, name, trusted, port, app } => {
@@ -1451,8 +1540,17 @@ fn run_connection(
             serve_file(inner, remote, ch, offer, index, offset);
             return Ok(());
         }
+        // Only the authenticated peer that owns the live Watch may attach.
+        Message::Listen(serial) if !dialed && trusted_here && inner.settings().share_screen => {
+            ch.reader.tcp().set_write_timeout(Some(Duration::from_millis(500)))?;
+            let link = inner.state().audio_links.remove(&(remote, serial)).ok_or(Error::Protocol)?;
+            link.try_send(ch.writer).map_err(|_| Error::Protocol)?;
+            return Ok(());
+        }
         // A paired computer showing our screen.
-        Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound } if !dialed => {
+        Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound, places, adaptive }
+            if !dialed =>
+        {
             let request = crate::screen::Request {
                 most: (u32::from(width), u32::from(height)),
                 quality,
@@ -1460,6 +1558,8 @@ fn run_connection(
                 codecs,
                 match_screen,
                 sound,
+                places,
+                adaptive,
             };
             crate::screen::serve(inner, remote, ch, request);
             return Ok(());
@@ -1482,9 +1582,12 @@ fn run_connection(
         let mut st = inner.state();
         st.dialing.remove(&remote);
         if let Some(existing) = st.sessions.get(&remote) {
-            // Both sides dialed at once: both keep the one the lower ID dialed.
+            // On the local network now, connected over the internet before:
+            // both keep the local network's. Otherwise both sides dialed at
+            // once: both keep the one the lower ID dialed.
+            let closer = matches!(route, Route::Lan(_)) && existing.route == Route::Internet;
             let preferred = inner.me.id.min(remote);
-            if existing.initiator == preferred && initiator != preferred {
+            if !closer && existing.initiator == preferred && initiator != preferred {
                 lock(&writer).shutdown();
                 return Ok(());
             }
@@ -1678,6 +1781,10 @@ fn read_loop(
             | Message::FileError(_)
             | Message::Watch { .. }
             | Message::ScreenStart
+            | Message::ScreenReady(_)
+            | Message::Listen(_)
+            | Message::Visible(_)
+            | Message::FrameDone { .. }
             | Message::ScreenError(_)
             | Message::Keyframe
             | Message::Shown
@@ -2613,8 +2720,9 @@ pub(crate) mod tests {
 
     #[test]
     fn links_say_how_far_the_other_computer_is() {
-        let direct = |ip: &str| Link::of(Path::Direct(ip.parse().unwrap()));
-        assert_eq!(Link::of(Path::Relay), Link::Relay);
+        let ours: Vec<IpAddr> = ["192.168.100.10", "2804:14c:5b91:8a10::20"].map(|ip| ip.parse().unwrap()).into();
+        let direct = |ip: &str| Link::of(Path::Direct(ip.parse().unwrap()), &ours);
+        assert_eq!(Link::of(Path::Relay, &ours), Link::Relay);
         assert_eq!(direct("192.168.100.20"), Link::Local);
         assert_eq!(direct("10.0.0.7"), Link::Local);
         assert_eq!(direct("169.254.3.4"), Link::Local);
@@ -2625,7 +2733,79 @@ pub(crate) mod tests {
         assert_eq!(direct("100.64.1.2"), Link::Ipv4);
         assert_eq!(direct("::ffff:168.181.48.184"), Link::Ipv4);
         assert_eq!(direct("2804:14c::1"), Link::Ipv6);
+        // A public IPv6 address on this computer's own network: next door.
+        assert_eq!(direct("2804:14c:5b91:8a10:1c2d:3e4f:5a6b:7c8d"), Link::Local);
+        assert_eq!(direct("2804:14c:5b91:8a11::20"), Link::Ipv6);
         assert!(!Link::Local.over_internet() && Link::Relay.over_internet());
+    }
+
+    #[test]
+    fn back_on_the_same_network_they_leave_the_internet_for_it() {
+        let relay = relay();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+        for n in [&a, &b] {
+            // Over the internet through the relay only, as from two houses.
+            *lock(&n.0.internet_bind) = Bind::RelayOnly;
+            turn_internet_on(n, &relay);
+        }
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+        part(&a, &b);
+        connect_over_internet(&a, &b);
+
+        // B comes home: discovery sees it on A's network.
+        let found = Found::Up {
+            id: b.id(),
+            name: "desk-b".into(),
+            addrs: vec![addr(&b)],
+            fullname: "desk-b._otherdesk._tcp.local.".into(),
+            protocol: Some(PROTOCOL_VERSION),
+        };
+        on_found(&a.0, found);
+        let on_the_lan = |n: &Node, other: DeviceId| {
+            n.0.state().sessions.get(&other).is_some_and(|s| matches!(s.route, Route::Lan(_)))
+        };
+        wait_for("both to move to the local network", || on_the_lan(&a, b.id()) && on_the_lan(&b, a.id()));
+        assert_eq!((link_of(&a, b.id()), link_of(&b, a.id())), (Some(Link::Local), Some(Link::Local)));
+        // And it stays there: the connection over the internet is gone, on
+        // both, and nothing goes back to it.
+        std::thread::sleep(PING_EVERY + LAN_EVERY);
+        assert!(on_the_lan(&a, b.id()) && on_the_lan(&b, a.id()));
+        assert_eq!(status_of(&a, b.id()), Some(Status::Connected));
+        clip_a.set(ClipData::Text("de volta em casa".into()));
+        wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("de volta em casa".into())));
+    }
+
+    #[test]
+    fn a_computer_connected_over_the_internet_is_tried_on_the_network_now_and_then() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (node(ha.path(), "desk-a"), node(hb.path(), "desk-b"));
+        pair(&a, &b);
+        wait_for("A to keep where B listens", || a.0.state().last_addr.contains_key(&b.id()));
+        let mut st = a.0.state();
+        // On the local network already: nothing to try.
+        assert_eq!(st.lan_due(&b.id()), None);
+        st.sessions.get_mut(&b.id()).unwrap().route = Route::Internet;
+        let there = st.lan_due(&b.id()).expect("tried where it listened");
+        assert_eq!(there, vec![addr(&b)]);
+        // Not again at once, there; somewhere new, yes.
+        assert_eq!(st.lan_due(&b.id()), None);
+        let elsewhere: SocketAddr = "192.168.100.31:47480".parse().unwrap();
+        let found =
+            FoundComputer { name: "desk-b".into(), addrs: vec![elsewhere], fullname: String::new(), protocol: None };
+        st.found.insert(b.id(), found);
+        assert_eq!(st.lan_due(&b.id()), Some(vec![elsewhere, addr(&b)]));
+        st.tried_lan.get_mut(&b.id()).unwrap().0 -= LAN_EVERY;
+        assert!(st.lan_due(&b.id()).is_some());
+        // Nowhere on this network: nothing to try.
+        st.found.clear();
+        st.last_addr.clear();
+        assert_eq!(st.lan_due(&b.id()), None);
+        // Put back, so that the connection ends as it should.
+        st.sessions.get_mut(&b.id()).unwrap().route = Route::Lan(addr(&b));
     }
 
     #[test]

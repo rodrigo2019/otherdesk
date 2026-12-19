@@ -6,9 +6,10 @@
 //! panel with a live thumbnail of each of the other computer's monitors,
 //! and clicking one shows it; under them, buttons for the shortcuts
 //! Windows keeps to itself (Task Manager, Lock), which no key pressed
-//! here can send, and one turning the other computer's sound on and off
-//! here; at the bottom, how good the connection is, with a signal meter
-//! and its numbers. It is drawn here, in software, into a window
+//! here can send, one turning the other computer's sound on and off
+//! here, and one keeping the connection's stats on the screen; at the
+//! bottom, how good the connection is, with a signal meter and its
+//! numbers. It is drawn here, in software, into a window
 //! with per-pixel alpha (rounded corners, a soft shadow, springs and eased
 //! animation, crisp at any scale), and never takes the keyboard from the
 //! viewer.
@@ -127,7 +128,7 @@ const KEYS_BOTTOM: f32 = 10.0;
 const LINE_H: f32 = 22.0;
 const LINE_TOP: f32 = 4.0;
 const LINE_BOTTOM: f32 = 8.0;
-const BARS: u8 = 4;
+pub(super) const BARS: u8 = 4;
 const BAR_W: f32 = 3.0;
 const BAR_GAP: f32 = 2.0;
 const BARS_H: f32 = 12.0;
@@ -142,7 +143,7 @@ const SHADOW_ALPHA: f32 = 0.5;
 const MARGIN: f32 = 32.0;
 const SETTLE: f32 = 6.0;
 
-const PANEL: [f32; 3] = rgb(0x12, 0x12, 0x14);
+pub(super) const PANEL: [f32; 3] = rgb(0x12, 0x12, 0x14);
 /// Over the blurred picture behind it, the panel is this much tint.
 const TINT: f32 = 0.76;
 /// The picture behind the panel is kept this many times smaller.
@@ -150,9 +151,9 @@ const BACKDROP_DOWN: i32 = 4;
 const PLACEHOLDER_TOP: [f32; 3] = rgb(0x22, 0x22, 0x27);
 const PLACEHOLDER_BOTTOM: [f32; 3] = rgb(0x18, 0x18, 0x1C);
 const LETTERBOX: [f32; 3] = rgb(0x0B, 0x0B, 0x0D);
-const INK: [f32; 3] = rgb(0xF4, 0xF4, 0xF6);
+pub(super) const INK: [f32; 3] = rgb(0xF4, 0xF4, 0xF6);
 const INK_SOFT: [f32; 3] = rgb(0xA1, 0xA1, 0xAA);
-const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+pub(super) const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 /// Windows 11's default accent, on dark surfaces.
 const DEFAULT_ACCENT: [f32; 3] = rgb(0x4C, 0xC2, 0xFF);
 /// Monitors not under the pointer, nor showing, are this bright.
@@ -175,6 +176,10 @@ pub(crate) struct Hooks {
     pub shortcut: Box<dyn Fn(Shortcut)>,
     /// Play the other computer's sound here, or not.
     pub sound: Box<dyn Fn(bool)>,
+    /// Keep the connection's stats on the screen, or not.
+    pub pin: Box<dyn Fn(bool)>,
+    /// Capture the keyboard and mouse for a game.
+    pub game: Box<dyn Fn()>,
 }
 
 thread_local! {
@@ -243,6 +248,23 @@ impl Notch {
     /// `None` without one (it doesn't share its sound).
     pub fn set_sound(&self, sound: Option<bool>) {
         with(|s| s.set_sound(sound));
+    }
+
+    /// Whether the connection's stats stay on the screen, for their
+    /// button; `None` without one.
+    pub fn set_pin(&self, pin: Option<bool>) {
+        with(|s| s.set_pin(pin));
+    }
+
+    /// Offer game controls while connected. Hide the tab during play.
+    pub fn set_game(&self, game: Option<bool>) {
+        with(|s| {
+            if s.game != game {
+                s.game = game;
+                s.key_labels = None;
+                s.refresh(false);
+            }
+        });
     }
 
     /// How the connection is doing, shown at the bottom; `None` hides it.
@@ -529,7 +551,7 @@ struct Layout {
     panel_w: f32,
     panel_h: f32,
     cards: Vec<Card>,
-    /// The shortcuts' buttons, in a row under the cards.
+    /// The buttons under the cards, in reading order.
     keys: Vec<Button>,
     /// The connection's line, at the bottom.
     line: Option<Button>,
@@ -556,7 +578,15 @@ impl Layout {
         let (pad, gap) = ((PAD_X * scale).round(), (GAP * scale).round());
         let cards_w: Vec<f32> = widths.iter().map(|w| (w * fit * scale).round()).collect();
         let row = |widths: &[f32]| widths.iter().sum::<f32>() + gap * (widths.len() as f32 - 1.0).max(0.0);
-        let (cards_row, keys_row) = (row(&cards_w), row(keys));
+        // Keep Game and the exit hint reachable at high display scaling.
+        // Prefer balanced rows when the buttons no longer fit side by side.
+        let available = room - 2.0 * (pad + (MARGIN * scale).round());
+        let columns = (1..=keys.len())
+            .map(|rows| keys.len().div_ceil(rows))
+            .find(|&n| keys.chunks(n).all(|buttons| row(buttons) <= available))
+            .unwrap_or(1);
+        let cards_row = row(&cards_w);
+        let keys_row = keys.chunks(columns).map(row).fold(0.0, f32::max);
         let panel_w = 2.0 * pad + cards_row.max(keys_row).max(line.unwrap_or(0.0));
         // Down the panel: the cards, their labels, then the shortcuts.
         let mut y = (PAD_TOP * scale).round();
@@ -566,17 +596,18 @@ impl Layout {
         }
         let keys_y = if cards_w.is_empty() { y } else { y + (KEYS_TOP * scale).round() };
         let key_h = (KEY_H * scale).round();
+        let keys_bottom = keys_y + key_h + keys.len().div_ceil(columns).saturating_sub(1) as f32 * (key_h + gap);
         let line_h = (LINE_H * scale).round();
         // The connection's line under everything else.
         let line_y = match (cards_w.is_empty(), keys.is_empty()) {
             (true, true) => y,
-            (_, false) => keys_y + key_h + (LINE_TOP * scale).round(),
+            (_, false) => keys_bottom + (LINE_TOP * scale).round(),
             (false, true) => y + (LINE_TOP * scale).round(),
         };
         let panel_h = match line {
             Some(_) => line_y + line_h + (LINE_BOTTOM * scale).round(),
             None if keys.is_empty() => y + (PAD_BOTTOM * scale).round(),
-            None => keys_y + key_h + (KEYS_BOTTOM * scale).round(),
+            None => keys_bottom + (KEYS_BOTTOM * scale).round(),
         };
         let width = (panel_w + 2.0 * (MARGIN * scale).round()).max(HOT_W * scale).ceil() as i32 & !1;
         let height = (panel_h + (MARGIN * scale + SHADOW_Y * scale).round()).ceil() as i32;
@@ -598,8 +629,14 @@ impl Layout {
             .zip(&cards_w)
             .map(|(x, &w)| Card { x, y: cards_y, w, h: thumb_h })
             .collect();
-        let keys =
-            lay(keys, keys_row).into_iter().zip(keys).map(|(x, &w)| Button { x, y: keys_y, w, h: key_h }).collect();
+        let keys = keys
+            .chunks(columns)
+            .enumerate()
+            .flat_map(|(i, buttons)| {
+                let y = keys_y + i as f32 * (key_h + gap);
+                lay(buttons, row(buttons)).into_iter().zip(buttons).map(move |(x, &w)| Button { x, y, w, h: key_h })
+            })
+            .collect();
         let line = line.map(|w| Button { x: (middle - w / 2.0).round(), y: line_y, w, h: line_h });
         Layout { scale, width, height, middle, panel_w, panel_h, cards, keys, line }
     }
@@ -623,9 +660,9 @@ struct Thumb {
 }
 
 /// A line of text, drawn once: how much each pixel is covered.
-struct Text {
-    width: i32,
-    height: i32,
+pub(super) struct Text {
+    pub width: i32,
+    pub height: i32,
     coverage: Vec<u8>,
 }
 
@@ -636,8 +673,8 @@ struct Labels {
     main: Option<Text>,
 }
 
-/// A shortcut button's name and keys, made for one scale; the sound
-/// button's name and whether it is on.
+/// A shortcut button's name and keys, made for one scale; the sound's
+/// and the stats' buttons' names and whether each is on.
 struct KeyLabel {
     name: Text,
     caps: Vec<Text>,
@@ -689,6 +726,10 @@ struct State {
     /// Whether the other computer's sound plays here, when it shares it:
     /// its button comes after the shortcuts.
     sound: Option<bool>,
+    /// Whether the connection's stats stay on the screen, while there is a
+    /// connection to show.
+    pin: Option<bool>,
+    game: Option<bool>,
     /// How the connection is doing, while streaming: a line at the bottom.
     signal: Option<Signal>,
     line_label: Option<(f32, LineLabel)>,
@@ -745,6 +786,8 @@ impl State {
             picking: false,
             keys: Vec::new(),
             sound: None,
+            pin: None,
+            game: None,
             signal: None,
             line_label: None,
             line_room: 0.0,
@@ -813,6 +856,14 @@ impl State {
         }
     }
 
+    fn set_pin(&mut self, pin: Option<bool>) {
+        if pin != self.pin {
+            self.pin = pin;
+            self.key_labels = None;
+            self.refresh(false);
+        }
+    }
+
     fn set_signal(&mut self, signal: Option<Signal>) {
         if signal == self.signal {
             return;
@@ -837,7 +888,16 @@ impl State {
     /// Shows or hides the notch and lays it out for what it offers now;
     /// `restart` asks a new stream for thumbnails again.
     fn refresh(&mut self, restart: bool) {
-        self.wanted = self.picking || !self.keys.is_empty() || self.sound.is_some() || self.signal.is_some();
+        self.wanted = match self.game {
+            Some(playing) => !playing,
+            None => {
+                self.picking
+                    || !self.keys.is_empty()
+                    || self.sound.is_some()
+                    || self.pin.is_some()
+                    || self.signal.is_some()
+            }
+        };
         if !self.wanted {
             self.close_now();
         }
@@ -1116,12 +1176,21 @@ impl State {
         let cards = self.layout.cards.len();
         if self.spot_at(x, y) == Some(i) {
             if i >= cards {
-                if let Some(&shortcut) = self.keys.get(i - cards) {
+                // Keep in the same order as key_widths.
+                let k = i - cards;
+                let sound_at = self.keys.len();
+                let pin_at = sound_at + usize::from(self.sound.is_some());
+                if let Some(&shortcut) = self.keys.get(k) {
                     (self.hooks.shortcut)(shortcut);
-                } else if let Some(on) = self.sound {
+                } else if let Some(on) = self.sound.filter(|_| k == sound_at) {
                     // Flips here at once; the stream follows.
                     self.set_sound(Some(!on));
                     (self.hooks.sound)(!on);
+                } else if let Some(on) = self.pin.filter(|_| k == pin_at) {
+                    self.set_pin(Some(!on));
+                    (self.hooks.pin)(!on);
+                } else if self.game == Some(false) && k == pin_at + usize::from(self.pin.is_some()) {
+                    (self.hooks.game)();
                 }
             } else if i != self.showing {
                 (self.hooks.pick)(i);
@@ -1263,16 +1332,17 @@ impl State {
         self.labels = Some((scale, labels));
     }
 
-    /// The buttons' widths at `scale` (the shortcuts', then the sound's),
-    /// their labels made for it.
+    /// The buttons' widths at `scale`, their labels made for it.
     fn key_widths(&mut self, scale: f32) -> Vec<f32> {
         if self.key_labels.as_ref().is_none_or(|(s, _)| *s != scale) {
             let fonts = Fonts::new(scale);
-            let sound = self.sound.map(|on| KeyLabel {
-                name: fonts.text("Sound", true),
+            let toggle = |name: &str, on: bool| KeyLabel {
+                name: fonts.text(name, true),
                 caps: vec![fonts.tag(if on { "On" } else { "Off" })],
                 on,
-            });
+            };
+            let sound = self.sound.map(|on| toggle("Sound", on));
+            let pin = self.pin.map(|on| toggle("Stats", on));
             let labels = self
                 .keys
                 .iter()
@@ -1282,6 +1352,12 @@ impl State {
                     on: false,
                 })
                 .chain(sound)
+                .chain(pin)
+                .chain((self.game == Some(false)).then(|| KeyLabel {
+                    name: fonts.text("Game", true),
+                    caps: vec![fonts.tag("F8 exits")],
+                    on: false,
+                }))
                 .collect();
             self.key_labels = Some((scale, labels));
         }
@@ -1396,7 +1472,7 @@ impl State {
     }
 
     /// The buttons: each shortcut's name and its keys as keycaps; the
-    /// sound's name, and On in the accent color or Off.
+    /// sound's and the stats' names, and On in the accent color or Off.
     fn paint_keys(&mut self, canvas: &mut Canvas, shape: &Shape, p: f32, fade: f32, now: Instant) {
         let l = self.layout.clone();
         let s = l.scale;
@@ -1572,7 +1648,7 @@ fn letterbox(frame: &Frame, w: u32, h: u32) -> Vec<[f32; 3]> {
 /// The panel's outline: a box hanging from the top edge, rounded below,
 /// joined to the edge by concave ears; at rest, with the tide on its
 /// lower edge.
-struct Shape {
+pub(super) struct Shape {
     middle: f32,
     w: f32,
     h: f32,
@@ -1592,6 +1668,13 @@ struct Swell {
 }
 
 impl Shape {
+    /// No outline at all: everything `width` by `height` is inside, for
+    /// drawing on a window of its own.
+    pub fn everywhere(width: i32, height: i32) -> Self {
+        let (w, h) = (width as f32, height as f32);
+        Shape { middle: w / 2.0, w: 4.0 * w + 4.0, h: 4.0 * h + 4.0, radius: 0.0, ear: 0.0, tide: None }
+    }
+
     /// How far the lower edge has risen at `x`: a round dome, settling to
     /// nothing before the rounded corners, which stay as they are.
     fn sag(&self, x: f32) -> f32 {
@@ -1650,10 +1733,10 @@ fn rounded_rect(x: f32, y: f32, hw: f32, hh: f32, r: f32) -> f32 {
 }
 
 /// The window's pixels, premultiplied BGRA.
-struct Canvas<'a> {
-    px: &'a mut [u8],
-    width: i32,
-    height: i32,
+pub(super) struct Canvas<'a> {
+    pub px: &'a mut [u8],
+    pub width: i32,
+    pub height: i32,
 }
 
 impl Canvas<'_> {
@@ -1691,7 +1774,7 @@ impl Canvas<'_> {
 
     /// A rounded box filled with `color` at `alpha`, inside the panel.
     #[allow(clippy::too_many_arguments)]
-    fn fill_box(&mut self, shape: &Shape, x0: f32, y0: f32, w: f32, h: f32, r: f32, color: [f32; 3], alpha: f32) {
+    pub fn fill_box(&mut self, shape: &Shape, x0: f32, y0: f32, w: f32, h: f32, r: f32, color: [f32; 3], alpha: f32) {
         if alpha <= 0.0 {
             return;
         }
@@ -1815,7 +1898,7 @@ impl Canvas<'_> {
     /// A line `width` wide along the inside (or, with `inside` false, the
     /// middle) of a rounded box's edge.
     #[allow(clippy::too_many_arguments)]
-    fn stroke_box(
+    pub fn stroke_box(
         &mut self,
         shape: &Shape,
         x0: f32,
@@ -1849,7 +1932,7 @@ impl Canvas<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn text(&mut self, shape: &Shape, text: &Text, x0: f32, y0: f32, color: [f32; 3], alpha: f32, right: f32) {
+    pub fn text(&mut self, shape: &Shape, text: &Text, x0: f32, y0: f32, color: [f32; 3], alpha: f32, right: f32) {
         let (x0, y0) = (x0 as i32, y0 as i32);
         let last = (right as i32).min(self.width);
         for ty in 0..text.height {
@@ -1982,7 +2065,7 @@ impl Fonts {
 }
 
 /// Windows 11's own interface font, or Windows 10's.
-fn ui_face() -> Vec<u16> {
+pub(super) fn ui_face() -> Vec<u16> {
     let wanted: Vec<u16> = "Segoe UI Variable Text".encode_utf16().chain([0]).collect();
     // SAFETY: a font made, selected, asked its name and deleted.
     let found = unsafe {
@@ -2024,7 +2107,7 @@ fn make_font(face: &[u16], px: i32, bold: bool) -> HFONT {
 
 /// Draws `text` white on black with GDI's smoothing and keeps how much
 /// each pixel is covered, `pad` pixels of room left and right.
-fn render_text(text: &str, face: &[u16], px: f32, bold: bool, pad: i32) -> Text {
+pub(super) fn render_text(text: &str, face: &[u16], px: f32, bold: bool, pad: i32) -> Text {
     let wide: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: GDI objects made, used and deleted here.
     unsafe {
@@ -2053,18 +2136,18 @@ fn render_text(text: &str, face: &[u16], px: f32, bold: bool, pad: i32) -> Text 
 }
 
 /// A DIB the notch is painted into, selected into a memory DC.
-struct Surface {
-    dc: HDC,
+pub(super) struct Surface {
+    pub dc: HDC,
     owns_dc: bool,
     bitmap: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u8,
-    width: i32,
-    height: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 impl Surface {
-    fn new(width: i32, height: i32) -> windows::core::Result<Self> {
+    pub fn new(width: i32, height: i32) -> windows::core::Result<Self> {
         // SAFETY: a memory DC of our own.
         let dc = unsafe { CreateCompatibleDC(None) };
         let mut s = Self::with_dc(dc, width, height)?;
@@ -2095,7 +2178,7 @@ impl Surface {
         }
     }
 
-    fn pixels(&mut self) -> &mut [u8] {
+    pub fn pixels(&mut self) -> &mut [u8] {
         // SAFETY: the DIB holds `width * height` pixels while it lives.
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.width as usize * self.height as usize * 4) }
     }
@@ -2128,7 +2211,7 @@ impl Drop for Surface {
 
 /// Whether Windows animates its own windows (Settings, Accessibility,
 /// Visual effects, Animation effects).
-fn animations_on() -> bool {
+pub(super) fn animations_on() -> bool {
     let mut on = windows::core::BOOL(1);
     // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL.
     unsafe {
@@ -2169,8 +2252,8 @@ mod tests {
 
     fn monitors() -> Vec<Monitor> {
         vec![
-            Monitor { width: 2880, height: 1800, primary: true },
-            Monitor { width: 1920, height: 1080, primary: false },
+            Monitor { width: 2880, height: 1800, primary: true, place: Some((0, 0)) },
+            Monitor { width: 1920, height: 1080, primary: false, place: Some((2880, 0)) },
         ]
     }
 
@@ -2210,6 +2293,18 @@ mod tests {
         assert!(alone.cards.is_empty());
         assert_eq!(alone.keys[0].y, PAD_TOP);
         assert_eq!(alone.panel_h, PAD_TOP + KEY_H + KEYS_BOTTOM);
+    }
+
+    #[test]
+    fn game_and_exit_hint_stay_on_screen_on_small_displays() {
+        let widths = [177.0, 221.0, 112.0, 97.0, 89.0, 121.0];
+        let layout = Layout::new(&monitors(), &widths, Some(320.0), 1.0, 800.0);
+        assert!(layout.width <= 800);
+        assert_eq!(layout.keys.len(), widths.len());
+        let game = *layout.keys.last().unwrap();
+        assert!(game.y >= layout.keys[0].y + KEY_H);
+        assert!(game.x + game.w <= layout.width as f32);
+        assert!(layout.line.unwrap().y > game.y + game.h);
     }
 
     #[test]
@@ -2307,16 +2402,20 @@ mod tests {
             thumbnails: Box::new(|_| {}),
             shortcut: Box::new(|_| {}),
             sound: Box::new(|_| {}),
+            pin: Box::new(|_| {}),
+            game: Box::new(|| {}),
         };
         let mut s = State::new(HWND::default(), HWND::default(), hooks);
         s.monitors = monitors();
         s.thumbs = vec![None, None];
         // The second monitor and the Lock button under the pointer.
-        s.hovers = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0].map(Tween::still).to_vec();
+        s.hovers = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0].map(Tween::still).to_vec();
         s.hover = Some(1);
         s.picking = true;
         s.keys = Shortcut::ALL.to_vec();
         s.sound = Some(true);
+        s.pin = Some(false);
+        s.game = Some(false);
         s.signal = Some(Signal {
             bars: 4,
             words: "Excellent connection".into(),
@@ -2327,7 +2426,7 @@ mod tests {
         for scale in [1.0, 1.5] {
             let keys = s.key_widths(scale);
             let line = s.line_width(scale);
-            s.layout = Layout::new(&s.monitors, &keys, line, scale, 3000.0);
+            s.layout = Layout::new(&s.monitors, &keys, line, scale, 1280.0);
             s.labels = None;
             s.ensure_labels();
             for (i, m) in s.monitors.clone().iter().enumerate() {

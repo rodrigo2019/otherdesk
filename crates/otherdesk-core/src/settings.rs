@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use otherdesk_proto::{StreamQuality, VideoCodec};
+use otherdesk_proto::{Adaptive, StreamQuality, VideoCodec};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -44,6 +44,10 @@ pub struct Settings {
 #[serde(default)]
 pub struct StreamSettings {
     pub quality: StreamQuality,
+    /// Automatic is Best with live feedback. Preserve existing manual
+    /// selections when reading settings written before this option.
+    #[serde(default)]
+    pub adaptive: Adaptive,
     /// Pictures on their way at once (1 to 3): 1 shows each picture
     /// soonest, more keep motion smoother on a slow network or decoder.
     pub in_flight: u8,
@@ -58,19 +62,31 @@ pub struct StreamSettings {
     /// asked of it at the start only: changing it changes the stream as it
     /// goes.
     pub sound: bool,
+    /// Keep how the connection is doing (its delay, Mbit/s and pictures a
+    /// second) over a corner of the other computer's screen, not only in
+    /// the notch. Changes nothing the other computer is asked.
+    pub overlay: bool,
 }
 
 impl StreamSettings {
     /// Whether a stream asked with `self` must start again to be as `now`
-    /// asks: sound changes as it goes.
+    /// asks: sound changes as it goes, and the overlay is this side's own.
     pub(crate) fn restarts_for(&self, now: &StreamSettings) -> bool {
-        StreamSettings { sound: now.sound, ..*self } != *now
+        StreamSettings { sound: now.sound, overlay: now.overlay, ..*self } != *now
     }
 }
 
 impl Default for StreamSettings {
     fn default() -> Self {
-        StreamSettings { quality: StreamQuality::Max, in_flight: 2, codec: None, match_resolution: true, sound: true }
+        StreamSettings {
+            quality: StreamQuality::Max,
+            adaptive: Adaptive::Detail,
+            in_flight: 2,
+            codec: None,
+            match_resolution: true,
+            sound: true,
+            overlay: false,
+        }
     }
 }
 
@@ -142,10 +158,12 @@ mod tests {
             desktops: [("{D1}".to_owned(), "ab".repeat(32))].into(),
             stream: StreamSettings {
                 quality: StreamQuality::Saver,
+                adaptive: Adaptive::Off,
                 in_flight: 1,
                 codec: Some(VideoCodec::Av1),
                 match_resolution: false,
                 sound: false,
+                overlay: true,
             },
             internet: Some("https://relay.example.com".into()),
         };
@@ -157,9 +175,21 @@ mod tests {
     }
 
     #[test]
-    fn turning_sound_on_or_off_keeps_the_stream_going() {
+    fn existing_stream_choices_stay_manual() {
+        let old: StreamSettings = serde_json::from_str(r#"{"quality":"Max","in_flight":1,"overlay":true}"#).unwrap();
+        assert_eq!(old.adaptive, Adaptive::Off);
+        assert_eq!(old.in_flight, 1);
+        assert!(old.overlay);
+        assert_eq!(StreamSettings::default().adaptive, Adaptive::Detail);
+        assert!(!StreamSettings::default().overlay);
+    }
+
+    #[test]
+    fn turning_sound_or_the_overlay_on_or_off_keeps_the_stream_going() {
         let s = StreamSettings::default();
         assert!(!s.restarts_for(&StreamSettings { sound: false, ..s }));
+        assert!(!s.restarts_for(&StreamSettings { overlay: true, ..s }));
+        assert!(s.restarts_for(&StreamSettings { adaptive: Adaptive::Off, overlay: true, ..s }));
         assert!(s.restarts_for(&StreamSettings { quality: StreamQuality::Saver, ..s }));
         assert!(s.restarts_for(&StreamSettings { sound: false, in_flight: 1, ..s }));
     }

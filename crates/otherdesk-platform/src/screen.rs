@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-pub use otherdesk_proto::{Monitor, PointerShape, VideoCodec, VideoFormat};
+pub use otherdesk_proto::{Monitor, PointerShape, Side, VideoCodec, VideoFormat};
 
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputInjector, InputSink, Shortcut};
@@ -128,6 +128,49 @@ pub trait Capture: Send {
     }
 }
 
+/// How far in from the edge it came through a drag carried on to another
+/// monitor lands, as a share of that monitor: in enough not to be on the
+/// edge, so it isn't carried straight back.
+const LANDING_IN: f64 = 0.03;
+
+/// Where a drag held against an edge of monitor `showing` goes on, the
+/// way the pointer passes from one monitor to the next on the computer
+/// itself: the monitor that touches it there, and where on that one (0 to
+/// 1 across and down), just in from the edge it came through. `at` is the
+/// pointer in a picture of the monitor `size` big; on or past its edge
+/// counts as against it. `None` away from the edges, where no monitor
+/// touches that one, or where their places aren't known.
+pub fn crossing(monitors: &[Monitor], showing: usize, at: (i32, i32), size: (i32, i32)) -> Option<(usize, (f64, f64))> {
+    let a = monitors.get(showing)?;
+    let (ax, ay) = a.place?;
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let (x, y) = at;
+    // Where along each way, in the monitor's own pixels.
+    let share = |v: i32, len: i32| (f64::from(v.clamp(0, len - 1)) + 0.5) / f64::from(len);
+    let across = ax + (share(x, w) * f64::from(a.width)) as i32;
+    let down = ay + (share(y, h) * f64::from(a.height)) as i32;
+    let sides = [
+        (x <= 0, Side::Left, down),
+        (x >= w - 1, Side::Right, down),
+        (y <= 0, Side::Top, across),
+        (y >= h - 1, Side::Bottom, across),
+    ];
+    sides.into_iter().filter(|(on, _, _)| *on).find_map(|(_, side, along)| {
+        let to = Monitor::beside(monitors, showing, side, along)?;
+        let b = monitors[to];
+        let (bx, by) = b.place?;
+        let into =
+            |v: i32, start: i32, len: u16| ((f64::from(v - start) + 0.5) / f64::from(len.max(1))).clamp(0.0, 1.0);
+        let landing = match side {
+            Side::Left => (1.0 - LANDING_IN, into(along, by, b.height)),
+            Side::Right => (LANDING_IN, into(along, by, b.height)),
+            Side::Top => (into(along, bx, b.width), 1.0 - LANDING_IN),
+            Side::Bottom => (into(along, bx, b.width), LANDING_IN),
+        };
+        Some((to, landing))
+    })
+}
+
 /// A monitor's place on this computer's desktop, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenArea {
@@ -148,6 +191,10 @@ pub type ThumbnailSink = Arc<dyn Fn(Option<(u32, u32)>) + Send + Sync>;
 /// Where a viewer sends the person's choice to hear the other computer's
 /// sound (`true`) or mute it.
 pub type SoundSink = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Where a viewer sends the person's choice to keep the connection's
+/// numbers on the screen (`true`) or not.
+pub type PinSink = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// How to compress a screen as video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +235,11 @@ pub trait Encoder: Send {
     /// The pictures from now on are the same one, encoded again to make
     /// it sharper (`true`), or the screen changes again (`false`).
     fn sharpen(&mut self, _still: bool) {}
+    /// Change a quality-mode encoder in place, retaining reference frames.
+    /// False when the driver cannot apply it to every part of the picture.
+    fn set_qp(&mut self, _qp: u8) -> bool {
+        false
+    }
     /// How the data it makes is compressed.
     fn format(&self) -> VideoFormat {
         VideoFormat::default()
@@ -217,12 +269,19 @@ pub struct Signal {
 pub trait Viewer: Send + Sync {
     /// Shows a new picture of the other screen, scaled to fit.
     fn show(&self, frame: Frame);
+    /// Report whether a queued picture reached presentation.
+    fn present(&self, frame: Frame, done: Box<dyn FnOnce(bool) + Send>) {
+        self.show(frame);
+        done(true);
+    }
     /// Shows a line of text instead of the picture (while connecting, say);
     /// an empty one goes back to the picture.
     fn status(&self, text: &str);
     /// Sends the mouse and keyboard input the window catches to `sink`,
     /// or keeps it to itself with `None`.
     fn set_input(&self, sink: Option<InputSink>);
+    /// Release local game controls even when a desktop switch skips a focus notification.
+    fn leave_desktop(&self) {}
     /// The pointer to show over the picture, standing in for the other
     /// computer's; none while that one is in the picture.
     fn pointer(&self, _shape: Option<PointerShape>) {}
@@ -253,6 +312,13 @@ pub trait Viewer: Send + Sync {
     /// How the connection is doing, about once a second while streaming;
     /// `None` once it ends.
     fn signal(&self, _signal: Option<Signal>) {}
+    /// Whether how the connection is doing stays on the screen, over a
+    /// corner of the picture, while streaming (and not only in the notch);
+    /// the notch offers it as a button.
+    fn pin_signal(&self, _pinned: bool) {}
+    /// Where to send the person's choice to keep it on the screen or not,
+    /// or nowhere with `None`.
+    fn set_pin_signal(&self, _choose: Option<PinSink>) {}
 }
 
 /// Everything screen sharing needs from the OS.
@@ -563,13 +629,18 @@ pub fn resize(frame: &Frame, width: u32, height: u32) -> Frame {
 /// window, which would blur text it stretches. Bigger frames stay as they
 /// are.
 pub fn enlarge_to_fit(frame: Frame, screen: (u32, u32)) -> Frame {
+    let (w, h) = enlarged_size(&frame, screen);
+    if (w, h) == (frame.width, frame.height) { frame } else { resize(&frame, w, h) }
+}
+
+pub(crate) fn enlarged_size(frame: &Frame, screen: (u32, u32)) -> (u32, u32) {
     let (w, h) = (f64::from(frame.width), f64::from(frame.height));
     let scale = (f64::from(screen.0) / w).min(f64::from(screen.1) / h);
     let (fw, fh) = ((w * scale).round() as u32, (h * scale).round() as u32);
     if !scale.is_finite() || fw <= frame.width || fh <= frame.height {
-        return frame;
+        return (frame.width, frame.height);
     }
-    resize(&frame, fw, fh)
+    (fw, fh)
 }
 
 // BT.709 in limited range, the usual for HD video, in 8.8 fixed point.
@@ -848,6 +919,7 @@ impl Screens for MemoryScreens {
             shortcuts: Mutex::default(),
             sound: Mutex::default(),
             signal: Mutex::default(),
+            pin: Mutex::default(),
         });
         self.lock().viewers.push(v.clone());
         Ok(v)
@@ -986,6 +1058,9 @@ pub struct MemoryViewer {
     /// The sound button as it shows, and where it sends the choice.
     sound: Mutex<(Option<bool>, Option<SoundSink>)>,
     signal: Mutex<Option<Signal>>,
+    /// Whether the connection's numbers stay on the screen, and where the
+    /// choice goes.
+    pin: Mutex<(bool, Option<PinSink>)>,
 }
 
 impl MemoryViewer {
@@ -1033,6 +1108,23 @@ impl MemoryViewer {
     pub fn choose_sound(&self, on: bool) -> bool {
         let choose = self.sound.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
         choose.map(|choose| choose(on)).is_some()
+    }
+
+    /// Whether the connection's numbers stay on the screen.
+    pub fn signal_pinned(&self) -> bool {
+        self.pin.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Plays the person pressing the button that keeps the connection's
+    /// numbers on the screen (`true`) or not: true if the window had
+    /// somewhere to tell.
+    pub fn choose_pin(&self, pinned: bool) -> bool {
+        let choose = {
+            let mut pin = self.pin.lock().unwrap_or_else(|e| e.into_inner());
+            pin.0 = pinned;
+            pin.1.clone()
+        };
+        choose.map(|choose| choose(pinned)).is_some()
     }
 
     /// Plays the person using mouse or keyboard on the window: true if the
@@ -1087,11 +1179,52 @@ impl Viewer for MemoryViewer {
     fn signal(&self, signal: Option<Signal>) {
         *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = signal;
     }
+
+    fn pin_signal(&self, pinned: bool) {
+        self.pin.lock().unwrap_or_else(|e| e.into_inner()).0 = pinned;
+    }
+
+    fn set_pin_signal(&self, choose: Option<PinSink>) {
+        self.pin.lock().unwrap_or_else(|e| e.into_inner()).1 = choose;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_against_an_edge_goes_on_to_the_monitor_there() {
+        // Three side by side, the middle one main and taller:
+        // [ 0: 1920x1080 at -1920,180 ][ 1: 2560x1440 ][ 2: 1920x1080 at 2560,0 ]
+        let m = |w, h, x, y| Monitor { width: w, height: h, primary: (x, y) == (0, 0), place: Some((x, y)) };
+        let all = [m(1920, 1080, -1920, 180), m(2560, 1440, 0, 0), m(1920, 1080, 2560, 0)];
+        // Shown at 1280x720 (half size); against the right edge halfway
+        // down, row 720 of monitor 1: row 720 of monitor 2, just in from
+        // its left edge.
+        let (to, (x, y)) = crossing(&all, 1, (1279, 360), (1280, 720)).unwrap();
+        assert_eq!(to, 2);
+        assert!((x - LANDING_IN).abs() < 1e-9);
+        assert!((y - 720.5 / 1080.0).abs() < 1e-3, "{y}");
+        // Past the edge (the pointer outside the picture) counts too.
+        assert_eq!(crossing(&all, 1, (1400, 360), (1280, 720)).map(|c| c.0), Some(2));
+        // To the left, at row 720 of monitor 0's 180..1260: its row 540.
+        let (to, (x, y)) = crossing(&all, 1, (0, 360), (1280, 720)).unwrap();
+        assert_eq!(to, 0);
+        assert!((x - (1.0 - LANDING_IN)).abs() < 1e-9);
+        assert!((y - 540.5 / 1080.0).abs() < 1e-3, "{y}");
+        // Left of the top of monitor 1, monitor 0 isn't there: nowhere.
+        assert_eq!(crossing(&all, 1, (0, 40), (1280, 720)), None);
+        // Away from the edges, above or below them: nowhere.
+        assert_eq!(crossing(&all, 1, (640, 360), (1280, 720)), None);
+        assert_eq!(crossing(&all, 1, (640, 0), (1280, 720)), None);
+        assert_eq!(crossing(&all, 1, (640, 719), (1280, 720)), None);
+        // And back from monitor 2.
+        assert_eq!(crossing(&all, 2, (0, 500), (1920, 1080)).map(|c| c.0), Some(1));
+        // Without places (an older computer): nowhere.
+        let unknown = all.map(|m| Monitor { place: None, ..m });
+        assert_eq!(crossing(&unknown, 1, (1279, 360), (1280, 720)), None);
+    }
 
     #[test]
     fn colors_survive_nv12_both_ways() {

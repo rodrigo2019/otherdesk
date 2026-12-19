@@ -6,6 +6,7 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
@@ -149,15 +150,46 @@ fn sample_of(bytes: &[u8], time: i64) -> windows::core::Result<IMFSample> {
     }
 }
 
-fn bytes_of(sample: &IMFSample, out: &mut Vec<u8>) -> windows::core::Result<()> {
+// A transform can return zero or several samples on any call. Keep
+// their boundaries and pair the two streams before sending or displaying.
+// Drivers without output timestamps use the declared no-B-frame order.
+struct Timed<T> {
+    time: Option<i64>,
+    data: T,
+}
+
+type Samples = VecDeque<Timed<Vec<u8>>>;
+const MAX_SKEW: usize = 3;
+
+fn invalid_pair() -> windows::core::Error {
+    windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)
+}
+
+fn pair<T>(a: &mut VecDeque<Timed<T>>, b: &mut VecDeque<Timed<T>>) -> windows::core::Result<Option<(T, T)>> {
+    let (Some(x), Some(y)) = (a.front(), b.front()) else { return Ok(None) };
+    if let (Some(t), Some(u)) = (x.time, y.time)
+        && t != u
+    {
+        return Err(invalid_pair());
+    }
+    Ok(Some((a.pop_front().unwrap().data, b.pop_front().unwrap().data)))
+}
+
+fn bytes_of(sample: &IMFSample, out: &mut Samples) -> windows::core::Result<()> {
+    if out.len() >= MAX_SKEW {
+        return Err(invalid_pair());
+    }
     // SAFETY: reads `len` bytes from the locked buffer.
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer()?;
         let mut ptr = std::ptr::null_mut();
         let mut len = 0u32;
         buffer.Lock(&mut ptr, None, Some(&mut len))?;
-        out.extend_from_slice(std::slice::from_raw_parts(ptr, len as usize));
+        let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
         buffer.Unlock()?;
+        if !data.is_empty() {
+            out.push_back(Timed { time: sample.GetSampleTime().ok(), data });
+        }
         Ok(())
     }
 }
@@ -352,20 +384,21 @@ impl MfEncoder {
 
     /// Sets the quantizer of the pictures from now on (with a fixed one),
     /// or the coarsest it may use (with a bitrate).
-    fn quantizer(&mut self, rate: Rate, qp: u8) {
-        let Some(c) = &self.api else { return };
+    fn quantizer(&mut self, rate: Rate, qp: u8) -> bool {
+        let Some(c) = &self.api else { return false };
         // SAFETY: documented encoder settings, which some encoders refuse.
         unsafe {
-            let _ = match rate {
+            match rate {
                 Rate::Quality { .. } => c.SetValue(&CODECAPI_AVEncVideoEncodeQP, &VARIANT::from(u64::from(qp))),
                 Rate::Bitrate(_) => c.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(u32::from(qp))),
-            };
+            }
+            .is_ok()
         }
     }
 
     /// Handles the asynchronous encoder's events until there are none, or,
     /// with `block`, until it wants input.
-    fn pump(&mut self, out: &mut Vec<u8>, block: bool) -> windows::core::Result<()> {
+    fn pump(&mut self, out: &mut Samples, block: bool) -> windows::core::Result<()> {
         let Some(events) = &self.events else { return Ok(()) };
         loop {
             // SAFETY: reading events from the transform's event queue.
@@ -394,8 +427,7 @@ impl MfEncoder {
 
     /// Hands the encoder a picture; a synchronous one encodes it into `out`
     /// right away.
-    fn submit(&mut self, nv12: &[u8], keyframe: bool, out: &mut Vec<u8>) -> windows::core::Result<()> {
-        let time = i64::try_from(self.started.elapsed().as_nanos() / 100).unwrap_or(i64::MAX);
+    fn submit(&mut self, nv12: &[u8], keyframe: bool, time: i64, out: &mut Samples) -> windows::core::Result<()> {
         let sample = sample_of(nv12, time)?;
         if keyframe && let Some(c) = &self.api {
             // SAFETY: a documented encoder setting.
@@ -428,7 +460,7 @@ impl MfEncoder {
 
     /// Waits until `until` for an asynchronous encoder to add to `out`,
     /// if it hasn't since `had` bytes.
-    fn collect(&mut self, out: &mut Vec<u8>, had: usize, until: Instant) -> windows::core::Result<()> {
+    fn collect(&mut self, out: &mut Samples, had: usize, until: Instant) -> windows::core::Result<()> {
         if self.events.is_none() {
             return Ok(());
         }
@@ -441,7 +473,7 @@ impl MfEncoder {
         }
     }
 
-    fn drain(&mut self, out: &mut Vec<u8>) -> windows::core::Result<()> {
+    fn drain(&mut self, out: &mut Samples) -> windows::core::Result<()> {
         while let Some(sample) = take_output(&self.mft, |_| Ok(()))? {
             bytes_of(&sample, out)?;
         }
@@ -516,8 +548,9 @@ pub(crate) struct MfVideoEncoder {
     nv12: Vec<u8>,
     nv12_aux: Vec<u8>,
     /// What each made and isn't sent yet: a pair goes out together.
-    out: Vec<u8>,
-    out_aux: Vec<u8>,
+    out: Samples,
+    out_aux: Samples,
+    resync: bool,
 }
 
 impl MfVideoEncoder {
@@ -538,22 +571,30 @@ impl MfVideoEncoder {
             height,
             nv12: Vec::new(),
             nv12_aux: Vec::new(),
-            out: Vec::new(),
-            out_aux: Vec::new(),
+            out: Samples::new(),
+            out_aux: Samples::new(),
+            resync: false,
         })
     }
 
     /// What is ready to send: the picture, or both halves of it.
     fn ready(&mut self) -> Vec<u8> {
         let Some(aux) = &mut self.aux else {
-            let data = std::mem::take(&mut self.out);
-            return self.main.with_header(data);
+            return self.out.pop_front().map(|p| self.main.with_header(p.data)).unwrap_or_default();
         };
-        if self.out.is_empty() || self.out_aux.is_empty() {
-            return Vec::new();
-        }
-        let main = self.main.with_header(std::mem::take(&mut self.out));
-        let second = aux.with_header(std::mem::take(&mut self.out_aux));
+        let (main, second) = match pair(&mut self.out, &mut self.out_aux) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Vec::new(),
+            Err(_) => {
+                // Broken prediction chains must resume from a keyframe.
+                self.out.clear();
+                self.out_aux.clear();
+                self.resync = true;
+                return Vec::new();
+            }
+        };
+        let main = self.main.with_header(main);
+        let second = aux.with_header(second);
         let mut data = Vec::with_capacity(4 + main.len() + second.len());
         data.extend_from_slice(&(main.len() as u32).to_be_bytes());
         data.extend(main);
@@ -569,9 +610,12 @@ impl MfVideoEncoder {
         // Both are given their picture before waiting for either, so a
         // graphics chip encodes them at once.
         let had = (self.out.len(), self.out_aux.len());
-        self.main.submit(&self.nv12, keyframe, &mut self.out)?;
+        let time = i64::try_from(self.main.started.elapsed().as_nanos() / 100).unwrap_or(i64::MAX);
+        let keyframe = keyframe || self.resync;
+        self.resync = false;
+        self.main.submit(&self.nv12, keyframe, time, &mut self.out)?;
         if let Some(aux) = &mut self.aux {
-            aux.submit(&self.nv12_aux, keyframe, &mut self.out_aux)?;
+            aux.submit(&self.nv12_aux, keyframe, time, &mut self.out_aux)?;
         }
         // The picture usually comes out within a few milliseconds; wait
         // for it a little rather than a whole frame.
@@ -610,6 +654,16 @@ impl Encoder for MfVideoEncoder {
         }
     }
 
+    fn set_qp(&mut self, qp: u8) -> bool {
+        let rate = self.options.rate;
+        let Rate::Quality { .. } = rate else {
+            return false;
+        };
+        let main = self.main.quantizer(rate, qp);
+        let aux = self.aux.as_mut().is_none_or(|aux| aux.quantizer(rate, qp));
+        main && aux
+    }
+
     fn format(&self) -> VideoFormat {
         self.options.format
     }
@@ -617,6 +671,7 @@ impl Encoder for MfVideoEncoder {
 
 /// A decoded picture in NV12, as the decoder left it.
 struct Nv12<'a> {
+    time: Option<i64>,
     data: &'a [u8],
     /// Bytes per row.
     pitch: usize,
@@ -647,6 +702,7 @@ struct MfDecoder {
     /// Rows per plane and bytes per row of the decoder's output.
     rows: u32,
     pitch: u32,
+    next_time: i64,
     _runtime: Runtime,
 }
 
@@ -670,7 +726,7 @@ impl MfDecoder {
             }
             let input = video_type(subtype(codec), width, height).map_err(fail("starting the video decoder"))?;
             mft.SetInputType(0, &input, 0).map_err(fail("starting the video decoder"))?;
-            let mut decoder = MfDecoder { mft, rows: 0, pitch: 0, _runtime: runtime };
+            let mut decoder = MfDecoder { mft, rows: 0, pitch: 0, next_time: 0, _runtime: runtime };
             decoder.pick_output().map_err(fail("starting the video decoder"))?;
             decoder
                 .mft
@@ -690,7 +746,8 @@ impl MfDecoder {
     /// Decodes `data`, handing each picture it completes to `each`; what
     /// it made of the last one.
     fn decode<R>(&mut self, data: &[u8], mut each: impl FnMut(Nv12) -> R) -> windows::core::Result<Option<R>> {
-        let sample = sample_of(data, 0)?;
+        let sample = sample_of(data, self.next_time)?;
+        self.next_time += SECOND / i64::from(FPS);
         let mut last = None;
         // SAFETY: a synchronous transform, fed and drained in turn.
         unsafe {
@@ -726,6 +783,7 @@ impl MfDecoder {
     fn open<R>(&self, sample: &IMFSample, each: impl FnOnce(Nv12) -> R) -> windows::core::Result<R> {
         // SAFETY: the locked buffer holds both NV12 planes at `pitch`.
         unsafe {
+            let time = sample.GetSampleTime().ok();
             let buffer = sample.ConvertToContiguousBuffer()?;
             let rows = self.rows as usize;
             if let Ok(two_d) = buffer.cast::<IMF2DBuffer>() {
@@ -734,7 +792,7 @@ impl MfDecoder {
                 two_d.Lock2D(&mut ptr, &mut pitch)?;
                 let pitch = pitch.unsigned_abs() as usize;
                 let data = std::slice::from_raw_parts(ptr, pitch * rows * 3 / 2);
-                let r = each(Nv12 { data, pitch, chroma_row: rows });
+                let r = each(Nv12 { time, data, pitch, chroma_row: rows });
                 two_d.Unlock2D()?;
                 return Ok(r);
             }
@@ -742,10 +800,39 @@ impl MfDecoder {
             let mut len = 0u32;
             buffer.Lock(&mut ptr, None, Some(&mut len))?;
             let data = std::slice::from_raw_parts(ptr, len as usize);
-            let r = each(Nv12 { data, pitch: self.pitch as usize, chroma_row: rows });
+            let r = each(Nv12 { time, data, pitch: self.pitch as usize, chroma_row: rows });
             buffer.Unlock()?;
             Ok(r)
         }
+    }
+}
+
+#[derive(Default)]
+struct Plane {
+    bytes: Vec<u8>,
+    pitch: usize,
+    row: usize,
+}
+
+#[derive(Default)]
+struct Planes {
+    queue: VecDeque<Timed<Plane>>,
+    spare: Plane,
+    overflow: bool,
+}
+
+impl Planes {
+    fn push(&mut self, p: Nv12) {
+        if self.queue.len() >= MAX_SKEW {
+            self.overflow = true;
+            return;
+        }
+        let mut data = std::mem::take(&mut self.spare);
+        data.bytes.clear();
+        data.bytes.extend_from_slice(p.data);
+        data.pitch = p.pitch;
+        data.row = p.chroma_row;
+        self.queue.push_back(Timed { time: p.time, data });
     }
 }
 
@@ -754,16 +841,14 @@ pub(crate) struct MfVideoDecoder {
     format: VideoFormat,
     /// The decoders, made for the size of the pictures arriving.
     made: Option<(MfDecoder, Option<MfDecoder>, u32, u32)>,
-    /// The first picture of a pair, kept until the second decodes: its
-    /// NV12, pitch and chroma row.
-    held: (Vec<u8>, usize, usize),
+    held: [Planes; 2],
 }
 
 impl MfVideoDecoder {
     pub fn new(format: VideoFormat) -> Result<Self> {
         // Fails now, rather than at the first picture, if there is none.
         MfDecoder::new(format.codec, 1280, 720)?;
-        Ok(MfVideoDecoder { format, made: None, held: (Vec::new(), 0, 0) })
+        Ok(MfVideoDecoder { format, made: None, held: Default::default() })
     }
 
     fn feed(&mut self, data: &[u8], width: u32, height: u32) -> Result<Option<Frame>> {
@@ -771,7 +856,7 @@ impl MfVideoDecoder {
             let codec = self.format.codec;
             let aux = if self.format.full_chroma { Some(MfDecoder::new(codec, width, height)?) } else { None };
             self.made = Some((MfDecoder::new(codec, width, height)?, aux, width, height));
-            self.held.0.clear();
+            self.held = Default::default();
         }
         let (main, aux, _, _) = self.made.as_mut().expect("just made");
         Self::decode_with(main, aux.as_mut(), &mut self.held, data, width, height).map_err(fail("decoding video"))
@@ -780,7 +865,7 @@ impl MfVideoDecoder {
     fn decode_with(
         main: &mut MfDecoder,
         aux: Option<&mut MfDecoder>,
-        held: &mut (Vec<u8>, usize, usize),
+        held: &mut [Planes; 2],
         data: &[u8],
         width: u32,
         height: u32,
@@ -794,34 +879,31 @@ impl MfVideoDecoder {
         let bad = || windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG);
         let len = data.first_chunk::<4>().map(|b| u32::from_be_bytes(*b) as usize).ok_or_else(bad)?;
         let (first, second) = data[4..].split_at_checked(len).ok_or_else(bad)?;
-        // The two decode at once, on threads of their own.
-        let mut second_out = Vec::new();
-        let mut second_layout = (0, 0);
-        let (first_done, second_done) = std::thread::scope(|scope| {
-            let other = scope.spawn(|| {
-                aux.decode(second, |p| {
-                    second_out.clear();
-                    second_out.extend_from_slice(p.data);
-                    second_layout = (p.pitch, p.chroma_row);
-                })
-            });
-            let first_done = main.decode(first, |p| {
-                held.0.clear();
-                held.0.extend_from_slice(p.data);
-                (held.1, held.2) = (p.pitch, p.chroma_row);
-            });
-            (first_done, other.join().unwrap_or(Ok(None)))
-        });
-        first_done?;
-        if second_done?.is_none() || held.0.is_empty() {
+        let [a, b] = held;
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| aux.decode(second, |p| b.push(p)));
+            main.decode(first, |p| a.push(p))?;
+            other.join().map_err(|_| invalid_pair())??;
+            Ok::<_, windows::core::Error>(())
+        })?;
+        if a.overflow || b.overflow {
+            return Err(invalid_pair());
+        }
+        // Only fully decoded pairs may be superseded. An unmatched
+        // picture stays in its own queue until its counterpart arrives.
+        let mut complete = false;
+        while let Some((x, y)) = pair(&mut a.queue, &mut b.queue)? {
+            a.spare = x;
+            b.spare = y;
+            complete = true;
+        }
+        if !complete {
             return Ok(None);
         }
-        let p = Nv12 { data: &second_out, pitch: second_layout.0, chroma_row: second_layout.1 };
-        Ok(Some({
-            let w = (width as usize).min(p.pitch).min(held.1) as u32 & !1;
-            let h = (height as usize).min(p.chroma_row).min(held.2) as u32 & !1;
-            nv12_pair_to_bgra((&held.0, held.1, held.2), (p.data, p.pitch, p.chroma_row), w, h)
-        }))
+        let (x, y) = (&a.spare, &b.spare);
+        let w = (width as usize).min(x.pitch).min(y.pitch) as u32 & !1;
+        let h = (height as usize).min(x.row).min(y.row) as u32 & !1;
+        Ok(Some(nv12_pair_to_bgra((&x.bytes, x.pitch, x.row), (&y.bytes, y.pitch, y.row), w, h)))
     }
 }
 
@@ -876,6 +958,22 @@ mod tests {
         let want = picture(w, h, step);
         let diff: u64 = want.bgra.iter().zip(&got.bgra).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
         diff as f64 / want.bgra.len() as f64
+    }
+
+    #[test]
+    fn delayed_color_never_borrows_a_newer_picture() {
+        let stamp = |id| Timed { time: Some(id), data: id };
+        let mut main = VecDeque::from([stamp(1), stamp(2)]);
+        let mut color = VecDeque::new();
+        assert_eq!(pair(&mut main, &mut color).unwrap(), None);
+        color.push_back(stamp(1));
+        assert_eq!(pair(&mut main, &mut color).unwrap(), Some((1, 1)));
+        color.push_back(stamp(2));
+        color.push_back(stamp(3));
+        assert_eq!(pair(&mut main, &mut color).unwrap(), Some((2, 2)));
+        assert_eq!(pair(&mut main, &mut color).unwrap(), None);
+        main.push_back(stamp(4));
+        assert!(pair(&mut main, &mut color).is_err());
     }
 
     #[test]

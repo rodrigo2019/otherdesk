@@ -10,14 +10,18 @@
 //! computer too. Ctrl+Win+Left/Right still switch desktops here (the
 //! viewer presses them itself); leaving lets go of every key on the other
 //! side. A small tab at the top picks which of the other computer's
-//! monitors shows.
+//! monitors shows; a drag held against the edge of one goes on to the
+//! monitor that touches it there, as it would over there.
 
 #![allow(unsafe_code)]
+
+mod scale;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -31,10 +35,11 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FillRect, GetMonitorInfoW,
-    GetStockObject, HBRUSH, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FillRect,
+    GetMonitorInfoW, GetStockObject, HBRUSH, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -46,30 +51,34 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RMENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
-use windows::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
     GetWindowThreadProcessId, HC_ACTION, HWND_TOP, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP,
     IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LWA_ALPHA, LoadCursorW, MSG, MoveWindow, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    PostThreadMessageW, RegisterClassW, SC_KEYMENU, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_POPUP, WindowFromPoint,
+    KillTimer, LLKHF_EXTENDED, LWA_ALPHA, LoadCursorW, MSG, MoveWindow, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_KEYMENU, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetCursor, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
+    WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_POPUP, WindowFromPoint,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetMessageExtraInfo, WM_INPUT};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, w};
 
+use super::game::GameMouse;
 use super::keymap::{usage, usage_of};
 use super::notch::{self, Notch};
+use super::stats::Stats;
 use crate::Result;
 use crate::clipboard::os_error;
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputSink, MouseButton, Shortcut};
-use crate::screen::{Frame, Monitor, PickSink, PointerShape, Signal, SoundSink, ThumbnailSink, Viewer};
+use crate::screen::{
+    Frame, Monitor, PickSink, PinSink, PointerShape, Signal, SoundSink, ThumbnailSink, Viewer, crossing,
+};
 
 const WM_UPDATE: u32 = WM_APP + 1;
 const WM_QUIT_VIEWER: u32 = WM_APP + 2;
@@ -77,19 +86,43 @@ const WM_POINTER_SHAPE: u32 = WM_APP + 3;
 const WM_MONITORS: u32 = WM_APP + 4;
 const WM_THUMBNAILS: u32 = WM_APP + 5;
 /// Input started or stopped going to the other computer, or what the
-/// notch's buttons offer changed.
+/// notch's buttons offer changed (the stats kept on the screen too).
 const WM_INPUT_CHANGED: u32 = WM_APP + 6;
 /// How the connection is doing changed.
 const WM_SIGNAL: u32 = WM_APP + 7;
+const WM_START_GAME: u32 = WM_APP + 8;
+const WM_END_GAME: u32 = WM_APP + 9;
+const TIMER_GAME: usize = 2;
+/// The window's timer for a drag resting against an edge.
+const TIMER_CROSS: usize = 1;
+/// How long a drag rests against the edge of the monitor showing before
+/// it goes on to the one that touches it there: long enough that
+/// reaching the edge on the way to something there doesn't.
+const CROSS_AFTER: Duration = Duration::from_millis(300);
+/// After it went on to another monitor, how long before it can go on
+/// again: that one's picture takes a moment to come.
+const CROSS_AGAIN_AFTER: Duration = Duration::from_millis(700);
+/// Just after going on, the pointer's place comes from Windows rather
+/// than from moves made before it was put down over there.
+const LANDING: Duration = Duration::from_millis(150);
 const FRAME_CLASS: PCWSTR = w!("OtherdeskViewer");
 const PICTURE_CLASS: PCWSTR = w!("OtherdeskViewerPicture");
+
+struct PendingFrame {
+    image: Frame,
+    done: Box<dyn FnOnce(bool) + Send>,
+}
 
 /// What other threads hand the window.
 #[derive(Default)]
 struct Slot {
-    frame: Option<Frame>,
+    frame: Option<PendingFrame>,
     status: Option<String>,
     input: Option<InputSink>,
+    /// Requests game mode exit on the window thread while it owns the mouse.
+    game: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Keys still down after leaving a game. Ignore repeats until key-up.
+    muted: Held,
     /// The shortcuts the other computer can do, offered while it takes
     /// our input.
     shortcuts: Vec<Shortcut>,
@@ -117,8 +150,12 @@ struct Slot {
     sound: Option<bool>,
     /// Where to tell the person's choice to play it or not.
     choose_sound: Option<SoundSink>,
-    /// How the connection is doing, for the notch.
+    /// How the connection is doing, for the notch and the stats.
     signal: Option<Signal>,
+    /// Whether the connection's stats stay on the screen.
+    pinned: bool,
+    /// Where to tell the person's choice to keep them there or not.
+    choose_pin: Option<PinSink>,
 }
 
 pub(crate) struct WindowViewer {
@@ -165,9 +202,14 @@ impl WindowViewer {
 
 impl Viewer for WindowViewer {
     fn show(&self, frame: Frame) {
-        let first = self.slot().frame.replace(frame).is_none();
-        // One message wakes the window for however many pictures arrived.
-        if first {
+        self.present(frame, Box::new(|_| {}));
+    }
+
+    fn present(&self, frame: Frame, done: Box<dyn FnOnce(bool) + Send>) {
+        let replaced = self.slot().frame.replace(PendingFrame { image: frame, done });
+        if let Some(old) = replaced {
+            (old.done)(false);
+        } else {
             self.post(WM_UPDATE);
         }
     }
@@ -178,11 +220,12 @@ impl Viewer for WindowViewer {
     }
 
     fn set_input(&self, sink: Option<InputSink>) {
-        let on = sink.is_some();
-        let was = std::mem::replace(&mut self.slot().input, sink).is_some();
-        if on != was {
-            self.post(WM_INPUT_CHANGED);
-        }
+        reset_input(&self.slot, |s| s.input = sink);
+        self.post(WM_INPUT_CHANGED);
+    }
+
+    fn leave_desktop(&self) {
+        self.post(WM_END_GAME);
     }
 
     fn shortcuts(&self, offered: &[Shortcut]) {
@@ -237,6 +280,17 @@ impl Viewer for WindowViewer {
         }
     }
 
+    fn pin_signal(&self, pinned: bool) {
+        let before = std::mem::replace(&mut self.slot().pinned, pinned);
+        if before != pinned {
+            self.post(WM_INPUT_CHANGED);
+        }
+    }
+
+    fn set_pin_signal(&self, choose: Option<PinSink>) {
+        self.slot().choose_pin = choose;
+    }
+
     fn thumbnail(&self, monitor: usize, frame: Frame) {
         let mut slot = self.slot();
         slot.thumbnails_came.retain(|(m, _)| *m != monitor);
@@ -268,14 +322,27 @@ struct Window {
     pointer: Option<(u16, u16)>,
     /// Takes the keyboard while the window is in front.
     keys: Option<KeyThread>,
+    game: Option<GameMouse>,
     /// The tab at the top that picks which monitor shows.
     notch: Notch,
+    /// The connection's stats, in a corner, when asked for.
+    stats: Stats,
+    /// The other computer's monitors, and which one shows.
+    monitors: Vec<Monitor>,
+    showing: usize,
+    /// A drag resting against an edge: the monitor it goes on to once it
+    /// rested there long enough.
+    crossing: Option<usize>,
+    /// When a drag last went on to another monitor.
+    crossed: Option<Instant>,
 }
 
 struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap: Option<(IDXGISwapChain1, u32, u32)>,
+    scaler: Option<scale::Scaler>,
+    software_scale: bool,
 }
 
 thread_local! {
@@ -323,6 +390,10 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
         )
         .map_err(fail)?;
         let (pick_slot, ask_slot, key_slot, sound_slot) = (slot.clone(), slot.clone(), slot.clone(), slot.clone());
+        let pin_slot = slot.clone();
+        let owner = hwnd.0 as isize;
+        // Made first, so the notch opens over it.
+        let stats = Stats::create(hwnd, instance)?;
         let notch = Notch::create(
             hwnd,
             instance,
@@ -351,6 +422,22 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                         choose(on);
                     }
                 }),
+                game: Box::new(move || {
+                    let _ = PostMessageW(Some(HWND(owner as *mut _)), WM_START_GAME, WPARAM(0), LPARAM(0));
+                }),
+                pin: Box::new(move |on| {
+                    let choose = {
+                        let mut slot = lock(&pin_slot);
+                        slot.pinned = on;
+                        slot.choose_pin.clone()
+                    };
+                    if let Some(choose) = choose {
+                        choose(on);
+                    }
+                    // The stats follow, from the window's own messages
+                    // (posting to it is harmless once it is gone).
+                    let _ = PostMessageW(Some(HWND(owner as *mut _)), WM_INPUT_CHANGED, WPARAM(0), LPARAM(0));
+                }),
             },
         )?;
         WINDOW.with(|w| {
@@ -363,7 +450,13 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                 gpu: None,
                 pointer: None,
                 keys: None,
+                game: None,
                 notch,
+                stats,
+                monitors: Vec::new(),
+                showing: 0,
+                crossing: None,
+                crossed: None,
             })
         });
         // The keyboard hook stays as long as the window: Windows doesn't
@@ -536,22 +629,55 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 };
                 lock(&w.slot).monitors = None;
                 if let Some((list, showing)) = given {
+                    w.monitors.clone_from(&list);
+                    w.showing = showing;
                     w.notch.set_monitors(list, showing, wanted);
                 }
                 Some(LRESULT(0))
             }
+            WM_START_GAME => {
+                w.start_game();
+                Some(LRESULT(0))
+            }
+            WM_END_GAME => {
+                w.end_game();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == TIMER_GAME => {
+                if w.game.as_ref().is_some_and(|mouse| !mouse.active() || lock(&w.slot).game.is_none()) {
+                    w.end_game();
+                }
+                Some(LRESULT(0))
+            }
+            WM_INPUT => {
+                if wparam.0 == 0
+                    && let Some(event) = w.game.as_ref().and_then(|mouse| mouse.motion(lparam))
+                {
+                    w.send(event);
+                }
+                // DefWindowProc must clean up foreground raw input.
+                None
+            }
+            WM_TIMER if wparam.0 == TIMER_CROSS => {
+                w.cross();
+                Some(LRESULT(0))
+            }
             WM_INPUT_CHANGED => {
+                if lock(&w.slot).game.is_none() {
+                    w.end_game();
+                }
+                w.notch.set_game(w.sink().map(|_| w.game.is_some()));
                 let (keys, sound) = {
                     let slot = lock(&w.slot);
                     (if slot.input.is_some() { slot.shortcuts.clone() } else { Vec::new() }, slot.sound)
                 };
                 w.notch.set_keys(keys);
                 w.notch.set_sound(sound);
+                w.show_signal();
                 Some(LRESULT(0))
             }
             WM_SIGNAL => {
-                let signal = lock(&w.slot).signal.clone();
-                w.notch.set_signal(signal);
+                w.show_signal();
                 Some(LRESULT(0))
             }
             WM_THUMBNAILS => {
@@ -583,6 +709,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             WM_SIZE => {
                 w.layout();
                 w.notch.place();
+                w.stats.place();
                 None
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -613,6 +740,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             // Alt goes to the other computer; don't open a window menu here.
             WM_SYSCOMMAND if (wparam.0 & 0xFFF0) as u32 == SC_KEYMENU => Some(LRESULT(0)),
             WM_DISPLAYCHANGE => {
+                w.end_game();
                 let r = main_screen();
                 // SAFETY: resizing our own window.
                 unsafe {
@@ -632,9 +760,14 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             // Otherdesk closes it.
             WM_CLOSE => Some(LRESULT(0)),
             WM_QUIT_VIEWER => {
-                // SAFETY: our own window.
+                // WM_DESTROY re-enters this procedure while WINDOW is
+                // borrowed. Release input and stop the loop here too.
+                w.activated(false);
+                w.keys = None;
+                // SAFETY: our own window and message loop.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
+                    PostQuitMessage(0);
                 }
                 Some(LRESULT(0))
             }
@@ -664,6 +797,11 @@ fn send_input(slot: &Mutex<Slot>, event: InputEvent) {
             s.held = Held::default();
             return;
         };
+        // A disconnect can replace the sink before the window releases
+        // its mouse. Never send queued motion to the next connection.
+        if matches!(event, InputEvent::MouseMove { .. }) && s.game.is_none() {
+            return;
+        }
         if !s.held.track(&event) {
             return;
         }
@@ -674,9 +812,26 @@ fn send_input(slot: &Mutex<Slot>, event: InputEvent) {
 
 /// Lets go of every key and button on the other side.
 fn release_input(slot: &Mutex<Slot>) {
+    reset_input(slot, |_| {});
+}
+
+/// Change modes or streams atomically with draining the old holds.
+/// Deliver releases to the original sink, outside the slot lock.
+fn reset_input(slot: &Mutex<Slot>, change: impl FnOnce(&mut Slot)) {
     let (sink, events) = {
         let mut s = lock(slot);
-        (s.input.clone(), s.held.release_all())
+        let old = s.input.clone();
+        s.dead = None;
+        let releases = s.held.release_all();
+        if s.game.take().is_some() {
+            for event in &releases {
+                if let InputEvent::Key { usage, .. } = *event {
+                    s.muted.track(&InputEvent::Key { usage, pressed: true });
+                }
+            }
+        }
+        change(&mut s);
+        (old, releases)
     };
     if let Some(sink) = sink {
         for event in events {
@@ -868,9 +1023,32 @@ fn mask_windows_key() {
 /// true to keep it from this computer. `via` says which way it came, for
 /// the trace.
 fn key(slot: &Mutex<Slot>, scan: u32, extended: bool, pressed: bool, via: &str) -> bool {
-    let (sending, held) = {
-        let s = lock(slot);
-        (s.input.is_some(), s.held.clone())
+    let usage = (scan <= 0xFF).then(|| usage_of(scan as u16 | if extended { 0xE000 } else { 0 })).flatten();
+    let (sending, held, game) = {
+        let mut s = lock(slot);
+        if let Some(usage) = usage {
+            let event = InputEvent::Key { usage, pressed };
+            // A release may arrive during a disconnect, before the new
+            // stream is ready. Don't swallow the next fresh press.
+            if s.muted.has_key(usage) {
+                s.muted.track(&event);
+                return true;
+            }
+            if usage == usage::F8
+                && let Some(exit) = s.game.clone()
+            {
+                if pressed {
+                    s.muted.track(&event);
+                    drop(s);
+                    exit();
+                }
+                return true;
+            }
+            if s.game.is_some() && pressed && s.held.has_key(usage) {
+                return true;
+            }
+        }
+        (s.input.is_some(), s.held.clone(), s.game.is_some())
     };
     trace(format!(
         "key {scan:#x}{} {} via {via} (sending: {sending})",
@@ -889,12 +1067,10 @@ fn key(slot: &Mutex<Slot>, scan: u32, extended: bool, pressed: bool, via: &str) 
     if scan > 0xFF {
         return true;
     }
-    let scancode = scan as u16 | if extended { 0xE000 } else { 0 };
-    let usage = usage_of(scancode);
     let has = |u| held.has_key(u);
     let ctrl = has(usage::LEFT_CTRL) || has(usage::RIGHT_CTRL);
     let win = has(usage::LEFT_WIN) || has(usage::RIGHT_WIN);
-    // The one shortcut that stays here: switching desktops. Ctrl and Win
+    // Switching desktops stays here in either mode. Ctrl and Win
     // went to the other computer, so press the whole shortcut here.
     if ctrl && win && matches!(usage, Some(usage::LEFT | usage::RIGHT)) {
         if pressed {
@@ -905,7 +1081,7 @@ fn key(slot: &Mutex<Slot>, scan: u32, extended: bool, pressed: bool, via: &str) 
     // Typing (no shortcut held): the text this computer's layout makes,
     // so the other computer types what is on this keyboard. Let go of
     // the key, it sends nothing, as it was never pressed over there.
-    if pressed && !ctrl && !win && !has(usage::LEFT_ALT) {
+    if !game && pressed && !ctrl && !win && !has(usage::LEFT_ALT) {
         // SAFETY: plain queries.
         let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None)) };
         match typed(slot, &held, scan, extended, layout) {
@@ -999,6 +1175,20 @@ fn typed(slot: &Mutex<Slot>, held: &Held, scan: u32, extended: bool, layout: HKL
 }
 
 impl Window {
+    /// How the connection is doing, in the notch and, if the person keeps
+    /// them there, in the stats; the notch offers to keep them while there
+    /// is a connection to show.
+    fn show_signal(&self) {
+        let (signal, pinned) = {
+            let slot = lock(&self.slot);
+            (slot.signal.clone(), slot.pinned)
+        };
+        self.notch.set_pin(signal.is_some().then_some(pinned));
+        self.notch.set_signal(signal.clone());
+        self.stats.set_pinned(pinned);
+        self.stats.set_signal(signal);
+    }
+
     fn sink(&self) -> Option<InputSink> {
         lock(&self.slot).input.clone()
     }
@@ -1006,7 +1196,8 @@ impl Window {
     /// Shows the pointer standing in for the other computer's, or none
     /// while that one is in the picture.
     fn set_pointer(&self) {
-        let id = lock(&self.slot).pointer.map(|shape| match shape {
+        let pointer = if self.game.is_some() { None } else { lock(&self.slot).pointer };
+        let id = pointer.map(|shape| match shape {
             PointerShape::Arrow => IDC_ARROW,
             PointerShape::Text => IDC_IBEAM,
             PointerShape::Hand => IDC_HAND,
@@ -1029,9 +1220,54 @@ impl Window {
         send_input(&self.slot, event);
     }
 
+    fn start_game(&mut self) {
+        if self.game.is_some() || self.sink().is_none() || self.size.is_none() || !self.status.is_empty() {
+            return;
+        }
+        // A click on the non-activating tab can be the first click here.
+        // SAFETY: the user just selected Game on this viewer.
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        let Some(mouse) = GameMouse::start(self.hwnd, self.picture, TIMER_GAME) else {
+            trace("game mouse unavailable".into());
+            return;
+        };
+        self.stop_crossing();
+        self.pointer = None;
+        let owner = self.hwnd.0 as isize;
+        reset_input(&self.slot, |s| {
+            if s.input.is_some() {
+                s.game = Some(Arc::new(move || {
+                    // SAFETY: the viewer owns the mouse and releases it.
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(owner as *mut _)), WM_END_GAME, WPARAM(0), LPARAM(0));
+                    }
+                }));
+            }
+        });
+        self.game = Some(mouse);
+        self.notch.set_game(Some(true));
+        self.set_pointer();
+    }
+
+    fn end_game(&mut self) {
+        if self.game.is_some() {
+            self.release();
+        }
+    }
+
     /// Lets go of every key and button on the other side.
     fn release(&mut self) {
         release_input(&self.slot);
+        if self.game.take().is_some() {
+            self.pointer = None;
+            self.notch.set_game(self.sink().map(|_| false));
+            // SAFETY: avoid changing the cursor in the next application.
+            if unsafe { GetForegroundWindow() } == self.hwnd {
+                self.set_pointer();
+            }
+        }
         // SAFETY: harmless when we don't have the mouse.
         unsafe {
             let _ = ReleaseCapture();
@@ -1039,7 +1275,9 @@ impl Window {
     }
 
     fn activated(&mut self, active: bool) {
+        self.stop_crossing();
         if active {
+            lock(&self.slot).muted = Held::default();
             // A fresh hook, in case Windows quietly took the old one off
             // (it does, with hooks it thinks too slow). It also reads Caps
             // Lock again.
@@ -1076,27 +1314,129 @@ impl Window {
         key(&self.slot, scan, extended, pressed, "window").then_some(LRESULT(0))
     }
 
-    /// Where `lparam`'s point in the picture window is, 0 to 65535 both
-    /// ways.
-    fn spot(&self, lparam: LPARAM) -> (u16, u16) {
-        let (x, y) = (i32::from(lparam.0 as u16 as i16), i32::from((lparam.0 >> 16) as u16 as i16));
+    /// The picture window's size.
+    fn picture_size(&self) -> (i32, i32) {
         let mut r = RECT::default();
         // SAFETY: our own window.
         unsafe {
             let _ = GetClientRect(self.picture, &mut r);
         }
+        (r.right - r.left, r.bottom - r.top)
+    }
+
+    /// Where the pointer is now, in the picture window (outside it while
+    /// a drag holds the mouse).
+    fn pointer_now(&self) -> Option<(i32, i32)> {
+        let mut p = POINT::default();
+        // SAFETY: plain queries.
+        unsafe {
+            (GetCursorPos(&mut p).is_ok() && ScreenToClient(self.picture, &mut p).as_bool()).then_some((p.x, p.y))
+        }
+    }
+
+    /// Where point `at` of the picture window is, 0 to 65535 both ways.
+    fn spot(&self, (x, y): (i32, i32)) -> (u16, u16) {
+        let (w, h) = self.picture_size();
         let scale = |v: i32, size: i32| {
             let last = (size - 1).max(1);
             (i64::from(v.clamp(0, last)) * 65535 / i64::from(last)) as u16
         };
-        (scale(x, r.right - r.left), scale(y, r.bottom - r.top))
+        (scale(x, w), scale(y, h))
     }
 
     fn pointer_to(&mut self, lparam: LPARAM) {
-        let (x, y) = self.spot(lparam);
+        // Includes the implicit positioning before button events.
+        if self.game.is_some() {
+            return;
+        }
+        let mut at = (i32::from(lparam.0 as u16 as i16), i32::from((lparam.0 >> 16) as u16 as i16));
+        // Just after a drag went on to another monitor, a move from
+        // before may still come: it would land back on the edge there.
+        if self.crossed.is_some_and(|t| t.elapsed() < LANDING)
+            && let Some(now) = self.pointer_now()
+        {
+            at = now;
+        }
+        let (x, y) = self.spot(at);
         if self.pointer != Some((x, y)) {
             self.pointer = Some((x, y));
             self.send(InputEvent::MouseTo { x, y });
+        }
+        self.feel_edge(at);
+    }
+
+    /// The monitor a drag at `at` goes on to if it rests there, if any.
+    fn beyond(&self, at: (i32, i32)) -> Option<(usize, (f64, f64))> {
+        let dragging = {
+            let s = lock(&self.slot);
+            s.held.buttons() > 0 && s.pick.is_some()
+        };
+        if !dragging {
+            return None;
+        }
+        crossing(&self.monitors, self.showing, at, self.picture_size())
+    }
+
+    /// Starts waiting for a drag that came against an edge with another
+    /// monitor beyond it, or stops when it left.
+    fn feel_edge(&mut self, at: (i32, i32)) {
+        let goes = self.beyond(at).map(|(to, _)| to);
+        if goes == self.crossing {
+            return;
+        }
+        self.crossing = goes;
+        // SAFETY: our own window's timer.
+        unsafe {
+            if goes.is_some() {
+                let again = self.crossed.map_or(Duration::ZERO, |t| CROSS_AGAIN_AFTER.saturating_sub(t.elapsed()));
+                SetTimer(Some(self.hwnd), TIMER_CROSS, CROSS_AFTER.max(again).as_millis() as u32, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_CROSS);
+            }
+        }
+    }
+
+    fn stop_crossing(&mut self) {
+        if self.crossing.take().is_some() {
+            // SAFETY: our own window's timer.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_CROSS);
+            }
+        }
+    }
+
+    /// The drag rested against the edge: it goes on to the monitor beyond,
+    /// coming in where it went out, and the pointer here with it.
+    fn cross(&mut self) {
+        let Some(to) = self.crossing.take() else { return };
+        // SAFETY: our own window's timer.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CROSS);
+        }
+        let Some(at) = self.pointer_now() else { return };
+        let pick = lock(&self.slot).pick.clone();
+        let (Some(pick), Some((again, (fx, fy)))) = (pick, self.beyond(at)) else { return };
+        if again != to {
+            return;
+        }
+        trace(format!("a drag goes on from monitor {} to {to}", self.showing));
+        pick(to);
+        self.showing = to;
+        self.crossed = Some(Instant::now());
+        self.notch.set_monitors(self.monitors.clone(), to, true);
+        let (w, h) = self.picture_size();
+        let landing = ((fx * f64::from(w)) as i32, (fy * f64::from(h)) as i32);
+        // Over there first, after the monitor asked for: input waits
+        // there until it shows.
+        let (x, y) = self.spot(landing);
+        self.pointer = Some((x, y));
+        self.send(InputEvent::MouseTo { x, y });
+        let mut p = POINT { x: landing.0, y: landing.1 };
+        // SAFETY: our own window; moving the pointer this computer shows.
+        unsafe {
+            if ClientToScreen(self.picture, &mut p).as_bool() {
+                let _ = SetCursorPos(p.x, p.y);
+            }
         }
     }
 
@@ -1131,6 +1471,9 @@ impl Window {
                 let _ = ReleaseCapture();
             }
         }
+        if lock(&self.slot).held.buttons() == 0 {
+            self.stop_crossing();
+        }
     }
 
     fn update(&mut self) {
@@ -1140,6 +1483,9 @@ impl Window {
         };
         if let Some(text) = status {
             self.status = text;
+            if !self.status.is_empty() {
+                self.end_game();
+            }
             // SAFETY: our own windows.
             unsafe {
                 let _ = ShowWindow(
@@ -1149,10 +1495,17 @@ impl Window {
                 let _ = InvalidateRect(Some(self.hwnd), None, true);
             }
         }
-        if let Some(frame) = frame
-            && self.status.is_empty()
-            && let Err(e) = self.draw(&frame)
-        {
+        let Some(frame) = frame else {
+            return;
+        };
+        if !self.status.is_empty() {
+            (frame.done)(false);
+            return;
+        }
+        let result = self.draw(&frame.image);
+        (frame.done)(result.is_ok());
+        if let Err(e) = result {
+            self.end_game();
             self.status = format!("Can't show the picture: {e}");
             // SAFETY: our own windows.
             unsafe {
@@ -1163,7 +1516,9 @@ impl Window {
     }
 
     fn draw(&mut self, frame: &Frame) -> windows::core::Result<()> {
-        let (width, height) = (frame.width, frame.height);
+        let r = main_screen();
+        let screen = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+        let (width, height) = crate::screen::enlarged_size(frame, screen);
         if self.gpu.is_none() {
             self.gpu = Some(Gpu::new()?);
         }
@@ -1185,7 +1540,26 @@ impl Window {
                 }
             };
             let back: ID3D11Texture2D = swap.GetBuffer(0)?;
-            gpu.context.UpdateSubresource(&back, 0, None, frame.bgra.as_ptr().cast(), width * 4, 0);
+            let size = (width, height);
+            let enlarge = size != (frame.width, frame.height);
+            if enlarge
+                && !gpu.software_scale
+                && let Err(e) = gpu.upscale(frame, &back, size)
+            {
+                eprintln!("otherdesk: GPU enlargement unavailable, using CPU: {e}");
+                gpu.software_scale = true;
+                gpu.scaler = None;
+            }
+            if !enlarge || gpu.software_scale {
+                let scaled;
+                let picture = if enlarge {
+                    scaled = crate::screen::resize(frame, width, height);
+                    &scaled
+                } else {
+                    frame
+                };
+                gpu.context.UpdateSubresource(&back, 0, None, picture.bgra.as_ptr().cast(), width * 4, 0);
+            }
             swap.Present(0, DXGI_PRESENT(0)).ok()?;
         }
         if self.size != Some((width, height)) {
@@ -1273,7 +1647,16 @@ impl Gpu {
             device: device.expect("D3D11CreateDevice succeeded"),
             context: context.expect("D3D11CreateDevice succeeded"),
             swap: None,
+            scaler: None,
+            software_scale: false,
         })
+    }
+
+    fn upscale(&mut self, frame: &Frame, target: &ID3D11Texture2D, size: (u32, u32)) -> windows::core::Result<()> {
+        if self.scaler.is_none() {
+            self.scaler = Some(scale::Scaler::new(&self.device)?);
+        }
+        self.scaler.as_mut().unwrap().draw(&self.device, &self.context, frame, target, size)
     }
 
     /// A swap chain the size of the picture; the window it draws in is
@@ -1312,6 +1695,85 @@ mod tests {
 
     use super::*;
     use crate::win32::keymap::usage;
+
+    #[test]
+    fn game_keys_stay_down_until_released_including_printable_keys() {
+        let (tx, rx) = mpsc::channel();
+        let slot = Mutex::new(Slot {
+            input: Some(Arc::new(move |e| tx.send(e).unwrap())),
+            game: Some(Arc::new(|| panic!("unexpected exit"))),
+            ..Default::default()
+        });
+        for (scan, usage) in [(0x11, 0x1A), (0x1E, 4), (0x1F, 0x16), (0x20, 7), (0x39, 0x2C)] {
+            assert!(key(&slot, scan, false, true, "test"));
+            assert!(key(&slot, scan, false, true, "repeat"));
+            assert!(lock(&slot).held.has_key(usage));
+            assert!(key(&slot, scan, false, false, "test"));
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [InputEvent::Key { usage, pressed: true }, InputEvent::Key { usage, pressed: false },]
+            );
+        }
+        assert!(lock(&slot).held.is_empty());
+    }
+
+    #[test]
+    fn f8_exits_locally_releases_chords_and_blocks_repeats_until_key_up() {
+        let (tx, rx) = mpsc::channel();
+        let (exit, requested) = mpsc::channel();
+        let slot = Mutex::new(Slot {
+            input: Some(Arc::new(move |e| tx.send(e).unwrap())),
+            game: Some(Arc::new(move || exit.send(()).unwrap())),
+            ..Default::default()
+        });
+        key(&slot, 0x2A, false, true, "shift");
+        key(&slot, 0x11, false, true, "W");
+        send_input(&slot, InputEvent::MouseButton { button: MouseButton::Right, pressed: true });
+        key(&slot, 0x42, false, true, "F8");
+        assert_eq!(requested.try_recv(), Ok(()));
+        release_input(&slot);
+        for scan in [0x42, 0x11, 0x2A] {
+            key(&slot, scan, false, true, "repeat");
+            key(&slot, scan, false, false, "up");
+        }
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                InputEvent::Key { usage: usage::LEFT_SHIFT, pressed: true },
+                InputEvent::Key { usage: 0x1A, pressed: true },
+                InputEvent::MouseButton { button: MouseButton::Right, pressed: true },
+                InputEvent::Key { usage: 0x1A, pressed: false },
+                InputEvent::Key { usage: usage::LEFT_SHIFT, pressed: false },
+                InputEvent::MouseButton { button: MouseButton::Right, pressed: false },
+            ]
+        );
+        assert!(lock(&slot).held.is_empty());
+        assert!(lock(&slot).muted.is_empty());
+        // In desktop mode F8 belongs to the peer again.
+        key(&slot, 0x42, false, true, "F8");
+        assert_eq!(rx.try_recv(), Ok(InputEvent::Key { usage: usage::F8, pressed: true }));
+    }
+
+    #[test]
+    fn replacing_the_stream_releases_only_the_old_peer_and_discards_late_motion() {
+        let (tx, rx) = mpsc::channel();
+        let (next, events) = mpsc::channel();
+        let slot = Mutex::new(Slot {
+            input: Some(Arc::new(move |e| tx.send(e).unwrap())),
+            game: Some(Arc::new(|| {})),
+            ..Default::default()
+        });
+        key(&slot, 0x11, false, true, "W");
+        reset_input(&slot, |s| s.input = Some(Arc::new(move |e| next.send(e).unwrap())));
+        send_input(&slot, InputEvent::MouseMove { dx: 8, dy: 2 });
+        key(&slot, 0x11, false, false, "up");
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [InputEvent::Key { usage: 0x1A, pressed: true }, InputEvent::Key { usage: 0x1A, pressed: false },]
+        );
+        assert!(events.try_recv().is_err());
+        assert!(lock(&slot).game.is_none());
+    }
 
     /// Brings a test viewer to the front, as a click on it would.
     fn to_front(hwnd: HWND) {
