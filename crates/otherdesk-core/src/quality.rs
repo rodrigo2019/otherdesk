@@ -9,6 +9,7 @@
 //! pictures sent before it, so it times the delay the stream adds too.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use otherdesk_proto::VideoCodec;
@@ -96,8 +97,16 @@ pub struct Streaming {
     pub latency: Option<Latency>,
     /// What arrives, in bits a second: pictures and sound.
     pub bits_per_second: u64,
+    /// Video packets received and pictures decoded in this interval.
+    /// A buffering decoder can consume a packet without producing a picture.
+    pub received: u32,
+    pub decoded: u32,
     /// Pictures shown here a second.
     pub pictures_per_second: f32,
+    /// Decoded pictures superseded or hidden before presentation.
+    pub skipped: u32,
+    /// From receiving a complete packet through decode and Present.
+    pub display_p95: Option<Duration>,
     /// The pictures' size, in pixels, and how they are encoded; [`None`]
     /// before the first.
     pub picture: Option<(u16, u16, VideoCodec)>,
@@ -177,20 +186,38 @@ impl RoundTrips {
 /// counts what arrives before saying how much that was.
 pub(crate) const STREAM_MEASURE_EVERY: Duration = Duration::from_secs(1);
 
+#[derive(Debug, Default)]
+struct Presentations {
+    times: Vec<Duration>,
+    skipped: u32,
+    busy: bool,
+}
+
 /// Counts what a screen stream carries.
 #[derive(Debug)]
 pub(crate) struct StreamMeter {
     pub(crate) trips: RoundTrips,
     since: Instant,
     bytes: u64,
-    pictures: u32,
+    received: u32,
+    decoded: u32,
+    display: Arc<Mutex<Presentations>>,
     picture: Option<(u16, u16, VideoCodec)>,
     last_ping: Option<Instant>,
 }
 
 impl StreamMeter {
     pub(crate) fn new(now: Instant) -> Self {
-        StreamMeter { trips: RoundTrips::default(), since: now, bytes: 0, pictures: 0, picture: None, last_ping: None }
+        StreamMeter {
+            trips: RoundTrips::default(),
+            since: now,
+            bytes: 0,
+            received: 0,
+            decoded: 0,
+            display: Arc::default(),
+            picture: None,
+            last_ping: None,
+        }
     }
 
     /// `bytes` arrived.
@@ -198,10 +225,33 @@ impl StreamMeter {
         self.bytes += bytes as u64;
     }
 
-    /// A `width` by `height` picture in `codec` was shown.
-    pub(crate) fn shown(&mut self, width: u16, height: u16, codec: VideoCodec) {
-        self.pictures += 1;
+    pub(crate) fn received_picture(&mut self) {
+        self.received += 1;
+    }
+
+    pub(crate) fn presenting(
+        &mut self,
+        width: u16,
+        height: u16,
+        codec: VideoCodec,
+        arrived: Instant,
+    ) -> Box<dyn FnOnce(bool) + Send> {
+        self.decoded += 1;
         self.picture = Some((width, height, codec));
+        let display = self.display.clone();
+        Box::new(move |presented| {
+            let mut stats = display.lock().unwrap_or_else(|e| e.into_inner());
+            if presented {
+                stats.times.push(arrived.elapsed());
+            } else {
+                stats.skipped += 1;
+                stats.busy = true;
+            }
+        })
+    }
+
+    pub(crate) fn display_busy(&self) -> bool {
+        std::mem::take(&mut self.display.lock().unwrap_or_else(|e| e.into_inner()).busy)
     }
 
     /// Whether to ping now; if so, the ping counts as sent.
@@ -222,15 +272,24 @@ impl StreamMeter {
             return None;
         }
         let secs = span.as_secs_f64();
+        let (mut times, skipped) = {
+            let mut stats = self.display.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut stats.times), std::mem::take(&mut stats.skipped))
+        };
+        times.sort_unstable();
+        let display_p95 = (!times.is_empty()).then(|| times[(times.len() * 95).div_ceil(100) - 1]);
         let reading = Streaming {
             latency: self.trips.latency(now),
             bits_per_second: (self.bytes as f64 * 8.0 / secs).round() as u64,
-            pictures_per_second: (f64::from(self.pictures) / secs) as f32,
+            received: std::mem::take(&mut self.received),
+            decoded: std::mem::take(&mut self.decoded),
+            pictures_per_second: (times.len() as f64 / secs) as f32,
+            display_p95,
+            skipped,
             picture: self.picture,
         };
         self.since = now;
         self.bytes = 0;
-        self.pictures = 0;
         Some(reading)
     }
 }
@@ -314,18 +373,27 @@ mod tests {
         assert!(!meter.ping_due(t + ms(500)), "one ping a second");
         for _ in 0..60 {
             meter.arrived(25_000);
-            meter.shown(1920, 1080, VideoCodec::H264);
+            meter.received_picture();
+            meter.presenting(1920, 1080, VideoCodec::H264, t)(true);
         }
+        meter.received_picture();
+        meter.presenting(1920, 1080, VideoCodec::H264, t)(false);
+        meter.received_picture(); // buffered
+        assert!(meter.display_busy());
+        assert!(!meter.display_busy());
         assert!(meter.trips.answered(t + ms(8)));
         assert!(meter.reading(t + ms(900)).is_none(), "not a second yet");
         let r = meter.reading(t + ms(1000)).unwrap();
         assert_eq!(r.bits_per_second, 12_000_000);
         assert_eq!(r.pictures_per_second, 60.0);
+        assert_eq!((r.received, r.decoded, r.skipped), (62, 61, 1));
+        assert!(r.display_p95.is_some());
         assert_eq!(r.picture, Some((1920, 1080, VideoCodec::H264)));
         assert!(near(r.latency.unwrap().round_trip, ms(8)));
         // Counting starts over.
         let r = meter.reading(t + ms(2000)).unwrap();
         assert_eq!((r.bits_per_second, r.pictures_per_second), (0, 0.0));
+        assert_eq!((r.received, r.decoded, r.skipped, r.display_p95), (0, 0, 0, None));
     }
 
     #[test]

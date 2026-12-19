@@ -506,7 +506,11 @@ fn scene_computers(s: &mut Ui) {
                 streaming: Some(Streaming {
                     latency: Some(Latency { round_trip: Duration::from_millis(9), jitter: Duration::from_millis(2) }),
                     bits_per_second: 18_400_000,
+                    received: 60,
+                    decoded: 60,
                     pictures_per_second: 60.0,
+                    display_p95: Some(Duration::from_millis(12)),
+                    skipped: 0,
                     picture: Some((2560, 1440, VideoCodec::Hevc)),
                 }),
                 ..sample("LAPTOP", 0x51, "192.168.100.31", Status::Connected)

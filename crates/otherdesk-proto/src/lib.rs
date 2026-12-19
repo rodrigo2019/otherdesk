@@ -108,9 +108,25 @@ pub enum Message {
         /// Older watchers leave it out, and are sent monitors without.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         places: bool,
+        /// Some asks for the feedback protocol (ScreenReady, FrameDone,
+        /// Visible and a separate sound connection). Old hosts ignore it
+        /// and reply ScreenStart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adaptive: Option<Adaptive>,
     },
     /// The screen stream starts after this frame.
     ScreenStart,
+    /// Like ScreenStart, allowing feedback and a sound channel for this session.
+    ScreenReady(u64),
+    /// Opens sound for the same authenticated peer and screen session.
+    Listen(u64),
+    /// One credit returned after decoding. Busy means the display fell behind.
+    FrameDone {
+        decode_us: u32,
+        busy: bool,
+    },
+    /// A hidden desktop keeps its connection warm at a lower cadence.
+    Visible(bool),
     /// The screen can't be shown, and why.
     ScreenError(String),
     /// From the computer watching: the next picture should decode on its
@@ -184,6 +200,17 @@ pub enum UpdateReply {
 pub struct InternetAddr {
     pub key: String,
     pub relay: Option<String>,
+}
+
+/// Which controls the sender can change during a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Adaptive {
+    #[default]
+    Off,
+    /// Adjust pacing and the queue, keeping Best's quantizer.
+    Detail,
+    /// Also allow coarser motion when the network falls behind.
+    Motion,
 }
 
 /// How a screen is streamed: a choice of the computer watching.
@@ -464,6 +491,9 @@ pub enum ScreenUpdate {
     /// `width` by `height` picture; `keyframe` when it decodes without the
     /// pictures before it.
     Video { width: u16, height: u16, keyframe: bool, format: VideoFormat, data: Vec<u8> },
+    /// Vertical copy spans and new pixels relative to the previous picture.
+    /// Only in an adaptive session, with the same credit as a video packet.
+    Scroll(Vec<u8>),
     /// Why there is no picture for now ("the screen is locked"); empty when
     /// pictures resume.
     Status(String),
@@ -606,6 +636,7 @@ const UPDATE_AUDIO: u8 = 10;
 const UPDATE_PONG: u8 = 11;
 /// [`ScreenUpdate::Monitors`] with their places, each monitor 13 bytes.
 const UPDATE_PLACED_MONITORS: u8 = 12;
+const UPDATE_SCROLL: u8 = 13;
 
 /// Writes a [`ScreenUpdate`]: a 4-byte length, a kind byte, then for video
 /// a 2-byte width and height, a format byte (the codec, plus 0x80 for full
@@ -669,6 +700,10 @@ pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Resu
         }
         ScreenUpdate::Audio(packet) => {
             head.push(UPDATE_AUDIO);
+            packet
+        }
+        ScreenUpdate::Scroll(packet) => {
+            head.push(UPDATE_SCROLL);
             packet
         }
         ScreenUpdate::Pong => {
@@ -739,6 +774,7 @@ pub fn read_update<R: Read + ?Sized>(r: &mut R) -> Result<ScreenUpdate, ProtoErr
         }
         Some(UPDATE_SOUND) if body.len() == 2 => Ok(ScreenUpdate::Sound { shared: body[1] != 0 }),
         Some(UPDATE_AUDIO) => Ok(ScreenUpdate::Audio(body.split_off(1))),
+        Some(UPDATE_SCROLL) if body.len() <= 1 + 128 * 1024 => Ok(ScreenUpdate::Scroll(body.split_off(1))),
         Some(UPDATE_PONG) if body.len() == 1 => Ok(ScreenUpdate::Pong),
         Some(UPDATE_POINTER) if body.len() == 2 => match body[1] {
             0 => Ok(ScreenUpdate::Pointer(None)),
@@ -1005,6 +1041,7 @@ mod tests {
                 match_screen: true,
                 sound: None,
                 places: false,
+                adaptive: None,
             },
             Message::Watch {
                 width: 1,
@@ -1015,10 +1052,15 @@ mod tests {
                 match_screen: false,
                 sound: Some(false),
                 places: true,
+                adaptive: Some(Adaptive::Detail),
             },
             Message::Sound(true),
             Message::Sound(false),
             Message::ScreenStart,
+            Message::ScreenReady(37),
+            Message::Listen(37),
+            Message::FrameDone { decode_us: 9000, busy: true },
+            Message::Visible(false),
             Message::ScreenError("off".into()),
             Message::Keyframe,
             Message::Shown,
@@ -1117,6 +1159,7 @@ mod tests {
             ScreenUpdate::Sound { shared: false },
             ScreenUpdate::Audio(vec![0xFC, 0xFF, 0xFE]),
             ScreenUpdate::Audio(vec![]),
+            ScreenUpdate::Scroll(vec![1, 2, 3]),
             ScreenUpdate::Pong,
         ];
         let mut wire = Vec::new();
@@ -1148,6 +1191,7 @@ mod tests {
             match_screen: false,
             sound: None,
             places: false,
+            adaptive: None,
         };
         assert!(!serde_json::to_string(&quiet).unwrap().contains("sound"));
         assert!(!serde_json::to_string(&quiet).unwrap().contains("places"));
@@ -1169,8 +1213,17 @@ mod tests {
         let Message::Watch { width, height, quality, in_flight, codecs, match_screen, .. } = quiet else {
             unreachable!()
         };
-        let asking =
-            Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound: Some(true), places: true };
+        let asking = Message::Watch {
+            width,
+            height,
+            quality,
+            in_flight,
+            codecs,
+            match_screen,
+            sound: Some(true),
+            places: true,
+            adaptive: Some(Adaptive::Detail),
+        };
         let json = serde_json::to_vec(&asking).unwrap();
         assert!(matches!(serde_json::from_slice(&json).unwrap(), Before::Watch { width: 8, .. }));
     }

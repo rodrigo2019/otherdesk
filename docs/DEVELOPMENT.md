@@ -35,6 +35,45 @@ clipboard. To try two copies on one computer without the firewall asking, add
 `--local` to both (they listen on 127.0.0.1 only and skip discovery) and pair
 them with `connect 127.0.0.1:PORT`.
 
+## Measuring adaptive streaming
+
+On Windows use a non-sensitive 1920×1080 RGB or RGBA PNG with text and a
+working H.264 encoder and decoder. The ignored test reads only the PNG.
+In PowerShell run
+
+```powershell
+$env:OTHERDESK_BENCH_SCREEN = 'C:\test\text.png'
+$env:OTHERDESK_BENCH_FIXED = '1'
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture adaptive_link
+```
+
+The test scrolls at 300 pixels per second, with the top and bottom 10%
+fixed when `OTHERDESK_BENCH_FIXED` is set. Set `OTHERDESK_BENCH_VIDEO_ONLY`
+to bypass scroll updates and isolate pacing. Unset both variables for a
+full-screen scroll. Off, Detail and Motion correspond to Best, Auto and
+Auto with **Prefer smoother motion** enabled.
+
+The test uses real encoded payloads and a simulated link with two credits.
+Link p95 includes serialization, queueing and half the configured RTT.
+It excludes keyframe warm-up, still refinements, codec time, input,
+presentation and transport overhead. The reported fps is offered to
+this simulated link. Edge PSNR samples every tenth moving frame and the
+final still picture. An exact match gives infinite PSNR. Compare real
+input-to-screen times on two machines before making latency claims.
+
+To include actual processing and encrypted localhost traffic, use the
+same PNG and run the test below on an otherwise idle computer.
+
+```powershell
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture adaptive_loopback
+```
+
+This alternates Best and Auto in ABBA order. It marks 240 synthetic frames
+at 60 Hz, counts unique pictures delivered and times them from insertion
+into the in-memory capture source to the in-memory viewer. Only delivered
+frames have delay samples. The display, remote input and a physical network
+remain outside this measurement.
+
 ## Building the setup
 
 Building the setup needs [Inno Setup](https://jrsoftware.org/isdl.php) 6.6 or

@@ -4,8 +4,8 @@
 use std::net::IpAddr;
 
 use otherdesk_core::{
-    Computer, DriveState, InternetStatus, Link, N0_SERVERS, PROTOCOL_VERSION, Quality, RemoteUpdate, Settings,
-    Snapshot, Status, StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake, megabits, millis,
+    Adaptive, Computer, DriveState, InternetStatus, Link, N0_SERVERS, PROTOCOL_VERSION, Quality, RemoteUpdate,
+    Settings, Snapshot, Status, StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake, megabits, millis,
 };
 use otherdesk_update::{Download, is_newer};
 use rune::{Align, Color, El, col, el, icon, row, text, text_input};
@@ -482,7 +482,8 @@ fn connections_section(p: &Palette, net: &Snapshot) -> Option<El> {
     if connected.is_empty() {
         return None;
     }
-    let heavy = matches!(net.settings.stream.quality, StreamQuality::Max | StreamQuality::Lossless);
+    let heavy = net.settings.stream.adaptive == Adaptive::Off
+        && matches!(net.settings.stream.quality, StreamQuality::Max | StreamQuality::Lossless);
     let rows = connected
         .iter()
         .map(|c| {
@@ -513,6 +514,13 @@ fn connections_section(p: &Palette, net: &Snapshot) -> Option<El> {
                 lines = lines.child(
                     text(format!("Its screen: {}", parts.join(" · "))).font(ty::CAPTION).color(p.text2).truncate(),
                 );
+                if s.received > 0 || s.display_p95.is_some() || s.skipped > 0 {
+                    let mut local = format!("{} received · {} decoded · {} skipped", s.received, s.decoded, s.skipped);
+                    if let Some(p95) = s.display_p95 {
+                        local.push_str(&format!(" · {} local p95", millis(p95)));
+                    }
+                    lines = lines.child(text(local).font(ty::CAPTION).color(p.text2).truncate());
+                }
             }
             if heavy && c.quality().is_some_and(|q| q >= Quality::Fair) {
                 lines = lines.child(
@@ -689,15 +697,26 @@ fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
     };
 
     let quality = [
-        ("Best (LAN)", StreamQuality::Max),
-        ("Balanced", StreamQuality::Balanced),
-        ("Data saver", StreamQuality::Saver),
-        ("Lossless", StreamQuality::Lossless),
+        (
+            "Auto",
+            StreamQuality::Max,
+            if stream.adaptive == Adaptive::Motion { Adaptive::Motion } else { Adaptive::Detail },
+        ),
+        ("Best (LAN)", StreamQuality::Max, Adaptive::Off),
+        ("Balanced", StreamQuality::Balanced, Adaptive::Off),
+        ("Data saver", StreamQuality::Saver, Adaptive::Off),
+        ("Lossless", StreamQuality::Lossless, Adaptive::Off),
     ]
     .into_iter()
-    .map(|(label, quality)| pick(label, StreamSettings { quality, ..stream }))
+    .map(|(label, quality, adaptive)| pick(label, StreamSettings { quality, adaptive, ..stream }))
     .collect();
     let about = match stream.quality {
+        StreamQuality::Max if stream.adaptive == Adaptive::Detail => {
+            "Keeps Best detail and adjusts the frame rate to reduce delay. Older hosts use Best."
+        }
+        StreamQuality::Max if stream.adaptive == Adaptive::Motion => {
+            "Adjusts the frame rate and motion detail to reduce delay. Still text sharpens to Best."
+        }
         StreamQuality::Max => {
             "As sharp as this screen, every pixel's own color, 60 pictures a second. For a wired network: about 50 Mbit/s while text scrolls."
         }
@@ -710,7 +729,24 @@ fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
         }
     };
     let mut rows =
-        vec![choice_row(p, "quality", "Quality", segmented(p, "quality", "Quality", 100.0, quality), Some(about))];
+        vec![choice_row(p, "quality", "Quality", segmented(p, "quality", "Quality", 84.0, quality), Some(about))];
+    if stream.quality == StreamQuality::Max && stream.adaptive != Adaptive::Off {
+        let smooth = stream.adaptive == Adaptive::Motion;
+        rows.push(switch_row(
+            p,
+            "stream/motion",
+            "Prefer smoother motion",
+            Some(caption(p, "On slower connections, allow less detail while the screen changes.")),
+            smooth,
+            act(move |s, _| {
+                s.with_node(|n| {
+                    let now = n.settings();
+                    let adaptive = if smooth { Adaptive::Detail } else { Adaptive::Motion };
+                    n.set_settings(Settings { stream: StreamSettings { adaptive, ..now.stream }, ..now })
+                })
+            }),
+        ));
+    }
     let sound = stream.sound;
     rows.push(switch_row(
         p,
