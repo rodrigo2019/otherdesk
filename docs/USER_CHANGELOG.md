@@ -6,6 +6,30 @@ under **This computer**.
 
 ---
 
+## Version 0.4.0 - December 19, 2026
+
+### Keep text sharp as the connection changes
+
+Choose **Auto** under **Screen & streaming** to let Otherdesk adjust the frame rate to reduce delay. Turn on **Prefer smoother motion** if you want smoother movement even when some detail is lost.
+
+### Play with the keyboard and mouse
+
+Click **Game** in the top bar to hold keys and turn the camera without hitting the screen edge. Press **F8** to release the mouse and type normally again.
+
+### Keep an eye on the connection
+
+Click **Stats** to see delay, data rate and frame rate in the corner. The numbers fade when you move the pointer near them.
+
+### Drag between remote monitors
+
+Drag a window or file to the edge where two monitors meet. Pause there briefly, then keep dragging on the next monitor.
+
+### Switch back to the local network
+
+When both computers are on the same network again, Otherdesk switches back automatically.
+
+---
+
 ## Version 0.3.3 - December 17, 2026
 
 ### See how good the connection is
