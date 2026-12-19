@@ -11,6 +11,7 @@ What people using the app see of each version is in
 
 ### Added
 
+- The Windows viewer's **Game** button sends held keys and relative mouse motion for games. Press **F8** to return to desktop controls.
 - Auto streaming preserves Best detail while adapting frame pacing and queued data to network and receiver load. An optional smoother motion setting allows extra compression while moving. Existing settings stay manual. Native-size H.264 sessions can send verified scroll updates and refine the picture in small lossless strips.
 - The Windows viewer enlarges the latest picture on the GPU when available. Connection details include presentation timing and skipped frames. Hidden desktops slow down and audio can use a separate authenticated connection. These features negotiate support within protocol 15.
 

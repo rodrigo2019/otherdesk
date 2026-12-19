@@ -5,6 +5,7 @@ pub(crate) mod codec;
 #[cfg(test)]
 mod codec_bench;
 pub(crate) mod desktops;
+mod game;
 pub(crate) mod http;
 pub(crate) mod input;
 pub(crate) mod keymap;

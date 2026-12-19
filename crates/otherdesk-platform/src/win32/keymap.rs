@@ -164,6 +164,7 @@ pub(crate) mod usage {
     pub const LEFT_SHIFT: u32 = 0xE1;
     pub const RIGHT_SHIFT: u32 = 0xE5;
     pub const CAPS_LOCK: u32 = 0x39;
+    pub const F8: u32 = 0x41;
     pub const LEFT: u32 = 0x50;
     pub const RIGHT: u32 = 0x4F;
 }

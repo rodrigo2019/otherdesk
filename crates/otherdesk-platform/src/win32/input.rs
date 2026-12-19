@@ -248,6 +248,23 @@ mod tests {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SM_CXSCREEN, SM_CYSCREEN, SetCursorPos};
 
+    #[test]
+    fn game_controls_use_relative_motion_and_hardware_key_codes() {
+        let motion = to_input(&InputEvent::MouseMove { dx: -123, dy: 36 }).unwrap();
+        assert_eq!(motion.r#type, INPUT_MOUSE);
+        // SAFETY: checked the INPUT union's tag above. No real input is sent.
+        let mi = unsafe { motion.Anonymous.mi };
+        assert_eq!((mi.dx, mi.dy, mi.dwFlags), (-123, 36, MOUSEEVENTF_MOVE));
+        for pressed in [true, false] {
+            let w = to_input(&InputEvent::Key { usage: 0x1A, pressed }).unwrap();
+            assert_eq!(w.r#type, INPUT_KEYBOARD);
+            // SAFETY: checked the INPUT union's tag above.
+            let ki = unsafe { w.Anonymous.ki };
+            assert_eq!(ki.wScan, 0x11);
+            assert_eq!(ki.dwFlags, if pressed { KEYEVENTF_SCANCODE } else { KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP });
+        }
+    }
+
     /// Moves this computer's pointer, then puts it back. Ignored by
     /// default: `cargo test -p otherdesk-platform -- --ignored pointer`.
     #[test]
