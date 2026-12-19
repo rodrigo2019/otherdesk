@@ -31,10 +31,10 @@ pub use input::{Held, InputEvent, InputInjector, InputSink, MouseButton, Shortcu
 pub use lossless::{LosslessDecoder, LosslessEncoder};
 pub use net::mac_addresses;
 pub use screen::{
-    Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PointerShape, Rate, ScreenArea,
-    Screens, Side, Signal, SoundSink, ThumbnailSink, VideoCodec, VideoFormat, VideoOptions, Viewer, bgra_to_nv12,
-    bgra_to_nv12_pair, crossing, enlarge_to_fit, fit, nv12_pair_to_bgra, nv12_to_bgra, resize, system_screens,
-    video_size,
+    Capture, Decoder, Encoder, Frame, MemoryScreens, MemoryViewer, Monitor, PickSink, PinSink, PointerShape, Rate,
+    ScreenArea, Screens, Side, Signal, SoundSink, ThumbnailSink, VideoCodec, VideoFormat, VideoOptions, Viewer,
+    bgra_to_nv12, bgra_to_nv12_pair, crossing, enlarge_to_fit, fit, nv12_pair_to_bgra, nv12_to_bgra, resize,
+    system_screens, video_size,
 };
 pub use sound::{
     SOUND_CHANNELS, SOUND_FRAME, SOUND_RATE, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, SoundQueue,

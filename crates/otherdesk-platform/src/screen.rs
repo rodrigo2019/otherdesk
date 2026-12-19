@@ -192,6 +192,10 @@ pub type ThumbnailSink = Arc<dyn Fn(Option<(u32, u32)>) + Send + Sync>;
 /// sound (`true`) or mute it.
 pub type SoundSink = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// Where a viewer sends the person's choice to keep the connection's
+/// numbers on the screen (`true`) or not.
+pub type PinSink = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// How to compress a screen as video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoOptions {
@@ -306,6 +310,13 @@ pub trait Viewer: Send + Sync {
     /// How the connection is doing, about once a second while streaming;
     /// `None` once it ends.
     fn signal(&self, _signal: Option<Signal>) {}
+    /// Whether how the connection is doing stays on the screen, over a
+    /// corner of the picture, while streaming (and not only in the notch);
+    /// the notch offers it as a button.
+    fn pin_signal(&self, _pinned: bool) {}
+    /// Where to send the person's choice to keep it on the screen or not,
+    /// or nowhere with `None`.
+    fn set_pin_signal(&self, _choose: Option<PinSink>) {}
 }
 
 /// Everything screen sharing needs from the OS.
@@ -906,6 +917,7 @@ impl Screens for MemoryScreens {
             shortcuts: Mutex::default(),
             sound: Mutex::default(),
             signal: Mutex::default(),
+            pin: Mutex::default(),
         });
         self.lock().viewers.push(v.clone());
         Ok(v)
@@ -1044,6 +1056,9 @@ pub struct MemoryViewer {
     /// The sound button as it shows, and where it sends the choice.
     sound: Mutex<(Option<bool>, Option<SoundSink>)>,
     signal: Mutex<Option<Signal>>,
+    /// Whether the connection's numbers stay on the screen, and where the
+    /// choice goes.
+    pin: Mutex<(bool, Option<PinSink>)>,
 }
 
 impl MemoryViewer {
@@ -1091,6 +1106,23 @@ impl MemoryViewer {
     pub fn choose_sound(&self, on: bool) -> bool {
         let choose = self.sound.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
         choose.map(|choose| choose(on)).is_some()
+    }
+
+    /// Whether the connection's numbers stay on the screen.
+    pub fn signal_pinned(&self) -> bool {
+        self.pin.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Plays the person pressing the button that keeps the connection's
+    /// numbers on the screen (`true`) or not: true if the window had
+    /// somewhere to tell.
+    pub fn choose_pin(&self, pinned: bool) -> bool {
+        let choose = {
+            let mut pin = self.pin.lock().unwrap_or_else(|e| e.into_inner());
+            pin.0 = pinned;
+            pin.1.clone()
+        };
+        choose.map(|choose| choose(pinned)).is_some()
     }
 
     /// Plays the person using mouse or keyboard on the window: true if the
@@ -1144,6 +1176,14 @@ impl Viewer for MemoryViewer {
 
     fn signal(&self, signal: Option<Signal>) {
         *self.signal.lock().unwrap_or_else(|e| e.into_inner()) = signal;
+    }
+
+    fn pin_signal(&self, pinned: bool) {
+        self.pin.lock().unwrap_or_else(|e| e.into_inner()).0 = pinned;
+    }
+
+    fn set_pin_signal(&self, choose: Option<PinSink>) {
+        self.pin.lock().unwrap_or_else(|e| e.into_inner()).1 = choose;
     }
 }
 

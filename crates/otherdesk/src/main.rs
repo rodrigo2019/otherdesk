@@ -112,6 +112,7 @@ commands:
   codec C            the codec to ask for: auto, h264, hevc or av1
   resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
   hear on|off        play the other computer's sound here while its screen shows
+  stats on|off       keep the connection's stats in a corner of the other computer's screen
   internet URL|n0|off  reach paired computers over the internet through the relay at URL
                      (relay.example.com), number 0's public test servers, or not
   settings           show the settings
@@ -303,7 +304,7 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 }
                 Ok(())
             }),
-            (Some(what @ ("quality" | "delay" | "codec" | "resolution" | "hear")), Some(value)) => {
+            (Some(what @ ("quality" | "delay" | "codec" | "resolution" | "hear" | "stats")), Some(value)) => {
                 stream_setting(node.settings().stream, what, value).and_then(|stream| {
                     node.set_settings(Settings { stream, ..node.settings() })?;
                     settings(&node);
@@ -384,8 +385,9 @@ fn settings(node: &Node) {
     };
     let resolution = if s.stream.match_resolution { "match" } else { "keep" };
     let hear = if s.stream.sound { "on" } else { "off" };
+    let stats = if s.stream.overlay { "on" } else { "off" };
     println!(
-        "streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}, sound {hear}",
+        "streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}, sound {hear}, stats {stats}",
         s.stream.in_flight
     );
     let server = s.internet.as_deref().unwrap_or("off");
@@ -398,8 +400,8 @@ fn settings(node: &Node) {
     }
 }
 
-/// `stream` with one of `quality`, `delay`, `codec`, `resolution` or `hear`
-/// changed.
+/// `stream` with one of `quality`, `delay`, `codec`, `resolution`, `hear`
+/// or `stats` changed.
 fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result<StreamSettings> {
     match (what, value) {
         ("quality", "auto" | "motion" | "best" | "max" | "lan") => stream.quality = StreamQuality::Max,
@@ -413,7 +415,9 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("codec", "av1") => stream.codec = Some(VideoCodec::Av1),
         ("resolution", "match" | "keep") => stream.match_resolution = value == "match",
         ("hear", "on" | "off") => stream.sound = value == "on",
+        ("stats", "on" | "off") => stream.overlay = value == "on",
         ("hear", _) => bail!("expected `hear on` or `hear off`"),
+        ("stats", _) => bail!("expected `stats on` or `stats off`"),
         ("quality", _) => bail!("expected `quality auto`, `motion`, `best`, `balanced`, `saver` or `lossless`"),
         ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
         ("resolution", _) => bail!("expected `resolution match` or `resolution keep`"),
