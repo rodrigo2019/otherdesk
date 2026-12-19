@@ -15,6 +15,7 @@ pub(crate) mod session;
 pub(crate) mod shell;
 mod sidebar;
 mod sound;
+pub(crate) mod stats;
 pub(crate) mod viewer;
 mod virtual_files;
 pub(crate) mod winfsp;
