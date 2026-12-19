@@ -9,18 +9,20 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
 ### Added
 
-- The Windows viewer's **Game** button sends held keys and relative mouse motion for games. Press **F8** to return to desktop controls.
-- Auto streaming preserves Best detail while adapting frame pacing and queued data to network and receiver load. An optional smoother motion setting allows extra compression while moving. Existing settings stay manual. Native-size H.264 sessions can send verified scroll updates and refine the picture in small lossless strips.
-- The Windows viewer enlarges the latest picture on the GPU when available. Connection details include presentation timing and skipped frames. Hidden desktops slow down and audio can use a separate authenticated connection. These features negotiate support within protocol 15.
-
-- A drag carries over from one of the other computer's monitors to the next, so a browser tab, a window, a file or selected text can be moved to another of its monitors while only one shows here. Hold the button and rest the pointer against the edge of the picture for 0.3 s where another monitor touches that one over there: the viewer shows that monitor (`ShowMonitor`) and the pointer comes in just inside its matching edge, at the same height (or column), with the button still down, as it would cross on the computer itself. Only where a monitor really touches that edge, so dragging a window to an outer edge still snaps it there; and not again for 0.7 s, while the new monitor's picture comes. The watcher asks for the monitors' places with `Watch { places: true }` and is sent them in a new `ScreenUpdate::Monitors` layout (kind 12, each monitor 13 bytes: size, main, and the top left corner on the desktop as two `i32`s), read again after every display mode change; watchers that don't ask get the old layout. Input that comes after a `ShowMonitor` waits (1 s at most) until that monitor shows, so the drag lands on it rather than on the one left. A computer on an older version sends no places, and the drag stays on its monitor. Protocol stays 15.
-- The connection's stats can stay on the screen while another computer's screen shows, not only in the notch: a small pill of dark glass in the top right corner of the window, with the signal meter and the numbers ("4 ms · 18.4 Mbit/s · 60 fps"). It lets the pointer through, and fades almost away while the pointer is within 24 px of it, so what is under it can still be seen and clicked. The notch's new **Stats** button turns it on and off (shown while there is a connection to show), as do **Keep connection stats on their screen** under streaming quality and `otherdesk stats on|off`; the choice is kept in `settings.json` as `stream.overlay` (off by default) and applies to every computer's screen. It is this computer's own: the stream doesn't start again and the other computer isn't asked anything.
+- The Windows viewer's **Game** button sends physical key presses and releases and relative mouse movement. The viewer combines consecutive mouse movements waiting for the network, preserving the order of clicks and keys. F8, focus loss, a desktop switch or a disconnect releases the controls.
+- **Auto** keeps the detail of **Best (LAN)** and adjusts frame pacing and the amount of data in flight to reduce delay. New installations use Auto. Existing quality choices stay in place. **Prefer smoother motion** allows extra compression while the picture changes.
+- Native-size H.264 streams can reuse verified regions when scrolling and refine still pictures in lossless strips. The Windows viewer can enlarge the picture on the GPU.
+- The **Stats** button pins connection quality, round-trip time, throughput and frame rate over the remote desktop. The panel lets clicks through and fades near the pointer. Connection details include presentation timing and skipped frames.
+- Holding a drag at a shared monitor edge for 0.3 seconds moves it to the neighboring remote monitor. The viewer keeps the button down until the drag ends.
 
 ### Changed
 
-- Two paired computers connected over the internet move to the local network as soon as they are on the same one again (a laptop back home, say), instead of staying on the internet until they disconnect. Each tries a computer it reaches over the internet on the local network when discovery sees it there (at once), and every 15 seconds where it listened when last connected on it; a connection there takes the place of the one over the internet on both computers, whichever dialed. A screen showing over the internet starts again on the local network, and drives open again over it. A computer reached straight at a public IPv6 address under the same /64 as one of this computer's says **Local network** rather than **Internet, direct over IPv6**: the router gives every computer on a network an address under the same prefix. Protocol stays 15.
+- Hidden desktops slow down to at most two frames per second and pause still-picture refinements. Audio can use a separate authenticated connection. Both computers negotiate these capabilities within protocol 15.
+- Paired computers switch from the internet to the local network when they discover each other there again. Screen sharing and drives reconnect over the local route. Direct IPv6 connections within the same /64 appear as **Local network**.
 
 ## [0.3.3] - 2026-12-17
 
@@ -90,7 +92,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.0...v0.3.1
