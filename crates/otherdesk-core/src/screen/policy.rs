@@ -70,7 +70,7 @@ impl Credits {
         self.ack_at(Instant::now(), decode, info);
     }
 
-    fn ack_at(&mut self, now: Instant, decode: Duration, info: Option<FrameFeedback>) {
+    pub(super) fn ack_at(&mut self, now: Instant, decode: Duration, info: Option<FrameFeedback>) {
         let Some(Some((frame, engine, sent))) = self.outstanding.pop_front() else { return };
         self.peer.ack(decode, info);
         if frame.motion || self.peer.last.is_some_and(|f| f.failed) {
@@ -126,6 +126,10 @@ struct Trial {
 /// Keep a rolling window: Flow may already be pacing down and interrupting
 /// the run of consecutive slow samples used to compare formats.
 const WINDOW: usize = 12;
+/// Frames within budget that lift the rate above 60 fps, and how many of
+/// them one frame over budget takes back before that.
+const PROMOTE: u8 = 6;
+const MISS: u8 = 3;
 
 #[derive(Default)]
 struct LocalCosts {
@@ -714,11 +718,22 @@ impl Policy {
         let mixed = engine == Engine::Mixed || peer.decoder == Engine::Mixed;
         let budget = Duration::from_secs(1) / self.fps;
         let accelerated = engine == Engine::Hardware && peer.decoder == Engine::Hardware;
-        if accelerated && cost <= Duration::from_secs(1) / 90 {
-            self.ninety = self.ninety.saturating_add(1);
-        } else if self.ninety < 12 || self.slow >= 7 || !accelerated {
-            self.ninety = 0;
-        }
+        // Promote with the same jitter allowance Flow uses to slow down.
+        // A rare outlier costs some progress, not the whole count.
+        let fits = |budget: Duration| cost <= budget + (budget / 8).min(Duration::from_millis(2));
+        let promote = |count: u8, fast: bool, give_up: bool| {
+            if give_up {
+                0
+            } else if fast {
+                count.saturating_add(1)
+            } else if count < PROMOTE {
+                count.saturating_sub(MISS)
+            } else {
+                count
+            }
+        };
+        let fast = accelerated && fits(Duration::from_secs(1) / 90);
+        self.ninety = promote(self.ninety, fast, !fast && (self.slow >= 7 || !accelerated));
         let trial = self.compare_simple && !format.full_chroma;
         let software = [engine, peer.decoder].contains(&Engine::Software);
         if cost > budget || (trial && (software || mixed) && self.tuning.acceleration == Acceleration::Auto) {
@@ -734,11 +749,8 @@ impl Policy {
         if self.automatic && format.full_chroma && (mixed || self.slow >= 8) {
             return Some(if mixed { Fallback::Mixed } else { Fallback::Throughput });
         }
-        if accelerated && cost <= budget {
-            self.fast = self.fast.saturating_add(1);
-        } else if self.fast < 12 || self.slow >= 8 || engine != Engine::Hardware || peer.decoder != Engine::Hardware {
-            self.fast = 0;
-        }
+        // Sustained frames over the exact budget outweigh the allowance.
+        self.fast = promote(self.fast, accelerated && fits(budget), self.slow >= 8 || !accelerated);
         if self.slow >= 8 && trial && self.retries < self.retry_limit() {
             return Some(Fallback::Throughput);
         }
@@ -746,9 +758,9 @@ impl Policy {
     }
 
     pub fn effective(&self) -> u32 {
-        if self.fast >= 12 {
+        if self.fast >= PROMOTE {
             self.fps
-        } else if self.ninety >= 12 {
+        } else if self.ninety >= PROMOTE {
             self.fps.min(90)
         } else {
             self.fps.min(60)
@@ -1947,6 +1959,30 @@ mod tests {
         }
         r.tuning.as_mut().unwrap().refresh_hz = Some(50);
         assert_eq!(ceiling(&r, Some(144)).0, 50);
+    }
+
+    #[test]
+    fn jitter_and_a_rare_outlier_do_not_keep_the_stream_at_sixty() {
+        let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
+        let format = VideoFormat::default();
+        let peer = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
+        let mut rx = Feedback::default();
+        let mut sample = |policy: &mut Policy, us| {
+            rx.ack(Duration::from_micros(us), Some(peer));
+            policy.observe(format, Engine::Hardware, Duration::from_millis(3), &rx)
+        };
+        // 9 ms is within Flow's allowance for a 8.3 ms budget.
+        for _ in 0..PROMOTE - 2 {
+            assert_eq!(sample(&mut policy, 9_000), None);
+        }
+        // One stall takes back a few, not the whole count.
+        assert_eq!(sample(&mut policy, 20_000), None);
+        for _ in 0..=MISS {
+            assert_eq!(sample(&mut policy, 4_000), None);
+        }
+        assert_eq!(policy.effective(), 60);
+        assert_eq!(sample(&mut policy, 4_000), None);
+        assert_eq!(policy.effective(), 120);
     }
 
     #[test]

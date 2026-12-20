@@ -9,6 +9,16 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Added
+
+- A deterministic frame pacing benchmark, `cadence`, runs with the regular tests. It drives the sender's flow control and frame rate policy against a modeled host, link and 120 Hz viewer, and fails when a scenario falls below its bar for frames shown, worst gap and delay.
+
+### Changed
+
+- Streaming above 60 fps starts sooner. Six frames within budget on hardware encoding and decoding lift the rate instead of twelve, and an occasional slow frame takes back part of that progress instead of all of it.
+- Slow frames in the first 200 ms of motion after a still screen no longer lower the frame rate. Fewer than six slow encodes or decodes in a row no longer lower it either; a busy display or a congested link still does after three.
+- After the frame rate drops, 300 ms of headroom brings it back to the highest rate the measured encode and decode times fit, instead of one step every 1.2 s. Display and network limits are tried again after 300 ms, waiting up to 2.4 s while each try fails.
+
 ## [0.5.1] - 2026-12-20
 
 ### Fixed
