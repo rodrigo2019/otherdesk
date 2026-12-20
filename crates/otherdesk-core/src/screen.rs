@@ -5,6 +5,8 @@
 
 mod adaptive;
 mod audio;
+#[cfg(test)]
+mod cadence;
 #[cfg(all(test, windows))]
 mod loopback;
 mod policy;
