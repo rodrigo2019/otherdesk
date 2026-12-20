@@ -8,6 +8,7 @@
 //! It uses this computer's screen, or the PNG in `OTHERDESK_BENCH_SCREEN`
 //! (saved there the first time, so later runs compare the same picture).
 //! `OTHERDESK_BENCH_OUT` names a folder for side-by-side crops.
+//! Set `OTHERDESK_BENCH_SYNTHETIC` to skip desktop capture and PNG input.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -42,6 +43,18 @@ fn save_png(path: &Path, f: &Frame) {
 }
 
 pub(crate) fn screen() -> Frame {
+    if std::env::var_os("OTHERDESK_BENCH_SYNTHETIC").is_some() {
+        let mut frame = Frame::new(1920, 1080);
+        for (i, pixel) in frame.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % 1920, i / 1920);
+            *pixel = if x % 96 < 2 || y % 36 < 2 {
+                [32, 32, 32, 255]
+            } else {
+                [x as u8, y as u8, (x / 7 + y / 2) as u8, 255]
+            };
+        }
+        return frame;
+    }
     let path = std::env::var_os("OTHERDESK_BENCH_SCREEN").map(std::path::PathBuf::from);
     if let Some(f) = path.as_deref().and_then(load_png) {
         return f;
@@ -246,7 +259,7 @@ pub(crate) fn run(
         }
         encode.push(t.elapsed());
         let t = Instant::now();
-        let got = dec.decode(&data, w, h).unwrap();
+        let got = if data.is_empty() { None } else { dec.decode(&data, w, h).unwrap() };
         decode.push(t.elapsed());
         (data.len(), got)
     };
@@ -297,6 +310,17 @@ pub(crate) fn run(
     }
     encode.extend(enc_moving);
     decode.extend(dec_moving);
+    let p95 = |times: &mut [Duration]| {
+        times.sort_unstable();
+        times[(times.len() * 95).div_ceil(100) - 1]
+    };
+    println!(
+        "{name}: encode {:?} p95={:?}, decode {:?} p95={:?}, initial hold={late}",
+        enc.engine(),
+        p95(&mut encode),
+        dec.engine(),
+        p95(&mut decode)
+    );
     Run {
         name: name.to_owned(),
         key_bytes,

@@ -998,7 +998,7 @@ impl Inner {
             Route::Lan(addr) => {
                 let addr = match target {
                     Target::Main => addr,
-                    Target::Screen => SocketAddr::new(addr.ip(), crate::screen::screen_port()),
+                    Target::Screen => SocketAddr::new(addr.ip(), crate::screen::screen_port(peer)),
                 };
                 TcpStream::connect_timeout(&addr, timeout)?
             }
@@ -1196,7 +1196,7 @@ fn start_internet(inner: &Arc<Inner>) {
                 let _ = run_connection(&inner, tcp, false, Some(device), true);
             }
         }),
-        screen_port: crate::screen::screen_port(),
+        screen_port: crate::screen::screen_port(inner.me.id),
         met: Box::new(move |device, theirs| {
             if let Some(inner) = meets.upgrade() {
                 inner.learned(device, &theirs);
@@ -1548,9 +1548,18 @@ fn run_connection(
             return Ok(());
         }
         // A paired computer showing our screen.
-        Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound, places, adaptive }
+        Message::Watch { width, height, quality, in_flight, codecs, match_screen, sound, places, adaptive, tuning }
             if !dialed =>
         {
+            if tuning.is_none() {
+                write_message(
+                    &mut ch.writer,
+                    &Message::ScreenError(format!(
+                        "incompatible Otherdesk; update both computers to protocol {PROTOCOL_VERSION}"
+                    )),
+                )?;
+                return Ok(());
+            }
             let request = crate::screen::Request {
                 most: (u32::from(width), u32::from(height)),
                 quality,
@@ -1560,6 +1569,7 @@ fn run_connection(
                 sound,
                 places,
                 adaptive,
+                tuning,
             };
             crate::screen::serve(inner, remote, ch, request);
             return Ok(());

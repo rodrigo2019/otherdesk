@@ -50,8 +50,8 @@ cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture a
 The test scrolls at 300 pixels per second, with the top and bottom 10%
 fixed when `OTHERDESK_BENCH_FIXED` is set. Set `OTHERDESK_BENCH_VIDEO_ONLY`
 to bypass scroll updates and isolate pacing. Unset both variables for a
-full-screen scroll. Off, Detail and Motion correspond to Best, Auto and
-Auto with **Prefer smoother motion** enabled.
+full-screen scroll. Off, Detail and Motion correspond to **Best**, **Auto**
+and **Motion** under **Advanced** → **Quality**, not to video profiles.
 
 The test uses real encoded payloads and a simulated link with two credits.
 Link p95 includes serialization, queueing and half the configured RTT.
@@ -73,6 +73,125 @@ at 60 Hz, counts unique pictures delivered and times them from insertion
 into the in-memory capture source to the in-memory viewer. Only delivered
 frames have delay samples. The display, remote input and a physical network
 remain outside this measurement.
+
+### Separating pacing from transport
+
+These two experiments need no PNG. Run them separately from the repository
+root:
+
+```powershell
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture transport_model
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture transport_loopback
+```
+
+- `transport_model` feeds synthetic source ticks, bursts, ordered stalls
+  and slow decoding into the sender's flow control. It models a 1 Gbit/s
+  link, without sockets. `scripts/bench-flow-040.ps1` runs the same model
+  with the local `v0.4.0` tag's flow control and approximates its scheduling.
+  It does not run the old app or compare the two protocol versions on a wire.
+- `transport_loopback` uses framed TCP on localhost with encryption on by
+  default, fixed credits and synthetic pointer events in the reverse
+  direction. The default sends 96 KiB payloads at a source rate of 60 Hz
+  for five seconds, without a codec. Set `OTHERDESK_BENCH_CODEC` to `h264`
+  or `lossless` on Windows to include encoding and decoding. The default
+  `strict` mode drains the encoder after each input and checks the marker
+  in every CPU-decoded image. It requires one output per input and may
+  stall a codec that needs more inputs before returning a packet. Set
+  `OTHERDESK_BENCH_FPS` to `60`, `90` or `120` and `OTHERDESK_BENCH_SECONDS`
+  to `1` through `1800` to change the workload.
+
+For a sustained H.264 run, use the production sender with a synthetic
+scrolling CPU image, Noise, adaptive pacing and video-only updates. Start
+with a short run before setting `OTHERDESK_BENCH_SECONDS` to `1800`:
+
+```powershell
+$env:OTHERDESK_BENCH_MODE = 'stream'
+$env:OTHERDESK_BENCH_CODEC = 'h264'
+$env:OTHERDESK_BENCH_NOISE = '1'
+$env:OTHERDESK_BENCH_PROFILE = 'smooth'
+$env:OTHERDESK_BENCH_HEIGHT = '1080'
+$env:OTHERDESK_BENCH_FPS = '60'
+$env:OTHERDESK_BENCH_CREDITS = '2'
+$env:OTHERDESK_BENCH_SECONDS = '35'
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture transport_loopback
+$env:OTHERDESK_BENCH_MODE = 'strict'
+```
+
+`nominal_hz` is the source rate. `adapted_hz` lists targets sampled from
+sender reports. `wire_fps` counts received video packets and `decoded_fps`
+counts images returned by `decode_video`, both over wall time including
+codec startup and drain. `output_interval_ms` gives p50/p95/p99/max between
+those images. A buffered packet returns a credit but is not an image.
+Compare distinct sent IDs with nominal slots (including deliberate pacing
+skips); inspect superseded inputs, pending work at shutdown, decoder
+discards, restarts and changes of reported fallback reason separately.
+Encoder opening attempts and failures include candidates rejected before
+any frame was submitted. A change in codec rate resets decoding; a change
+in pacing target alone does not.
+
+The stream clock starts after the card and Noise connection are ready,
+before worker and codec startup. First submission, first video packet read,
+first image, last image before the deadline and the stop request are offsets
+from that start. `shutdown_ms` measures the stop request through worker exit;
+`drain_images` counts outputs at or after the requested deadline. Strict
+mode opens its encoder before starting its clock.
+
+Runs of at least three seconds also print `steady_s=[2,end)`. This fixed
+window skips two seconds of startup, regardless of the first image time.
+For example, a 35-second run at 60 Hz checks distinct sent source IDs
+120 through 2099 against 1980 nominal slots. Steady FPS counts images
+completed in the window divided by 33 seconds, with intervals only between
+those completions. The two counts can differ at the boundaries. `target_hz`
+includes the last reported target at the start and updates within the window.
+
+Set `OTHERDESK_BENCH_TRACE=1` in `stream` mode to diagnose steady output
+intervals strictly over 20 ms. After shutdown the test compares the same
+two consecutive outputs at each boundary: source slot deadline, entry to
+`Card::next` (possibly early), slot selection, synthetic picture ready,
+encoder submission, packet returned, update read, decode start and image
+returned. Packet to read includes sender pacing, framing, Noise, loopback
+and reading; read to decode includes handoff, scheduling and decoder setup.
+Buffered frames use their original submission and decode start, so those
+spans include waiting for further calls. No timestamps go on the wire.
+
+For A/B runs where Auto switches engines after warmup, optionally set
+`OTHERDESK_BENCH_AFTER=15` on **both** runs. This adds a fixed `[15,end)`
+comparison and uses that subset for the trace instead of `[2,end)`; the
+normal steady summary stays intact. Choose an integer from 2 to seconds
+minus one. Check the last reported encoder or observed decoder engine
+change and the trace's backend transitions before comparing runs.
+
+`first` and `final_crossing` count the first crossing and the one after
+which the interval stays over 20 ms. `grow_ge1ms` and `shrink_ge1ms` count
+changes of at least 1 ms from the preceding boundary, only for those slow
+pairs. `slot_gap` separates nonadjacent source IDs. Pairs involving repeats,
+buffering, skipped submissions/packets or codec transitions are `exceptional`
+or `exceptional_gap`. Missed slots and captured IDs without output are counted
+only between the first and last steady images. Examples are intervals in
+boundary order, not stage costs or additive percentiles.
+
+`encode_split` uses only consecutive, unbuffered pairs with valid conversion
+timings on both original submissions and no internal restart in either call.
+`encode_delta_ms` is the signed change in CPU conversion (BGRA to NV12 for
+4:2:0) and the remaining call time, including scheduling and waits. For
+measured slow pairs `larger_positive` counts which component grew more
+(strictly positive, excluding ties). Missing timings are not zeros.
+
+The reader runs independently of decoding. CPU outputs are checked against
+the submission FIFO. GPU outputs are counted without readback: FIFO metadata
+and keyframe flags cannot establish pixel integrity or prove which image
+the GPU returned. No viewer runs and no display pressure is reported. The
+worker stops after five seconds without decoder output; a separate watchdog
+allows at most 15 seconds without progress or beyond the requested duration.
+Even on shorter runs, a full final second without an image fails the test.
+A decode error or a buffering streak beyond the production recovery limit
+requires another image before the deadline. A late image during drain cannot
+hide that failure. An operational encoder error retires its unsent inputs
+and requires a decoded image from a replacement encoder before the deadline.
+A rejected candidate or an ordinary buffered input does not trigger this rule.
+
+Neither test measures a physical LAN, desktop capture, input injection or
+presentation. A source rate is not a displayed frame rate.
 
 ## Building the setup
 

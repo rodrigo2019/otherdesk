@@ -23,11 +23,11 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_FAIL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -38,8 +38,8 @@ use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontW, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FillRect,
     GetMonitorInfoW, GetStockObject, HBRUSH, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ScreenToClient, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -68,6 +68,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::UI::WindowsAndMessaging::{GetMessageExtraInfo, WM_INPUT};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, w};
 
+use super::capture::video::{Conversion, Processor};
+use super::codec::GpuFrame;
 use super::game::GameMouse;
 use super::keymap::{usage, usage_of};
 use super::notch::{self, Notch};
@@ -77,7 +79,7 @@ use crate::clipboard::os_error;
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputSink, MouseButton, Shortcut};
 use crate::screen::{
-    Frame, Monitor, PickSink, PinSink, PointerShape, Signal, SoundSink, ThumbnailSink, Viewer, crossing,
+    Frame, Monitor, PickSink, PinSink, PointerShape, Signal, SoundSink, ThumbnailSink, VideoFrame, Viewer, crossing,
 };
 
 const WM_UPDATE: u32 = WM_APP + 1;
@@ -92,6 +94,8 @@ const WM_INPUT_CHANGED: u32 = WM_APP + 6;
 const WM_SIGNAL: u32 = WM_APP + 7;
 const WM_START_GAME: u32 = WM_APP + 8;
 const WM_END_GAME: u32 = WM_APP + 9;
+const TIMER_DISPLAY: usize = 3;
+const DISPLAY_RETRIES: u8 = 3;
 const TIMER_GAME: usize = 2;
 /// The window's timer for a drag resting against an edge.
 const TIMER_CROSS: usize = 1;
@@ -109,14 +113,53 @@ const FRAME_CLASS: PCWSTR = w!("OtherdeskViewer");
 const PICTURE_CLASS: PCWSTR = w!("OtherdeskViewerPicture");
 
 struct PendingFrame {
-    image: Frame,
+    image: VideoFrame,
     done: Box<dyn FnOnce(bool) + Send>,
+    retries: u8,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum KeyframeRequest {
+    #[default]
+    Armed,
+    // Only the presenting thread's completion may consume this request. A
+    // concurrent replacement on the producer thread also calls done(false).
+    Pending(std::thread::ThreadId),
+    Consumed,
+}
+
+impl PendingFrame {
+    /// The original callback travels with the picture through bounded retries.
+    /// Never retain a decoder lease for a retry, or overwrite a fresher frame.
+    fn finish(mut self, slot: &Mutex<Slot>, presented: Option<Duration>, timer: bool) {
+        {
+            let mut slot = lock(slot);
+            slot.last_present = presented;
+            if presented.is_some() {
+                slot.keyframe = KeyframeRequest::Armed;
+            } else if slot.frame.is_none() && slot.status.as_deref().is_none_or(str::is_empty) {
+                if timer && self.retries < DISPLAY_RETRIES && matches!(self.image, VideoFrame::Cpu(_)) {
+                    self.retries += 1;
+                    slot.frame = Some(self);
+                    return;
+                }
+                if slot.keyframe == KeyframeRequest::Armed {
+                    slot.keyframe = KeyframeRequest::Pending(std::thread::current().id());
+                }
+            }
+        }
+        // The callback may re-enter the viewer to consume a keyframe request.
+        drop(self.image);
+        (self.done)(presented.is_some());
+    }
 }
 
 /// What other threads hand the window.
 #[derive(Default)]
 struct Slot {
     frame: Option<PendingFrame>,
+    last_present: Option<Duration>,
+    keyframe: KeyframeRequest,
     status: Option<String>,
     input: Option<InputSink>,
     /// Requests game mode exit on the window thread while it owns the mouse.
@@ -156,6 +199,16 @@ struct Slot {
     pinned: bool,
     /// Where to tell the person's choice to keep them there or not.
     choose_pin: Option<PinSink>,
+}
+
+impl Slot {
+    fn take_keyframe_request(&mut self) -> bool {
+        if self.keyframe != KeyframeRequest::Pending(std::thread::current().id()) {
+            return false;
+        }
+        self.keyframe = KeyframeRequest::Consumed;
+        true
+    }
 }
 
 pub(crate) struct WindowViewer {
@@ -206,7 +259,31 @@ impl Viewer for WindowViewer {
     }
 
     fn present(&self, frame: Frame, done: Box<dyn FnOnce(bool) + Send>) {
-        let replaced = self.slot().frame.replace(PendingFrame { image: frame, done });
+        self.present_video(VideoFrame::Cpu(frame), done);
+    }
+
+    fn last_present(&self) -> Option<Duration> {
+        self.slot().last_present
+    }
+
+    fn take_keyframe_request(&self) -> bool {
+        self.slot().take_keyframe_request()
+    }
+
+    fn refresh_hz(&self) -> Option<u32> {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: extended monitor info carries its full size and the window
+        // handle may already be gone (fall back to the primary monitor).
+        unsafe {
+            let monitor = MonitorFromWindow(HWND(self.hwnd as *mut _), MONITOR_DEFAULTTOPRIMARY);
+            GetMonitorInfoW(monitor, std::ptr::addr_of_mut!(info).cast()).ok().ok()?;
+        }
+        super::capture::current_hz(&info.szDevice)
+    }
+
+    fn present_video(&self, frame: VideoFrame, done: Box<dyn FnOnce(bool) + Send>) {
+        let replaced = self.slot().frame.replace(PendingFrame { image: frame, done, retries: 0 });
         if let Some(old) = replaced {
             (old.done)(false);
         } else {
@@ -309,12 +386,51 @@ impl Drop for WindowViewer {
     }
 }
 
+/// Local rendering errors must not act like a remote status: the next
+/// successful picture clears them, even if the host never sends a status.
+#[derive(Default)]
+struct DisplayStatus {
+    remote: String,
+    failed: bool,
+    cooling_down: bool,
+}
+
+impl DisplayStatus {
+    fn text(&self) -> &str {
+        if self.remote.is_empty() && self.failed {
+            "This computer can't display the picture right now."
+        } else {
+            &self.remote
+        }
+    }
+
+    fn take_update(&mut self, slot: &mut Slot) -> (Option<PendingFrame>, bool) {
+        let status = slot.status.take();
+        let changed = status.is_some();
+        if let Some(text) = status {
+            self.remote = text;
+        }
+        // During backoff, producers still replace the pending picture. A
+        // remote status takes precedence and discards it immediately.
+        let frame = if self.cooling_down && self.remote.is_empty() { None } else { slot.frame.take() };
+        (frame, changed)
+    }
+
+    /// Whether the visible error state changed. A timer alone doesn't clear it.
+    fn complete(&mut self, submitted: bool) -> bool {
+        let was_failed = self.failed;
+        self.failed = !submitted;
+        self.cooling_down = self.failed;
+        was_failed != self.failed
+    }
+}
+
 /// The window's state, kept by its thread.
 struct Window {
     hwnd: HWND,
     picture: HWND,
     slot: Arc<Mutex<Slot>>,
-    status: String,
+    status: DisplayStatus,
     /// The size of the picture showing, for fitting it in the window.
     size: Option<(u32, u32)>,
     gpu: Option<Gpu>,
@@ -343,6 +459,9 @@ struct Gpu {
     swap: Option<(IDXGISwapChain1, u32, u32)>,
     scaler: Option<scale::Scaler>,
     software_scale: bool,
+    video: Option<Processor>,
+    failed_video: Option<((u32, u32), (u32, u32))>,
+    shared: Option<ID3D11Multithread>,
 }
 
 thread_local! {
@@ -445,7 +564,7 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                 hwnd,
                 picture,
                 slot,
-                status: String::new(),
+                status: DisplayStatus::default(),
                 size: None,
                 gpu: None,
                 pointer: None,
@@ -535,7 +654,12 @@ unsafe fn run_loop() {
             DispatchMessageW(&msg);
         }
     }
-    WINDOW.with(|w| w.borrow_mut().take());
+    if let Some(window) = WINDOW.with(|w| w.borrow_mut().take()) {
+        let pending = lock(&window.slot).frame.take();
+        if let Some(frame) = pending {
+            (frame.done)(false);
+        }
+    }
 }
 
 fn trace(line: String) {
@@ -647,6 +771,15 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 if w.game.as_ref().is_some_and(|mouse| !mouse.active() || lock(&w.slot).game.is_none()) {
                     w.end_game();
                 }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == TIMER_DISPLAY => {
+                // SAFETY: a one-shot timer owned by this window.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_DISPLAY);
+                }
+                w.status.cooling_down = false;
+                w.update();
                 Some(LRESULT(0))
             }
             WM_INPUT => {
@@ -1221,7 +1354,7 @@ impl Window {
     }
 
     fn start_game(&mut self) {
-        if self.game.is_some() || self.sink().is_none() || self.size.is_none() || !self.status.is_empty() {
+        if self.game.is_some() || self.sink().is_none() || self.size.is_none() || !self.status.text().is_empty() {
             return;
         }
         // A click on the non-activating tab can be the first click here.
@@ -1476,56 +1609,94 @@ impl Window {
         }
     }
 
-    fn update(&mut self) {
-        let (frame, status) = {
-            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-            (slot.frame.take(), slot.status.take())
-        };
-        if let Some(text) = status {
-            self.status = text;
-            if !self.status.is_empty() {
-                self.end_game();
-            }
-            // SAFETY: our own windows.
-            unsafe {
-                let _ = ShowWindow(
-                    self.picture,
-                    if self.status.is_empty() && self.size.is_some() { SW_SHOWNA } else { SW_HIDE },
-                );
-                let _ = InvalidateRect(Some(self.hwnd), None, true);
-            }
-        }
-        let Some(frame) = frame else {
-            return;
-        };
-        if !self.status.is_empty() {
-            (frame.done)(false);
-            return;
-        }
-        let result = self.draw(&frame.image);
-        (frame.done)(result.is_ok());
-        if let Err(e) = result {
+    fn refresh_status(&mut self) {
+        let visible = self.status.text().is_empty() && self.size.is_some();
+        if !visible {
             self.end_game();
-            self.status = format!("Can't show the picture: {e}");
-            // SAFETY: our own windows.
-            unsafe {
-                let _ = ShowWindow(self.picture, SW_HIDE);
-                let _ = InvalidateRect(Some(self.hwnd), None, true);
-            }
+        }
+        // SAFETY: hide the child so the parent can paint the message in GDI
+        // even when no D3D device or swap chain could be created.
+        unsafe {
+            let _ = ShowWindow(self.picture, if visible { SW_SHOWNA } else { SW_HIDE });
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
-    fn draw(&mut self, frame: &Frame) -> windows::core::Result<()> {
+    fn update(&mut self) {
+        let (frame, changed) = self.status.take_update(&mut lock(&self.slot));
+        if changed {
+            self.refresh_status();
+        }
+        let Some(mut frame) = frame else {
+            return;
+        };
+        if !self.status.remote.is_empty() {
+            (frame.done)(false);
+            return;
+        }
+        let first = self.size.is_none();
+        let result = self.draw(&frame.image).or_else(|error| {
+            // Drop every reference to the old flip chain before recreating it.
+            // Re-submit this very picture if it survived the device change.
+            self.release_gpu();
+            if frame.retries != 0 {
+                return Err(error);
+            }
+            if let VideoFrame::Gpu(f) = &frame.image {
+                frame.image = VideoFrame::Cpu(f.to_cpu().map_err(|_| error)?);
+            }
+            self.draw(&frame.image)
+        });
+        let submitted = result.is_ok();
+        let changed = self.status.complete(submitted);
+        if let Err(e) = &result {
+            self.release_gpu();
+            if changed {
+                trace(format!("could not present a picture: {e}"));
+            }
+            // SAFETY: wait half a second before the next recovery attempt. If a
+            // timer can't be allocated, don't leave a frame stuck in the slot.
+            if unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAY, 500, None) } == 0 {
+                self.status.cooling_down = false;
+            }
+        }
+        if changed || (first && submitted) {
+            self.refresh_status();
+        }
+        frame.finish(&self.slot, result.ok(), self.status.cooling_down);
+    }
+
+    fn release_gpu(&mut self) {
+        if let Some(mut gpu) = self.gpu.take() {
+            gpu.swap = None;
+            // SAFETY: flush deferred DXGI destruction; do not ClearState on
+            // a context shared by the decoder and other windows.
+            unsafe { gpu.context.Flush() };
+        }
+    }
+
+    fn draw(&mut self, frame: &VideoFrame) -> windows::core::Result<Duration> {
         let r = main_screen();
         let screen = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
-        let (width, height) = crate::screen::enlarged_size(frame, screen);
+        let (width, height) = match frame {
+            VideoFrame::Cpu(f) => crate::screen::enlarged_size(f, screen),
+            VideoFrame::Gpu(f) => {
+                // SAFETY: the decoder sample is leased through submission.
+                let device = unsafe { f.texture.GetDevice()? };
+                if self.gpu.as_ref().is_none_or(|gpu| gpu.device != device) {
+                    self.release_gpu();
+                    self.gpu = Some(Gpu::from_decoder(device)?);
+                }
+                video_size((f.width, f.height), screen)
+            }
+        };
         if self.gpu.is_none() {
             self.gpu = Some(Gpu::new()?);
         }
         let gpu = self.gpu.as_mut().expect("just made");
-        // SAFETY: D3D calls on objects this thread owns; the frame holds
-        // `height` rows of `width * 4` bytes.
-        unsafe {
+        // SAFETY: the swap chain belongs to this window and is accessed
+        // only by its thread; the back buffer isn't cached across resizes.
+        let present = unsafe {
             let swap = match gpu.swap.clone() {
                 Some((swap, w, h)) if (w, h) == (width, height) => swap,
                 Some((swap, _, _)) => {
@@ -1541,36 +1712,21 @@ impl Window {
             };
             let back: ID3D11Texture2D = swap.GetBuffer(0)?;
             let size = (width, height);
-            let enlarge = size != (frame.width, frame.height);
-            if enlarge
-                && !gpu.software_scale
-                && let Err(e) = gpu.upscale(frame, &back, size)
-            {
-                eprintln!("otherdesk: GPU enlargement unavailable, using CPU: {e}");
-                gpu.software_scale = true;
-                gpu.scaler = None;
+            match frame {
+                VideoFrame::Gpu(f) if gpu.blit(f, &back, size) => {}
+                VideoFrame::Gpu(f) => gpu.upload(&f.to_cpu().map_err(|_| E_FAIL)?, &back, size)?,
+                VideoFrame::Cpu(f) => gpu.upload(f, &back, size)?,
             }
-            if !enlarge || gpu.software_scale {
-                let scaled;
-                let picture = if enlarge {
-                    scaled = crate::screen::resize(frame, width, height);
-                    &scaled
-                } else {
-                    frame
-                };
-                gpu.context.UpdateSubresource(&back, 0, None, picture.bgra.as_ptr().cast(), width * 4, 0);
-            }
+            // Time in DXGI only. Success means submission, not physical scanout.
+            let start = Instant::now();
             swap.Present(0, DXGI_PRESENT(0)).ok()?;
-        }
+            start.elapsed()
+        };
         if self.size != Some((width, height)) {
             self.size = Some((width, height));
             self.layout();
         }
-        // SAFETY: our own window.
-        unsafe {
-            let _ = ShowWindow(self.picture, SW_SHOWNA);
-        }
-        Ok(())
+        Ok(present)
     }
 
     /// Fits the picture in the window, keeping its shape.
@@ -1595,7 +1751,8 @@ impl Window {
             let mut r = RECT::default();
             let _ = GetClientRect(self.hwnd, &mut r);
             FillRect(dc, &r, HBRUSH(GetStockObject(BLACK_BRUSH).0));
-            if !self.status.is_empty() {
+            let status = self.status.text();
+            if !status.is_empty() {
                 let font = CreateFontW(
                     -(r.bottom - r.top) / 30,
                     0,
@@ -1615,7 +1772,7 @@ impl Window {
                 let old = SelectObject(dc, HGDIOBJ(font.0));
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, COLORREF(0x00C8_C8C8));
-                let mut text: Vec<u16> = self.status.encode_utf16().collect();
+                let mut text: Vec<u16> = status.encode_utf16().collect();
                 DrawTextW(dc, &mut text, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(dc, old);
                 let _ = DeleteObject(HGDIOBJ(font.0));
@@ -1623,6 +1780,15 @@ impl Window {
             let _ = EndPaint(self.hwnd, &ps);
         }
     }
+}
+
+fn video_size(source: (u32, u32), screen: (u32, u32)) -> (u32, u32) {
+    let (w, h) = (f64::from(source.0), f64::from(source.1));
+    let scale = (f64::from(screen.0) / w).min(f64::from(screen.1) / h);
+    if scale <= 0.0 || !scale.is_finite() {
+        return source;
+    }
+    ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32)
 }
 
 impl Gpu {
@@ -1643,19 +1809,83 @@ impl Gpu {
                 Some(&mut context),
             )?;
         }
-        Ok(Gpu {
-            device: device.expect("D3D11CreateDevice succeeded"),
-            context: context.expect("D3D11CreateDevice succeeded"),
+        Ok(Self::on_device(device.ok_or(E_FAIL)?, context.ok_or(E_FAIL)?, None))
+    }
+
+    fn from_decoder(device: ID3D11Device) -> windows::core::Result<Self> {
+        // SAFETY: codec devices enable multithread protection before use.
+        let context = unsafe { device.GetImmediateContext()? };
+        let shared = context.cast()?;
+        Ok(Self::on_device(device, context, Some(shared)))
+    }
+
+    fn on_device(device: ID3D11Device, context: ID3D11DeviceContext, shared: Option<ID3D11Multithread>) -> Self {
+        Self {
+            device,
+            context,
+            shared,
             swap: None,
             scaler: None,
             software_scale: false,
-        })
+            video: None,
+            failed_video: None,
+        }
+    }
+
+    fn blit(&mut self, f: &GpuFrame, back: &ID3D11Texture2D, target: (u32, u32)) -> bool {
+        let source = (f.width, f.height);
+        if self.failed_video == Some((source, target)) {
+            return false;
+        }
+        let result = (|| {
+            if self.video.as_ref().is_none_or(|v| v.source != source || v.target != target) {
+                self.video = Some(Processor::new(&self.device, source, target, Conversion::ToBgra)?);
+            }
+            self.video.as_ref().unwrap().blit(&f.texture, f.subresource, back)
+        })();
+        if let Err(e) = result {
+            self.failed_video = Some((source, target));
+            eprintln!("otherdesk: GPU video conversion unavailable, using CPU: {e}");
+            return false;
+        }
+        true
+    }
+
+    fn upload(&mut self, frame: &Frame, back: &ID3D11Texture2D, size: (u32, u32)) -> windows::core::Result<()> {
+        let (width, height) = size;
+        let pixels = u64::from(frame.width) * u64::from(frame.height);
+        if pixels == 0 || pixels.checked_mul(4) != Some(frame.bgra.len() as u64) {
+            return Err(E_FAIL.into());
+        }
+        if width > frame.width && height > frame.height && !self.software_scale {
+            match self.upscale(frame, back, size) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    eprintln!("otherdesk: GPU enlargement unavailable, using CPU: {e}");
+                    self.software_scale = true;
+                    self.scaler = None;
+                }
+            }
+        }
+        let scaled;
+        let picture = if size == (frame.width, frame.height) {
+            frame
+        } else {
+            scaled = crate::screen::resize(frame, width, height);
+            &scaled
+        };
+        // SAFETY: tightly packed BGRA for the entire back buffer.
+        unsafe { self.context.UpdateSubresource(back, 0, None, picture.bgra.as_ptr().cast(), width * 4, 0) };
+        Ok(())
     }
 
     fn upscale(&mut self, frame: &Frame, target: &ID3D11Texture2D, size: (u32, u32)) -> windows::core::Result<()> {
         if self.scaler.is_none() {
             self.scaler = Some(scale::Scaler::new(&self.device)?);
         }
+        // Binding shader state and drawing must be atomic against another
+        // window using this same immediate context, not just each API call.
+        let _guard = self.shared.as_ref().map(super::capture::video::enter);
         self.scaler.as_mut().unwrap().draw(&self.device, &self.context, frame, target, size)
     }
 
@@ -1695,6 +1925,199 @@ mod tests {
 
     use super::*;
     use crate::win32::keymap::usage;
+
+    fn pending(width: u32) -> PendingFrame {
+        PendingFrame { image: VideoFrame::Cpu(Frame::new(width, 1)), done: Box::new(|_| {}), retries: 0 }
+    }
+
+    #[test]
+    fn stream_static_picture_retries_without_another_frame_or_completion() {
+        let mut display = DisplayStatus::default();
+        let slot = Mutex::new(Slot::default());
+        let (tx, rx) = mpsc::channel();
+        let frame = PendingFrame { done: Box::new(move |ok| tx.send(ok).unwrap()), ..pending(11) };
+        display.complete(false);
+        frame.finish(&slot, None, display.cooling_down);
+        assert!(display.take_update(&mut lock(&slot)).0.is_none());
+        assert!(rx.try_recv().is_err());
+        assert!(!lock(&slot).take_keyframe_request());
+
+        // The timer opens the gate without a new arrival or a status change.
+        display.cooling_down = false;
+        let retry = display.take_update(&mut lock(&slot)).0.unwrap();
+        assert!(matches!(retry.image, VideoFrame::Cpu(Frame { width: 11, .. })));
+        assert!(!display.text().is_empty());
+        display.complete(true);
+        retry.finish(&slot, Some(Duration::from_millis(2)), false);
+        assert!(display.text().is_empty());
+        assert!(lock(&slot).frame.is_none());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [true]);
+    }
+
+    #[test]
+    fn stream_exhausted_retries_request_a_keyframe_once_until_success() {
+        let slot = Arc::new(Mutex::new(Slot::default()));
+        let (tx, rx) = mpsc::channel();
+        let watched = slot.clone();
+        let mut frame = PendingFrame {
+            done: Box::new(move |ok| tx.send((ok, lock(&watched).take_keyframe_request())).unwrap()),
+            ..pending(1)
+        };
+        for _ in 0..DISPLAY_RETRIES {
+            frame.finish(&slot, None, true);
+            assert!(rx.try_recv().is_err());
+            frame = lock(&slot).frame.take().unwrap();
+        }
+        frame.finish(&slot, None, true);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(false, true)]);
+        assert!(lock(&slot).frame.is_none());
+        assert!(!lock(&slot).take_keyframe_request());
+        // No timer available: a new failure in the same episode is terminal,
+        // but the keyframe it requested must not trigger an endless exchange.
+        pending(2).finish(&slot, None, false);
+        assert!(!lock(&slot).take_keyframe_request());
+        pending(3).finish(&slot, Some(Duration::from_millis(1)), false);
+        pending(4).finish(&slot, None, false);
+        let other = slot.clone();
+        assert!(!std::thread::spawn(move || lock(&other).take_keyframe_request()).join().unwrap());
+        assert!(lock(&slot).take_keyframe_request());
+    }
+
+    #[test]
+    fn stream_hidden_or_superseded_picture_neither_retries_nor_requests_a_keyframe() {
+        let slot = Mutex::new(Slot { frame: Some(pending(2)), ..Default::default() });
+        pending(1).finish(&slot, None, true);
+        let newer = lock(&slot).frame.take().unwrap();
+        assert!(matches!(newer.image, VideoFrame::Cpu(Frame { width: 2, .. })));
+        assert!(!lock(&slot).take_keyframe_request());
+        lock(&slot).status = Some("Host locked".into());
+        newer.finish(&slot, None, true);
+        assert!(lock(&slot).frame.is_none());
+        assert!(!lock(&slot).take_keyframe_request());
+    }
+
+    #[test]
+    fn stream_display_error_prefers_new_frames_and_clears_on_first_success() {
+        let mut display = DisplayStatus::default();
+        let mut slot = Slot::default();
+        assert!(display.complete(false));
+        assert!(!display.text().is_empty());
+        assert!(display.remote.is_empty());
+        // After a terminal failure there is nothing for the timer to replay.
+        display.cooling_down = false;
+        assert!(display.take_update(&mut slot).0.is_none());
+        slot.frame = Some(pending(1));
+        assert!(display.take_update(&mut slot).0.is_some());
+        assert!(!display.complete(false), "persistent errors must not repeatedly invalidate the window");
+
+        slot.frame = Some(pending(2));
+        assert!(display.take_update(&mut slot).0.is_none());
+        assert!(slot.frame.replace(pending(3)).is_some());
+        display.cooling_down = false;
+        let next = display.take_update(&mut slot).0.unwrap();
+        assert!(matches!(next.image, VideoFrame::Cpu(Frame { width: 3, .. })));
+        assert!(display.complete(true));
+        assert!(display.text().is_empty());
+        assert!(!display.complete(true));
+    }
+
+    #[test]
+    fn stream_remote_status_precedes_local_error_without_clearing_it() {
+        let mut display = DisplayStatus::default();
+        display.complete(false);
+        let local = display.text().to_owned();
+        let mut slot = Slot { status: Some("Host locked".into()), frame: Some(pending(1)), ..Default::default() };
+        let (discard, changed) = display.take_update(&mut slot);
+        assert!(changed && discard.is_some());
+        assert_eq!(display.text(), "Host locked");
+        slot.status = Some(String::new());
+        let (frame, changed) = display.take_update(&mut slot);
+        assert!(changed && frame.is_none());
+        assert_eq!(display.text(), local);
+        display.cooling_down = false;
+        slot.frame = Some(pending(2));
+        assert!(display.take_update(&mut slot).0.is_some());
+        assert!(display.complete(true));
+        assert_eq!(display.text(), "");
+    }
+
+    #[test]
+    fn stream_video_keeps_the_aspect_ratio() {
+        assert_eq!(video_size((1280, 720), (1920, 1200)), (1920, 1080));
+        assert_eq!(video_size((1080, 1920), (1920, 1080)), (608, 1080));
+        assert_eq!(video_size((3840, 2160), (1920, 1080)), (1920, 1080));
+        assert_eq!(video_size((1280, 720), (0, 0)), (1280, 720));
+    }
+
+    /// Off-screen only: exercises the installed driver's two video processor
+    /// directions, scaling, a nonzero decoder array slice and visible crop.
+    #[test]
+    #[ignore = "requires a D3D11 video device with BGRA/NV12 conversion"]
+    fn stream_gpu_offscreen() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+        let device = super::super::codec::video_device().unwrap();
+        let mut gpu = Gpu::from_decoder(device.clone())?;
+        let make = |w, h, format, count| -> windows::core::Result<ID3D11Texture2D> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: count,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            // SAFETY: valid descriptor and output pointer, no initial data.
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+            Ok(texture.unwrap())
+        };
+        let src = make(1280, 720, DXGI_FORMAT_B8G8R8A8_UNORM, 1)?;
+        let nv12 = make(640, 360, DXGI_FORMAT_NV12, 1)?;
+        let array = make(640, 360, DXGI_FORMAT_NV12, 2)?;
+        let back = make(960, 528, DXGI_FORMAT_B8G8R8A8_UNORM, 1)?;
+        let processor = Processor::new(&device, (1280, 720), (640, 360), Conversion::ToNv12)?;
+        let mut frame = Frame::filled(1280, 720, [24, 67, 225, 255]);
+        for line in frame.bgra.as_chunks_mut::<{ 1280 * 4 }>().0 {
+            for pixel in line[640 * 4..].as_chunks_mut::<4>().0 {
+                *pixel = [210, 120, 12, 255];
+            }
+        }
+        frame.bgra[704 * 1280 * 4..].fill(255);
+        gpu.upload(&frame, &src, (1280, 720))?;
+        processor.blit(&src, 0, &nv12)?;
+        // Check against the CPU matrix too: a round trip through two
+        // processors using the same wrong color space could otherwise pass.
+        let cpu = GpuFrame::new(nv12.clone(), 0, 640, 360).to_cpu().unwrap();
+        let at = (180 * 640 + 160) * 4;
+        assert!(cpu.bgra[at..at + 3].iter().zip([24, 67, 225]).all(|(a, b)| a.abs_diff(b) <= 6));
+        // SAFETY: both NV12 surfaces have the same dimensions, slice 1 exists.
+        unsafe { gpu.context.CopySubresourceRegion(&array, 1, 0, 0, 0, &nv12, 0, None) };
+        let decoded = GpuFrame::new(array, 1, 640, 352);
+        assert!(gpu.blit(&decoded, &back, (960, 528)));
+        let got = GpuFrame::new(back, 0, 960, 528).to_cpu().unwrap();
+        for (x, y, expected) in [(240, 270, [24, 67, 225]), (720, 524, [210, 120, 12])] {
+            let offset = (y * 960 + x) * 4;
+            let actual = &got.bgra[offset..offset + 3];
+            assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 6), "{actual:?} != {expected:?}");
+        }
+        // A failed draw with no CPU fallback must return the DXVA slice
+        // before requesting another picture, rather than pinning it on a timer.
+        let lease = Arc::new(());
+        let released = Arc::downgrade(&lease);
+        let slot = Mutex::new(Slot::default());
+        let lost = PendingFrame {
+            image: VideoFrame::Gpu(decoded.with_lease(lease)),
+            done: Box::new(move |ok| assert!(!ok && released.upgrade().is_none())),
+            retries: 0,
+        };
+        lost.finish(&slot, None, true);
+        assert!(lock(&slot).frame.is_none());
+        assert!(lock(&slot).take_keyframe_request());
+        Ok(())
+    }
 
     #[test]
     fn game_keys_stay_down_until_released_including_printable_keys() {

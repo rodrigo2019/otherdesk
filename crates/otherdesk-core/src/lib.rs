@@ -31,7 +31,10 @@ pub use node::{
     RemoteUpdate, Snapshot, Status, Updater, Wake,
 };
 pub use otherdesk_platform::{DesktopId, service, system_screens};
-pub use otherdesk_proto::{Adaptive, PROTOCOL_VERSION, StreamQuality, UpdateReply, VideoCodec};
+pub use otherdesk_proto::{
+    Acceleration, Adaptive, Chroma, Engine, FrameRate, PROTOCOL_VERSION, StreamProfile, StreamQuality, UpdateReply,
+    VideoCodec, VideoFormat,
+};
 pub use quality::{Latency, Quality, Streaming, megabits, millis};
 
 /// This build's Otherdesk version, which it tells the computers it meets.

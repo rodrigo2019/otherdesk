@@ -11,9 +11,10 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
-    Adaptive, Computer, DesktopId, DeviceId, DriveState, Event, InternetStatus, Link, Node, NodeConfig, RemoteUpdate,
-    Settings, Status, StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake, computer_name, default_home,
-    human_bytes, service, system_screens, wake_paired,
+    Acceleration, Adaptive, Chroma, Computer, DesktopId, DeviceId, DriveState, Event, FrameRate, InternetStatus, Link,
+    Node, NodeConfig, RemoteUpdate, Settings, Status, StreamProfile, StreamQuality, StreamSettings, Streaming,
+    UpdateReply, VideoCodec, Wake, computer_name, default_home, human_bytes, megabits, millis, service, system_screens,
+    wake_paired,
 };
 
 #[derive(Parser)]
@@ -107,12 +108,17 @@ commands:
   wake N             wake computer N up (Wake-on-LAN)
   update N           have computer N update to the newest Otherdesk, even one on
                      another version that can't connect
-  quality Q          how other screens stream here: auto, motion, best, balanced, saver or lossless
+  profile P          video only: automatic, productivity, smooth or gaming (Game input is separate)
+  quality Q          auto, motion, best, balanced, saver or lossless
+  fps F              frame rate limit: auto, 30, 60, 90 or 120, where supported
+  chroma C           color detail: auto, 4:4:4 or 4:2:0
+  acceleration A     auto or off for troubleshooting
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
   resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
   hear on|off        play the other computer's sound here while its screen shows
   stats on|off       keep the connection's stats in a corner of the other computer's screen
+  diagnostics        show live stream details and any fallback
   internet URL|n0|off  reach paired computers over the internet through the relay at URL
                      (relay.example.com), number 0's public test servers, or not
   settings           show the settings
@@ -304,9 +310,20 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
                 }
                 Ok(())
             }),
-            (Some(what @ ("quality" | "delay" | "codec" | "resolution" | "hear" | "stats")), Some(value)) => {
-                stream_setting(node.settings().stream, what, value).and_then(|stream| {
-                    node.set_settings(Settings { stream, ..node.settings() })?;
+            (Some("diagnostics"), None) => {
+                diagnostics(&node);
+                Ok(())
+            }
+            (
+                Some(
+                    what @ ("profile" | "quality" | "fps" | "chroma" | "acceleration" | "delay" | "codec"
+                    | "resolution" | "hear" | "stats"),
+                ),
+                Some(value),
+            ) => {
+                let now = node.settings();
+                stream_setting(now.stream, what, value).and_then(|stream| {
+                    node.set_settings(Settings { stream, ..now })?;
                     settings(&node);
                     Ok(())
                 })
@@ -390,6 +407,7 @@ fn settings(node: &Node) {
         "streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}, sound {hear}, stats {stats}",
         s.stream.in_flight
     );
+    println!("{}", video_preferences(s.stream));
     let server = s.internet.as_deref().unwrap_or("off");
     match node.snapshot().me.internet {
         InternetStatus::Off => println!("internet: off (local network only)"),
@@ -400,10 +418,109 @@ fn settings(node: &Node) {
     }
 }
 
-/// `stream` with one of `quality`, `delay`, `codec`, `resolution`, `hear`
-/// or `stats` changed.
+fn diagnostics(node: &Node) {
+    let mut active = false;
+    for c in node.snapshot().computers {
+        if let Some(stream) = c.streaming {
+            active = true;
+            println!("{}: {}", c.name, stream_summary(&stream));
+            if let Some(l) = c.latency {
+                println!("  connection round trip: {} (jitter {})", millis(l.round_trip), millis(l.jitter));
+            }
+        }
+    }
+    if !active {
+        println!("no screen is streaming here");
+    }
+}
+
+fn stream_summary(s: &Streaming) -> String {
+    let mut parts = vec![megabits(s.bits_per_second), format!("{:.1} fps shown", s.pictures_per_second)];
+    if let Some(target) = s.target_fps {
+        parts.push(format!("{target} fps target"));
+    }
+    if let Some((w, h, _)) = s.picture {
+        parts.push(format!("{w}x{h}"));
+    }
+    if let Some(codec) = s.format.map(|f| f.codec).or_else(|| s.picture.map(|(_, _, c)| c)) {
+        parts.push(format!("{codec:?}"));
+        if codec != VideoCodec::Lossless {
+            if let Some(f) = s.format {
+                parts.push(if f.full_chroma { "4:4:4 (2 streams)" } else { "4:2:0 (1 stream)" }.into());
+            }
+            parts.push(format!("host encoder {:?}, local decoder {:?}", s.encoder, s.decoder));
+        }
+    }
+    if let Some(why) = s.fallback {
+        parts.push(format!("fallback: {why}"));
+    }
+    if let Some(why) = s.limited_by {
+        parts.push(format!("limited by {why}"));
+    }
+    if let Some(l) = s.latency {
+        parts.push(format!("stream round trip including queues: {}", millis(l.round_trip)));
+    }
+    if let Some(n) = s.in_flight {
+        parts.push(format!("{n} in flight"));
+    }
+    parts.push(format!("{} received, {} decoded, {} skipped locally", s.received, s.decoded, s.skipped));
+    for (label, time) in [
+        ("host encode p95", s.encode_p95),
+        ("local decode p95", s.decode_p95),
+        ("local receipt to Present p95", s.display_p95),
+        ("local frame interval p95", s.interval_p95),
+        ("local frame interval p99", s.interval_p99),
+    ] {
+        if let Some(t) = time {
+            parts.push(format!("{label}: {}", millis(t)));
+        }
+    }
+    parts.join(", ")
+}
+
+fn video_preferences(stream: StreamSettings) -> String {
+    let profile = match stream.profile {
+        StreamProfile::Automatic => "automatic",
+        StreamProfile::Productivity => "productivity",
+        StreamProfile::Smooth => "smooth",
+        StreamProfile::Gaming => "gaming",
+    };
+    let fps = match stream.fps {
+        FrameRate::Auto => "auto",
+        FrameRate::Fps30 => "30",
+        FrameRate::Fps60 => "60",
+        FrameRate::Fps90 => "90",
+        FrameRate::Fps120 => "120",
+    };
+    let chroma = match stream.chroma {
+        Chroma::Auto => "auto",
+        Chroma::Full => "4:4:4",
+        Chroma::Subsampled => "4:2:0",
+    };
+    let acceleration = match stream.acceleration {
+        Acceleration::Auto => "auto",
+        Acceleration::Disabled => "off",
+    };
+    format!("video preferences: profile {profile}, fps {fps}, chroma {chroma}, acceleration {acceleration}")
+}
+
+/// Change one preference without replacing the others with defaults.
 fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result<StreamSettings> {
     match (what, value) {
+        ("profile", "automatic" | "auto") => stream.set_profile(StreamProfile::Automatic),
+        ("profile", "productivity") => stream.set_profile(StreamProfile::Productivity),
+        ("profile", "smooth") => stream.set_profile(StreamProfile::Smooth),
+        ("profile", "gaming") => stream.set_profile(StreamProfile::Gaming),
+        ("fps", "auto") => stream.fps = FrameRate::Auto,
+        ("fps", "30") => stream.fps = FrameRate::Fps30,
+        ("fps", "60") => stream.fps = FrameRate::Fps60,
+        ("fps", "90") => stream.fps = FrameRate::Fps90,
+        ("fps", "120") => stream.fps = FrameRate::Fps120,
+        ("chroma", "auto") => stream.chroma = Chroma::Auto,
+        ("chroma", "444" | "4:4:4") => stream.chroma = Chroma::Full,
+        ("chroma", "420" | "4:2:0") => stream.chroma = Chroma::Subsampled,
+        ("acceleration", "auto") => stream.acceleration = Acceleration::Auto,
+        ("acceleration", "off") => stream.acceleration = Acceleration::Disabled,
         ("quality", "auto" | "motion" | "best" | "max" | "lan") => stream.quality = StreamQuality::Max,
         ("quality", "balanced") => stream.quality = StreamQuality::Balanced,
         ("quality", "saver") => stream.quality = StreamQuality::Saver,
@@ -418,6 +535,10 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("stats", "on" | "off") => stream.overlay = value == "on",
         ("hear", _) => bail!("expected `hear on` or `hear off`"),
         ("stats", _) => bail!("expected `stats on` or `stats off`"),
+        ("profile", _) => bail!("expected `profile automatic`, `productivity`, `smooth` or `gaming`"),
+        ("fps", _) => bail!("expected `fps auto`, `30`, `60`, `90` or `120`"),
+        ("chroma", _) => bail!("expected `chroma auto`, `4:4:4` or `4:2:0`"),
+        ("acceleration", _) => bail!("expected `acceleration auto` or `acceleration off`"),
         ("quality", _) => bail!("expected `quality auto`, `motion`, `best`, `balanced`, `saver` or `lossless`"),
         ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
         ("resolution", _) => bail!("expected `resolution match` or `resolution keep`"),
@@ -550,7 +671,7 @@ fn describe(c: &Computer) -> String {
         Status::Paired if c.version.as_ref().is_some_and(|v| !v.compatible()) => {
             let runs = c.version.as_ref().and_then(|v| v.app.clone()).unwrap_or_else(|| "another version".into());
             format!(
-                "paired, runs Otherdesk {runs} and this is {}: they can't connect (`update N` updates it){}",
+                "paired, runs Otherdesk {runs} and this is {}: to connect, update both to the same version (`update N` updates the other computer){}",
                 otherdesk_core::VERSION,
                 update_words(&c.update)
             )
@@ -634,5 +755,115 @@ fn report_changes(node: &Node, seen: &Mutex<Seen>) {
             (Some(from), Some(why)) => println!("clipboard: did not paste {} from {from}: {why}", clip.what),
             (None, Some(why)) => println!("clipboard: did not send {}: {why}", clip.what),
         }
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use otherdesk_core::{Engine, VideoFormat};
+
+    #[test]
+    fn profile_changes_keep_explicit_preferences() {
+        let mut settings = StreamSettings::default();
+        for (name, value) in [
+            ("quality", "lossless"),
+            ("fps", "120"),
+            ("chroma", "4:2:0"),
+            ("acceleration", "off"),
+            ("codec", "hevc"),
+            ("resolution", "keep"),
+            ("hear", "off"),
+            ("stats", "on"),
+        ] {
+            settings = stream_setting(settings, name, value).unwrap();
+        }
+        assert_eq!(settings.quality, StreamQuality::Lossless);
+        for (name, profile, adaptive, delay) in [
+            ("gaming", StreamProfile::Gaming, Adaptive::Motion, 1),
+            ("smooth", StreamProfile::Smooth, Adaptive::Motion, 2),
+            ("productivity", StreamProfile::Productivity, Adaptive::Detail, 2),
+            ("automatic", StreamProfile::Automatic, Adaptive::Detail, 2),
+        ] {
+            settings = stream_setting(settings, "profile", name).unwrap();
+            assert_eq!(settings.profile, profile);
+            assert_eq!(
+                (settings.quality, settings.adaptive, settings.in_flight),
+                (StreamQuality::Max, adaptive, delay)
+            );
+            assert_eq!(settings.codec, Some(VideoCodec::Hevc));
+            assert!(!settings.match_resolution && !settings.sound && settings.overlay);
+            assert!(
+                video_preferences(settings)
+                    .contains(&format!("profile {name}, fps 120, chroma 4:2:0, acceleration off"))
+            );
+        }
+    }
+
+    #[test]
+    fn old_quality_commands_keep_manual_delay() {
+        let before = stream_setting(StreamSettings::default(), "delay", "3").unwrap();
+        for (value, quality, adaptive) in [
+            ("best", StreamQuality::Max, Adaptive::Off),
+            ("max", StreamQuality::Max, Adaptive::Off),
+            ("lan", StreamQuality::Max, Adaptive::Off),
+            ("motion", StreamQuality::Max, Adaptive::Motion),
+            ("auto", StreamQuality::Max, Adaptive::Detail),
+            ("balanced", StreamQuality::Balanced, Adaptive::Off),
+            ("saver", StreamQuality::Saver, Adaptive::Off),
+            ("lossless", StreamQuality::Lossless, Adaptive::Off),
+        ] {
+            assert_eq!(
+                stream_setting(before, "quality", value).unwrap(),
+                StreamSettings { quality, adaptive, ..before }
+            );
+        }
+    }
+
+    #[test]
+    fn advanced_options_are_bounded_and_reset_independently() {
+        let initial = StreamSettings::default();
+        for (name, value) in [
+            ("fps", "30"),
+            ("fps", "60"),
+            ("fps", "90"),
+            ("fps", "120"),
+            ("chroma", "4:4:4"),
+            ("chroma", "420"),
+            ("acceleration", "off"),
+        ] {
+            let chosen = stream_setting(initial, name, value).unwrap();
+            assert_ne!(chosen, initial);
+            assert_eq!(stream_setting(chosen, name, "auto").unwrap(), initial);
+        }
+        for (name, value) in [("fps", "144"), ("chroma", "422"), ("acceleration", "force"), ("profile", "game")] {
+            assert!(stream_setting(initial, name, value).unwrap_err().to_string().contains(name));
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_measurements_not_requested_values() {
+        let sample = Streaming {
+            format: Some(VideoFormat { codec: VideoCodec::H264, full_chroma: false }),
+            encoder: Engine::Hardware,
+            decoder: Engine::Software,
+            pictures_per_second: 52.5,
+            target_fps: Some(60),
+            fallback: Some("preferred codec unavailable"),
+            ..Streaming::default()
+        };
+        let summary = stream_summary(&sample);
+        for value in [
+            "52.5 fps shown",
+            "60 fps target",
+            "4:2:0 (1 stream)",
+            "Hardware",
+            "Software",
+            "preferred codec unavailable",
+        ] {
+            assert!(summary.contains(value), "{summary}");
+        }
+        let waiting = stream_summary(&Streaming::default());
+        assert!(!waiting.contains("target") && !waiting.contains("4:2:0") && !waiting.contains("p95"));
     }
 }

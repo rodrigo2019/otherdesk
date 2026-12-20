@@ -6,6 +6,26 @@ under **This computer**.
 
 ---
 
+## Version 0.5.0 - December 20, 2026
+
+### Update both computers
+
+Otherdesk 0.5.0 can't share with older versions. Under **Paired computers**, choose **Update it** if offered, or run the new setup on the other computer.
+
+### Choose a video profile
+
+Under **Screen & streaming**, leave **Video profile** on **Automatic** or choose **Productivity** for sharp text, **Smooth** for motion or **Gaming** for less video delay. To control a game with your keyboard and mouse, you still click **Game** in the viewer.
+
+### Fine-tune the picture
+
+Open **Advanced** to set a frame rate limit, choose how much color detail to keep or turn off **Hardware acceleration** to troubleshoot video. The 90 and 120 fps limits need support on both computers and displays.
+
+### See what's slowing the picture down
+
+While a screen is streaming, open **Details** under **Connections**. You can compare the target frame rate with what you see and check whether either computer is using software to process the video.
+
+---
+
 ## Version 0.4.0 - December 19, 2026
 
 ### Keep text sharp as the connection changes
