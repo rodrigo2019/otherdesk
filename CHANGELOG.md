@@ -9,6 +9,22 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
+### Added
+
+- **Screen & streaming** offers four video profiles: **Automatic**, **Productivity**, **Smooth** and **Gaming**. Selecting one sets quality and delay without overriding explicit frame rate, color, acceleration, codec or resolution preferences. **Gaming** leaves the viewer's **Game** input controls separate.
+- **Advanced** adds frame rate limits (Auto, 30, 60, 90 or 120 fps), color detail (Auto, 4:4:4 or 4:2:0) and a software video option for troubleshooting. The `otherdesk run` commands are `profile`, `fps`, `chroma` and `acceleration`.
+- **Connections** → **Details** and the `diagnostics` command show the active format, encoder and decoder, target and presented frame rates, reported limits and fallbacks. The app also breaks down host and viewer timings, frame intervals and input waits.
+- Windows can use Direct3D 11 textures for capture, color conversion, Media Foundation video and presentation on supported configurations. Otherdesk checks processing time and buffered frames when evaluating video encoders. CPU paths remain available.
+- New opt-in tests model frame pacing under load and measure framed traffic with reverse input over TCP loopback.
+
+### Changed
+
+- **Update both computers.** Protocol 16 replaces protocol 15. The viewer sends stream preferences and decoder feedback, and the host reports its active limits and timings. Computers on different protocols cannot connect for normal sharing.
+- Frame pacing accounts for both displays' refresh rates and measured processing times. Rates above 60 fps require hardware encoding and decoding that can keep up. Missed capture slots expire instead of triggering a burst of pictures.
+- Existing quality settings are preserved. **Motion** under **Advanced** replaces **Auto** with **Prefer smoother motion** enabled.
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
@@ -92,7 +108,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.1...v0.3.2
