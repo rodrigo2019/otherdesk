@@ -12,6 +12,21 @@ const FPS: [u32; 8] = [120, 90, 60, 50, 40, 30, 24, 15];
 const MOTION: [u8; 5] = [18, 21, 24, 27, 30];
 const RAMP: [u8; 2] = [18, 10];
 const MS: Duration = Duration::from_millis(1);
+/// Slow processing right after motion starts (idle clocks, the first delta
+/// after a sharp still) is not a sustained limit. Queues still count.
+const WARMUP: Duration = Duration::from_millis(200);
+/// Headroom held this long lifts the frame rate. Each raise that fails
+/// before it is proven doubles the wait, up to eight times.
+const RECOVER: Duration = Duration::from_millis(300);
+const MOST_BACKOFF: u8 = 3;
+const PROVEN: Duration = Duration::from_millis(1500);
+/// Extra compression returns one level at a time, slowly: a strained link
+/// recovers in small steps.
+/// A link or a display at its limit shows it in three ACKs in a row. Slow
+/// encodes or decodes alone must last longer: a few pictures while another
+/// program has the GPU are over before a lower rate would help.
+const SUSTAINED: u8 = 6;
+const RELIEVE: Duration = Duration::from_millis(1200);
 
 struct Packet {
     sent: Instant,
@@ -31,6 +46,9 @@ pub(super) struct Flow {
     visible: bool,
     probe: Option<Instant>,
     floor: Option<Duration>,
+    // The link's latest quickest round trip: unlike `floor`, it outlasts
+    // pauses, which say nothing about the link.
+    link: Option<Duration>,
     // Estimated time to move one byte, from packets sent with an empty queue.
     seconds_per_byte: Option<(Instant, f64)>,
     compression: usize,
@@ -41,6 +59,13 @@ pub(super) struct Flow {
     slow: u8,
     pressure_since: Option<Instant>,
     good_since: Option<Instant>,
+    // The slowest processing and queueing seen since `good_since`.
+    worst: Duration,
+    worst_extra: Duration,
+    // A faster rate on trial, and how many trials failed in a row.
+    raised: Option<Instant>,
+    backoff: u8,
+    warm_until: Option<Instant>,
     last_change: Option<Instant>,
     last_motion: Option<Instant>,
     last_ack: Option<Instant>,
@@ -64,6 +89,7 @@ impl Flow {
             visible: true,
             probe: Some(Instant::now()),
             floor: None,
+            link: None,
             seconds_per_byte: None,
             compression: 0,
             ceiling,
@@ -73,6 +99,11 @@ impl Flow {
             slow: 0,
             pressure_since: None,
             good_since: None,
+            worst: Duration::ZERO,
+            worst_extra: Duration::ZERO,
+            raised: None,
+            backoff: 0,
+            warm_until: None,
             last_change: None,
             last_motion: None,
             last_ack: None,
@@ -87,14 +118,15 @@ impl Flow {
         // The first reply to ScreenReady precedes any decoding.
         if let Some(sent) = self.probe.take() {
             self.floor = Some(now.saturating_duration_since(sent));
+            self.link = self.floor;
         }
     }
 
     pub(super) fn sent(&mut self, sent: Instant, bytes: usize, motion: bool, encode: Duration) {
         self.expire(sent);
         let motion = motion && self.visible && self.mode != Adaptive::Off;
-        if motion {
-            self.last_motion = Some(sent);
+        if motion && self.last_motion.replace(sent).is_none() {
+            self.warm_until = Some(sent + WARMUP);
         }
         self.pending.push_back(Packet { sent, bytes, motion, solo: self.pending.is_empty(), encode });
     }
@@ -118,7 +150,8 @@ impl Flow {
         let work = previous.map_or(decode, |last| decode.min(now.duration_since(last)));
         let threshold = gap + (gap / 8).min(2 * MS);
         let overload = busy || packet.encode.max(decode) > threshold;
-        let slow = busy || packet.encode.max(work) > threshold;
+        let warming = self.warm_until.is_some_and(|until| packet.sent < until);
+        let slow = !warming && (busy || packet.encode.max(work) > threshold);
         let elapsed = now.saturating_duration_since(packet.sent);
         let net = elapsed.saturating_sub(decode);
         let base = self.floor.map_or(net, |d| d.min(net));
@@ -134,6 +167,7 @@ impl Flow {
         }
         if !overload {
             self.floor = Some(base);
+            self.link = Some(base);
             if packet.solo && packet.bytes >= 8192 && self.congested != 1 {
                 let sample = extra.as_secs_f64() / packet.bytes as f64;
                 let rate = self.seconds_per_byte.map_or(sample, |(_, old)| old * 0.75 + sample * 0.25);
@@ -144,10 +178,21 @@ impl Flow {
         // window. One cheap frame cannot lift an unsustainable rate.
         let faster = FPS.iter().rev().copied().find(|&n| n > self.fps).unwrap_or(self.ceiling).min(self.ceiling);
         let target = if self.compression > 0 { gap } else { Duration::from_secs(1) / faster };
-        if overload || packet.encode.max(decode) > target || extra > target.max(10 * MS) * 3 / 4 {
+        let cost = packet.encode.max(decode);
+        if overload || cost > target || extra > target.max(10 * MS) * 3 / 4 {
             self.good_since = None;
         } else {
-            self.good_since.get_or_insert(now);
+            if self.good_since.is_none() {
+                self.good_since = Some(now);
+                self.worst = Duration::ZERO;
+                self.worst_extra = Duration::ZERO;
+            }
+            self.worst = self.worst.max(cost);
+            self.worst_extra = self.worst_extra.max(extra);
+        }
+        if self.raised.is_some_and(|at| now.duration_since(at) >= PROVEN) {
+            self.raised = None;
+            self.backoff = 0;
         }
         if self.last_change.is_some_and(|last| now.duration_since(last) < 220 * MS) {
             return;
@@ -156,7 +201,8 @@ impl Flow {
         // One stall can delay all three ACKs. Confirm queue pressure on a
         // new picture; distinct per-frame encode/decode costs stand alone.
         let fresh = self.pressure_since.is_some_and(|start| packet.sent >= start);
-        if streak >= 3 && (fresh || (slow && !busy)) {
+        let limited = self.congested >= 3 || (busy && self.slow >= 3) || self.slow >= SUSTAINED;
+        if limited && (fresh || (slow && !busy)) {
             if self.congested >= 3 && self.mode == Adaptive::Motion && self.compression + 1 < MOTION.len() {
                 self.compression += 1;
             } else if let Some(&slower) = FPS.iter().find(|&&n| n < self.fps) {
@@ -171,17 +217,39 @@ impl Flow {
                     StreamLimit::Decoder
                 });
             }
-        } else if self.good_since.is_some_and(|t| now.duration_since(t) >= 1200 * MS) {
+        } else if let Some(good) = self.good_since.map(|t| now.duration_since(t)) {
             if self.compression > 0 {
-                self.compression -= 1;
-            } else {
-                self.fps = faster;
-                if faster == self.ceiling {
+                if good >= RELIEVE {
+                    self.compression -= 1;
+                }
+            } else if good >= RECOVER * (1 << self.backoff) {
+                if self.fps < self.ceiling {
+                    // Measured encode and decode costs predict a faster
+                    // rate. The link and the display only show their limit
+                    // when it is reached: go up one step at a time there.
+                    let measured = matches!(self.pacing, Some(StreamLimit::Encoder | StreamLimit::Decoder));
+                    let fits = |n: u32| {
+                        let period = Duration::from_secs(1) / n;
+                        self.worst <= period && self.worst_extra <= period.max(10 * MS) * 3 / 4
+                    };
+                    self.fps = std::iter::once(self.ceiling)
+                        .chain(FPS.iter().copied())
+                        .filter(|&n| n > faster && n <= self.ceiling && measured && fits(n))
+                        .max()
+                        .unwrap_or(faster);
+                    self.raised = Some(now);
+                }
+                if self.fps == self.ceiling {
                     self.pacing = None;
                 }
             }
         }
         if old != (self.compression, self.fps) {
+            let tighter = self.compression > old.0 || self.fps < old.1;
+            if tighter && self.raised.take().is_some_and(|at| now.duration_since(at) < PROVEN) {
+                // The last raise didn't hold. Wait longer before the next.
+                self.backoff = (self.backoff + 1).min(MOST_BACKOFF);
+            }
             self.last_change = Some(now);
             self.reset_samples();
         }
@@ -198,6 +266,7 @@ impl Flow {
     /// and visibility changes on the same encoder must keep that refusal.
     pub(super) fn new_encoder(&mut self) {
         self.mode = self.requested;
+        self.backoff = 0;
         self.new_generation();
     }
 
@@ -215,6 +284,9 @@ impl Flow {
         self.fps = self.ceiling;
         self.pacing = None;
         self.compression = 0;
+        // Keep the backoff: a pause is no evidence that a rate that kept
+        // failing now holds.
+        self.raised = None;
         self.reset_samples();
     }
 
@@ -313,6 +385,17 @@ impl Flow {
         Some(if left > REFINE { RAMP[(REFINE + RAMP.len() as u32 - left) as usize] } else { 4 })
     }
 
+    /// Whether an extra picture while the screen is still costs the next
+    /// motion nothing: the link isn't what limits the stream, and a picture
+    /// of some 20 KB is there and acknowledged in a few milliseconds, so it
+    /// never holds back the first moving one.
+    pub(super) fn spare(&self) -> bool {
+        self.visible
+            && self.compression == 0
+            && self.link.is_some_and(|rtt| rtt <= 4 * MS)
+            && self.seconds_per_byte.is_none_or(|(_, rate)| rate * 20_000. <= 0.002)
+    }
+
     pub(super) fn can_refine(&self, quiet: Duration) -> bool {
         self.visible
             && (self.mode == Adaptive::Off
@@ -324,12 +407,55 @@ impl Flow {
 mod tests {
     use super::*;
 
+    #[test]
+    fn extra_still_pictures_only_on_a_quick_link() {
+        let start = Instant::now();
+        let quick = |rtt: u32, mode| {
+            let mut flow = Flow::new(mode, 2, 120);
+            flow.visible(true, start + rtt * MS);
+            flow
+        };
+        assert!(quick(1, Adaptive::Detail).spare());
+        assert!(quick(1, Adaptive::Off).spare());
+        assert!(!quick(30, Adaptive::Detail).spare(), "motion would wait for their reply");
+        let mut slow = quick(1, Adaptive::Detail);
+        slow.seconds_per_byte = Some((start, 1. / 1_000_000.));
+        assert!(!slow.spare(), "motion would wait for them to drain");
+        let mut paused = quick(1, Adaptive::Detail);
+        paused.new_generation();
+        assert!(paused.spare(), "a pause doesn't change the link");
+    }
+
     fn run(flow: &mut Flow, start: Instant, count: u32, net: u32, decode: u32) -> Instant {
         let mut now = start;
         for _ in 0..count {
             flow.sent(now, 100_000, true, 3 * MS);
             now += (net + decode) * MS;
             flow.ack(now, decode * MS, false);
+        }
+        now
+    }
+
+    /// Cheap motion past the warm-up.
+    fn warm(flow: &mut Flow, start: Instant) -> Instant {
+        run(flow, start, 26, 5, 3)
+    }
+
+    /// One picture with one credit: encoded, sent, decoded and acknowledged.
+    fn picture(flow: &mut Flow, now: Instant, encode: u32, decode: u32, busy: bool) -> Instant {
+        let sent = now + encode * MS;
+        flow.sent(sent, 100_000, true, encode * MS);
+        let acked = sent + (2 + decode) * MS;
+        flow.ack(acked, decode * MS, busy);
+        acked
+    }
+
+    /// Feed pictures until the rate becomes `fps`, and say when.
+    fn until(flow: &mut Flow, mut now: Instant, fps: u32, (encode, decode, busy): (u32, u32, bool)) -> Instant {
+        let deadline = now + Duration::from_secs(5);
+        while flow.period() != Duration::from_secs(1) / fps {
+            assert!(now < deadline, "never reached {fps} fps");
+            now = picture(flow, now, encode, decode, busy);
         }
         now
     }
@@ -365,13 +491,13 @@ mod tests {
     #[test]
     fn distinct_processing_costs_do_not_need_a_second_round_trip() {
         for reason in [StreamLimit::Encoder, StreamLimit::Decoder] {
-            let mut f = Flow::new(Adaptive::Motion, 3, 120);
-            let now = Instant::now();
-            for i in 0..3 {
+            let mut f = Flow::new(Adaptive::Motion, SUSTAINED, 120);
+            let now = warm(&mut f, Instant::now());
+            for i in 0..u32::from(SUSTAINED) {
                 let encode = if reason == StreamLimit::Encoder { 15 * MS } else { MS };
                 f.sent(now + 16 * i * MS, 100_000, true, encode);
             }
-            for i in 0..3 {
+            for i in 0..u32::from(SUSTAINED) {
                 let decode = if reason == StreamLimit::Decoder { 15 * MS } else { MS };
                 f.ack(now + (100 + 16 * i) * MS, decode, false);
             }
@@ -520,12 +646,13 @@ mod tests {
         for (fps, slower) in [(30, 24), (60, 50), (75, 60), (90, 60), (120, 90)] {
             let mut f = Flow::new(Adaptive::Detail, 2, fps);
             let gap = Duration::from_secs(1) / fps;
+            let now = warm(&mut f, Instant::now());
             assert_eq!(f.period(), gap);
-            let now = run(&mut f, Instant::now(), 3, 4, gap.as_millis() as u32 + 4);
+            let now = run(&mut f, now, SUSTAINED.into(), 4, gap.as_millis() as u32 + 4);
             assert_eq!(f.period(), Duration::from_secs(1) / slower);
-            let now = run(&mut f, now, 50, 10, 4);
+            let now = run(&mut f, now, 15, 10, 4);
             assert_eq!(f.period(), Duration::from_secs(1) / slower);
-            run(&mut f, now, 300, 10, 4);
+            run(&mut f, now, 30, 10, 4);
             assert_eq!(f.period(), gap);
             assert_eq!(f.limited_by(), None);
         }
@@ -539,8 +666,8 @@ mod tests {
             (3, 3, true, StreamLimit::Display),
         ] {
             let mut f = Flow::new(Adaptive::Motion, 2, 120);
-            let mut now = run(&mut f, Instant::now(), 1, 5, 3);
-            for _ in 0..3 {
+            let mut now = warm(&mut f, Instant::now());
+            for _ in 0..if busy { 3 } else { SUSTAINED } {
                 f.sent(now, 100_000, true, encode * MS);
                 now += (180 + decode) * MS;
                 f.ack(now, decode * MS, busy);
@@ -562,6 +689,89 @@ mod tests {
             now = run(&mut f, now, 1, 5, 3);
             assert_eq!(f.period(), Duration::from_secs(1) / 90);
         }
+    }
+
+    #[test]
+    fn slow_pictures_as_motion_starts_keep_the_full_rate() {
+        for (decode, busy) in [(12, false), (3, true)] {
+            let mut f = Flow::new(Adaptive::Detail, 2, 120);
+            let start = Instant::now();
+            let mut now = start;
+            for _ in 0..2 {
+                // Cold clocks: every picture in the first 200 ms is slow.
+                let warm = now + WARMUP;
+                while now < warm {
+                    now = picture(&mut f, now, 1, decode, busy);
+                }
+                assert_eq!(f.period(), Duration::from_secs(1) / 120);
+                assert_eq!(f.limited_by(), None);
+                // Still slow after it: that is a limit.
+                for _ in 0..if busy { 3 } else { SUSTAINED } {
+                    now = picture(&mut f, now, 1, decode, busy);
+                }
+                assert_eq!(f.period(), Duration::from_secs(1) / 90);
+                // A pause starts over at the ceiling, with a new warm-up.
+                now += 2 * PAUSE;
+            }
+        }
+    }
+
+    #[test]
+    fn a_few_slow_pictures_while_the_gpu_is_shared_keep_the_full_rate() {
+        for (encode, decode) in [(12, 3), (3, 12)] {
+            let mut f = Flow::new(Adaptive::Detail, 2, 120);
+            let mut now = warm(&mut f, Instant::now());
+            for _ in 1..SUSTAINED {
+                now = picture(&mut f, now, encode, decode, false);
+            }
+            for _ in 0..20 {
+                now = picture(&mut f, now, 3, 3, false);
+            }
+            assert_eq!(f.period(), Duration::from_secs(1) / 120);
+            assert_eq!(f.limited_by(), None);
+        }
+    }
+
+    #[test]
+    fn measured_processing_recovers_straight_to_the_rate_it_fits() {
+        let mut f = Flow::new(Adaptive::Detail, 2, 120);
+        let now = warm(&mut f, Instant::now());
+        // 14 ms per picture is too slow for 120 and for 90.
+        let now = until(&mut f, now, 60, (14, 3, false));
+        assert_eq!(f.limited_by(), Some(StreamLimit::Encoder));
+        let dropped = now;
+        let mut now = now;
+        while f.period() == Duration::from_secs(1) / 60 {
+            now = picture(&mut f, now, 3, 3, false);
+        }
+        assert_eq!(f.period(), Duration::from_secs(1) / 120, "skips 90");
+        assert_eq!(f.limited_by(), None);
+        let took = now - dropped;
+        assert!(took >= RECOVER && took < RECOVER + 50 * MS, "{took:?}");
+    }
+
+    #[test]
+    fn a_display_limit_is_probed_again_soon_and_less_often_when_it_holds() {
+        let mut f = Flow::new(Adaptive::Detail, 2, 120);
+        let mut now = warm(&mut f, Instant::now());
+        let skipping = (1, 3, true);
+        let smooth = (1, 3, false);
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            now = until(&mut f, now, 90, skipping);
+            assert_eq!(f.limited_by(), Some(StreamLimit::Display));
+            let dropped = now;
+            now = until(&mut f, now, 120, smooth);
+            waits.push((now - dropped).as_millis() / 100);
+        }
+        // 300 ms, then each raise that doesn't hold doubles it, up to 2.4 s.
+        assert_eq!(waits, [3, 6, 12, 24]);
+        // A raise that holds makes the next one quick again.
+        now = run(&mut f, now, 200, 5, 3);
+        now = until(&mut f, now, 90, skipping);
+        let dropped = now;
+        now = until(&mut f, now, 120, smooth);
+        assert_eq!((now - dropped).as_millis() / 100, 3);
     }
 
     #[test]
@@ -626,10 +836,10 @@ mod tests {
         assert!(!f.waiting(now + 18 * MS));
         f.ack(now + 19 * MS, MS, true);
         assert_eq!(f.in_flight(), 1);
-        // The old ACK one millisecond ago must not clip this generation's
-        // first decode sample or impose the old adjustment cooldown.
+        // This generation's first picture warms up. The old ACKs must not
+        // clip a later decode sample or impose the old adjustment cooldown.
         f.ack(now + 20 * MS, 15 * MS, false);
-        let now = run(&mut f, now + 20 * MS, 1, 5, 15);
+        let now = run(&mut f, now + WARMUP, u32::from(SUSTAINED) - 1, 5, 15);
         assert_eq!(f.limited_by(), None);
         run(&mut f, now, 1, 5, 15);
         assert_eq!(f.limited_by(), Some(StreamLimit::Decoder));

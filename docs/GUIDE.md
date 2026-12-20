@@ -346,6 +346,7 @@ defaults for frame rate and color, set those two controls to **Auto**.
   displays' refresh rates limit the target; an unknown rate counts as 60 Hz.
   The stream starts at 60 fps or less. To go higher, the host's hardware
   encoder and the viewer's hardware decoder must keep up during motion.
+  When they do, the rate rises within a fraction of a second.
   The connection, screen contents and local display can lower the rate you
   see. Check [connection stats](#connection-stats) for the actual rate.
 - **Color detail**: **4:4:4** uses two video streams to keep color at every

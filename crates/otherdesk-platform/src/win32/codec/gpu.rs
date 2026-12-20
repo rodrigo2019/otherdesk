@@ -122,6 +122,22 @@ impl GpuFrame {
         })
         .map_err(fail("reading the video texture"))
     }
+
+    /// The brightness of the first `rows` rows, unconverted: for a test
+    /// that reads a mark along the top of the picture as a window would
+    /// get it, without copying all of it to the CPU.
+    #[doc(hidden)]
+    pub fn top_luma(&self, rows: u32) -> crate::Result<Vec<u8>> {
+        let format = self.desc().map_err(fail("checking the video texture"))?.Format;
+        if format != DXGI_FORMAT_NV12 {
+            return Err(crate::PlatformError::Unsupported);
+        }
+        self.read(|p| {
+            let width = self.width as usize;
+            p.data.chunks(p.pitch).take(rows as usize).flat_map(|row| row[..width].iter().copied()).collect()
+        })
+        .map_err(fail("reading the video texture"))
+    }
 }
 
 pub(super) struct Manager {

@@ -48,6 +48,7 @@ pub(super) struct Credits {
     peer: Feedback,
     last_motion_ack: Option<Instant>,
     ready: VecDeque<Observation>,
+    still: Option<(Engine, Duration, Feedback)>,
 }
 
 impl Credits {
@@ -62,6 +63,7 @@ impl Credits {
     pub fn restart(&mut self) {
         self.outstanding.make_contiguous().fill(None);
         self.ready.clear();
+        self.still = None;
         self.peer.last = None;
         self.last_motion_ack = None;
     }
@@ -70,7 +72,7 @@ impl Credits {
         self.ack_at(Instant::now(), decode, info);
     }
 
-    fn ack_at(&mut self, now: Instant, decode: Duration, info: Option<FrameFeedback>) {
+    pub(super) fn ack_at(&mut self, now: Instant, decode: Duration, info: Option<FrameFeedback>) {
         let Some(Some((frame, engine, sent))) = self.outstanding.pop_front() else { return };
         self.peer.ack(decode, info);
         if frame.motion || self.peer.last.is_some_and(|f| f.failed) {
@@ -82,10 +84,16 @@ impl Credits {
                     .replace(now)
                     .is_some_and(|last| sent.saturating_duration_since(last).saturating_sub(frame.cost) > STREAM_PAUSE);
             self.ready.push_back(Observation { engine, frame, peer: self.peer, acked: now, resumed });
+        } else {
+            // Still pictures train nothing; only the latest can raise the rate.
+            self.still = Some((engine, frame.cost, self.peer));
         }
     }
 
     pub fn observe(&mut self, policy: &mut Policy, format: VideoFormat) -> Option<Fallback> {
+        if let Some((engine, cost, peer)) = self.still.take() {
+            policy.still(format, engine, cost, &peer);
+        }
         while let Some(Observation { engine, frame, peer, acked, resumed }) = self.ready.pop_front() {
             if resumed {
                 // Keep proven engine headroom, but don't join two short
@@ -126,6 +134,18 @@ struct Trial {
 /// Keep a rolling window: Flow may already be pacing down and interrupting
 /// the run of consecutive slow samples used to compare formats.
 const WINDOW: usize = 12;
+/// Frames within budget that lift the rate above 60 fps, and how many of
+/// them one frame over budget takes back before that.
+const PROMOTE: u8 = 6;
+const MISS: u8 = 3;
+/// After motion lowered the rate, or last moved too slowly for a faster
+/// one, still pictures don't raise it again for this long.
+const STILL_TRUST: Duration = Duration::from_secs(10);
+
+/// For this long after motion resumes from a pause the encoder's clocks
+/// are still coming up, and its pictures take up to several times as long:
+/// no evidence that software would do better.
+const WAKING: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct LocalCosts {
@@ -133,12 +153,21 @@ struct LocalCosts {
     total: [Duration; WINDOW],
     count: usize,
     last: Option<Instant>,
+    resumed: Option<Instant>,
 }
 
 impl LocalCosts {
     fn record(&mut self, now: Instant, work: Duration, total: Duration) {
+        self.record_after(WAKING, now, work, total);
+    }
+
+    fn record_after(&mut self, waking: Duration, now: Instant, work: Duration, total: Duration) {
         if self.last.replace(now).is_some_and(|last| now.duration_since(last) > STREAM_PAUSE) {
             self.count = 0;
+            self.resumed = Some(now);
+        }
+        if self.resumed.is_some_and(|t| now.duration_since(t) < waking) {
+            return;
         }
         self.samples[self.count % WINDOW] = work;
         self.total[self.count % WINDOW] = total;
@@ -196,6 +225,8 @@ pub(super) struct Policy {
     rescue: Option<VideoOptions>,
     recovery: Option<(VideoOptions, Acceleration)>,
     lazy_software: bool,
+    // When motion last lowered the rate.
+    lowered: Option<Instant>,
 }
 
 impl Policy {
@@ -262,6 +293,7 @@ impl Policy {
             rescue: None,
             recovery: None,
             lazy_software: false,
+            lowered: None,
         }
     }
 
@@ -559,7 +591,7 @@ impl Policy {
         self.ninety = 0;
         self.slow = 0;
         self.trial = Trial::default();
-        self.local = LocalCosts::default();
+        self.local = LocalCosts { last: self.local.last, ..LocalCosts::default() };
     }
 
     fn candidate(&self) -> Option<VideoOptions> {
@@ -617,7 +649,8 @@ impl Policy {
         if !matches!(limit, None | Some(StreamLimit::Encoder))
             || self.local.last.is_none_or(|last| now.duration_since(last) > STREAM_PAUSE)
         {
-            self.local = LocalCosts::default();
+            // Forget the costs, not when the last came: the next is after a pause.
+            self.local = LocalCosts { last: self.local.last, ..LocalCosts::default() };
             return false;
         }
         if self.local.count < WINDOW || encoder.engine() != Engine::Hardware {
@@ -714,11 +747,23 @@ impl Policy {
         let mixed = engine == Engine::Mixed || peer.decoder == Engine::Mixed;
         let budget = Duration::from_secs(1) / self.fps;
         let accelerated = engine == Engine::Hardware && peer.decoder == Engine::Hardware;
-        if accelerated && cost <= Duration::from_secs(1) / 90 {
-            self.ninety = self.ninety.saturating_add(1);
-        } else if self.ninety < 12 || self.slow >= 7 || !accelerated {
-            self.ninety = 0;
-        }
+        // Promote with the same jitter allowance Flow uses to slow down.
+        // A rare outlier costs some progress, not the whole count.
+        let fits = |budget: Duration| cost <= budget + (budget / 8).min(Duration::from_millis(2));
+        let promote = |count: u8, fast: bool, give_up: bool| {
+            if give_up {
+                0
+            } else if fast {
+                count.saturating_add(1)
+            } else if count < PROMOTE {
+                count.saturating_sub(MISS)
+            } else {
+                count
+            }
+        };
+        let fast = accelerated && fits(Duration::from_secs(1) / 90);
+        let (was_fast, was_ninety) = (self.fast >= PROMOTE, self.ninety >= PROMOTE);
+        self.ninety = promote(self.ninety, fast, !fast && (self.slow >= 7 || !accelerated));
         let trial = self.compare_simple && !format.full_chroma;
         let software = [engine, peer.decoder].contains(&Engine::Software);
         if cost > budget || (trial && (software || mixed) && self.tuning.acceleration == Acceleration::Auto) {
@@ -732,12 +777,19 @@ impl Policy {
             self.trial = Trial::default();
         }
         if self.automatic && format.full_chroma && (mixed || self.slow >= 8) {
+            self.lowered = Some(Instant::now());
             return Some(if mixed { Fallback::Mixed } else { Fallback::Throughput });
         }
-        if accelerated && cost <= budget {
-            self.fast = self.fast.saturating_add(1);
-        } else if self.fast < 12 || self.slow >= 8 || engine != Engine::Hardware || peer.decoder != Engine::Hardware {
-            self.fast = 0;
+        // Sustained frames over the exact budget outweigh the allowance.
+        self.fast = promote(self.fast, accelerated && fits(budget), self.slow >= 8 || !accelerated);
+        // Lowered, or still moving too slowly for a faster rate (a few
+        // slow frames in a row, not the odd one as motion starts): still
+        // pictures prove nothing until motion has been away a while.
+        if (was_fast && self.fast < PROMOTE)
+            || (was_ninety && self.ninety < PROMOTE)
+            || (self.fast < PROMOTE && self.slow >= MISS)
+        {
+            self.lowered = Some(Instant::now());
         }
         if self.slow >= 8 && trial && self.retries < self.retry_limit() {
             return Some(Fallback::Throughput);
@@ -745,10 +797,38 @@ impl Policy {
         None
     }
 
+    /// A still picture both ends handled in hardware within the budget
+    /// counts towards the faster rates, so motion starts at the fastest
+    /// rate the stream allows, never at 60 climbing up while the first
+    /// frames of an animation go by. Codecs run faster at a faster rate
+    /// (their clocks follow the load), so only motion can tell whether a
+    /// rate holds: eight slow moving frames in a row lower it again, and
+    /// then still pictures prove nothing for a while.
+    pub fn still(&mut self, format: VideoFormat, engine: Engine, encode: Duration, rx: &Feedback) {
+        let Some(peer) = rx.last.filter(|v| v.format == format && !v.failed) else { return };
+        if self.testing.is_some() || self.measured == rx.samples || encode.is_zero() || rx.decode.is_zero() {
+            return;
+        }
+        self.measured = rx.samples;
+        if engine != Engine::Hardware || peer.decoder != Engine::Hardware {
+            return;
+        }
+        if self.lowered.is_some_and(|t| t.elapsed() < STILL_TRUST) {
+            return;
+        }
+        let cost = encode.max(rx.decode);
+        if cost <= Duration::from_secs(1) / 90 {
+            self.ninety = self.ninety.saturating_add(1).min(PROMOTE);
+        }
+        if cost <= Duration::from_secs(1) / self.fps {
+            self.fast = self.fast.saturating_add(1).min(PROMOTE);
+        }
+    }
+
     pub fn effective(&self) -> u32 {
-        if self.fast >= 12 {
+        if self.fast >= PROMOTE {
             self.fps
-        } else if self.ninety >= 12 {
+        } else if self.ninety >= PROMOTE {
             self.fps.min(90)
         } else {
             self.fps.min(60)
@@ -1812,7 +1892,8 @@ mod tests {
             if i < 8 {
                 assert_eq!(credits.observe(&mut policy, format), None);
                 assert_eq!(policy.effective(), 120);
-                assert_eq!(policy.local.count, i);
+                // The encoder's own costs wait for its clocks to wake.
+                assert_eq!(policy.local.count, 0);
             }
         }
         assert_eq!(credits.observe(&mut policy, format), Some(Fallback::Throughput));
@@ -1842,6 +1923,74 @@ mod tests {
             credits.ack_at(now + ms, ms, Some(FrameFeedback { failed: true, ..peer }));
             assert_eq!(credits.observe(&mut policy, format), Some(Fallback::Decoder));
         }
+    }
+
+    #[test]
+    fn encoder_costs_while_clocks_wake_after_a_pause_are_no_evidence() {
+        let ms = Duration::from_millis(1);
+        let waking = 250 * ms;
+        let mut costs = LocalCosts::default();
+        let mut now = Instant::now();
+        costs.record_after(waking, now, 5 * ms, 5 * ms);
+        now += STREAM_PAUSE * 2;
+        let start = now;
+        // Cold pictures as motion starts again, then warm ones.
+        while now < start + waking {
+            costs.record_after(waking, now, 40 * ms, 40 * ms);
+            now += 8 * ms;
+        }
+        assert_eq!(costs.count, 0);
+        for _ in 0..WINDOW {
+            costs.record_after(waking, now, 5 * ms, 5 * ms);
+            now += 8 * ms;
+        }
+        assert_eq!(costs.count, WINDOW);
+        assert_eq!(LocalCosts::mean(costs.samples), 5 * ms);
+        // A pause starts it over.
+        now += STREAM_PAUSE * 2;
+        costs.record_after(waking, now, 40 * ms, 40 * ms);
+        assert_eq!(costs.count, 0);
+    }
+
+    #[test]
+    fn still_pictures_in_hardware_start_motion_at_the_fastest_rate_until_motion_says_otherwise() {
+        let format = VideoFormat::default();
+        let peer = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
+        let ms = Duration::from_millis(1);
+        let mut credits = Credits::default();
+        let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
+        let still = |credits: &mut Credits, policy: &mut Policy, engine| {
+            for _ in 0..PROMOTE {
+                credits.sent(Instant::now(), Submission { cost: 3 * ms, ..Default::default() }, Some(engine));
+                credits.ack(2 * ms, Some(peer));
+                assert_eq!(credits.observe(policy, format), None);
+            }
+        };
+        still(&mut credits, &mut policy, Engine::Software);
+        assert_eq!(policy.effective(), 60, "software proves nothing");
+        still(&mut credits, &mut policy, Engine::Hardware);
+        assert_eq!(policy.effective(), 120);
+        // Motion that can't keep up lowers it, and stills don't undo that.
+        for _ in 0..8 {
+            let motion = Submission { motion: true, cost: 12 * ms, ..Default::default() };
+            credits.sent(Instant::now(), motion, Some(Engine::Hardware));
+            credits.ack(2 * ms, Some(peer));
+            credits.observe(&mut policy, format);
+        }
+        assert!(policy.effective() < 120);
+        let lowered = policy.effective();
+        still(&mut credits, &mut policy, Engine::Hardware);
+        assert_eq!(policy.effective(), lowered);
+        // Motion that never got faster counts as much as being lowered.
+        let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
+        for _ in 0..MISS {
+            let motion = Submission { motion: true, cost: 12 * ms, ..Default::default() };
+            credits.sent(Instant::now(), motion, Some(Engine::Hardware));
+            credits.ack(2 * ms, Some(peer));
+            credits.observe(&mut policy, format);
+        }
+        still(&mut credits, &mut policy, Engine::Hardware);
+        assert_eq!(policy.effective(), 60);
     }
 
     #[test]
@@ -1947,6 +2096,30 @@ mod tests {
         }
         r.tuning.as_mut().unwrap().refresh_hz = Some(50);
         assert_eq!(ceiling(&r, Some(144)).0, 50);
+    }
+
+    #[test]
+    fn jitter_and_a_rare_outlier_do_not_keep_the_stream_at_sixty() {
+        let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
+        let format = VideoFormat::default();
+        let peer = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
+        let mut rx = Feedback::default();
+        let mut sample = |policy: &mut Policy, us| {
+            rx.ack(Duration::from_micros(us), Some(peer));
+            policy.observe(format, Engine::Hardware, Duration::from_millis(3), &rx)
+        };
+        // 9 ms is within Flow's allowance for a 8.3 ms budget.
+        for _ in 0..PROMOTE - 2 {
+            assert_eq!(sample(&mut policy, 9_000), None);
+        }
+        // One stall takes back a few, not the whole count.
+        assert_eq!(sample(&mut policy, 20_000), None);
+        for _ in 0..=MISS {
+            assert_eq!(sample(&mut policy, 4_000), None);
+        }
+        assert_eq!(policy.effective(), 60);
+        assert_eq!(sample(&mut policy, 4_000), None);
+        assert_eq!(policy.effective(), 120);
     }
 
     #[test]

@@ -5,8 +5,12 @@
 
 mod adaptive;
 mod audio;
+#[cfg(test)]
+mod cadence;
 #[cfg(all(test, windows))]
 mod loopback;
+#[cfg(all(test, windows))]
+mod motion_start;
 mod policy;
 #[cfg(all(test, windows))]
 mod simulation;
@@ -58,6 +62,18 @@ const IDLE_EVERY: Duration = Duration::from_secs(2);
 /// A still picture is encoded again this many times after it stops
 /// changing, finer each time, so it sharpens.
 const REFINE: u32 = 3;
+/// For this long after the picture last changed, a hardware encoder gets
+/// the still picture again every so often (some kilobytes each): GPU
+/// clocks drop within a fraction of a second of idling, and the first
+/// moving pictures after that take two to four times as long at both
+/// ends. Motion often resumes within seconds: scrolling, typing, a drag.
+const KEEP_AWAKE: Duration = Duration::from_secs(3);
+const AWAKE_EVERY: Duration = Duration::from_millis(100);
+
+/// The motion-start benchmark compares with the codecs left to sleep.
+fn keep_awake() -> bool {
+    !cfg!(test) || std::env::var_os("MOTION_START_SLEEP").is_none()
+}
 /// A network too slow to take a picture for this long ends the stream.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pictures sent and not yet answered with `Shown`, at most: more would
@@ -461,6 +477,8 @@ fn stream(
     // A simultaneous resize invalidates even a pending backend retry.
     let mut encoder_size = None;
     let mut refine = 0;
+    // When the picture last changed, to keep the codecs awake a while after.
+    let mut last_change: Option<Instant> = None;
     // The encoder is sharpening a still picture.
     let mut sharpening = false;
     let mut told: Option<String> = None;
@@ -648,6 +666,16 @@ fn stream(
         if changed {
             dirty = true;
             refine = from.flow().passes();
+            last_change = Some(Instant::now());
+        } else if refine == 0
+            && !dirty
+            && encoder.as_ref().is_some_and(|e| e.engine() == Engine::Hardware)
+            && from.flow().spare()
+            && last_change.is_some_and(|t| t.elapsed() < KEEP_AWAKE)
+            && last_encoded.elapsed() >= AWAKE_EVERY
+            && keep_awake()
+        {
+            refine = 1;
         }
         let Some((width, height)) = capture.size().filter(|_| told.is_none()) else {
             dirty = false;

@@ -37,6 +37,79 @@ them with `connect 127.0.0.1:PORT`.
 
 ## Measuring adaptive streaming
 
+### Reference frame pacing benchmark
+
+The `cadence` test runs with the regular tests and needs no screen, codec
+or second computer. It runs the sender's real flow control and frame rate
+policy in virtual time against a modeled host, link and 120 Hz viewer.
+Each scenario runs eight times with different random delays and display
+phases, and every run of the test gives the same numbers. To see its
+report:
+
+```powershell
+cargo test --locked -p otherdesk-core --lib cadence -- --nocapture
+```
+
+Each scenario plays a 1.5 s animation after 1 s of stillness, five times.
+It reports frames shown per second over the animation (`fps`, the mean
+of the runs, and `low`, the lowest), over its first 300 ms (`start`) and
+over the session's first 300 ms (`first`), the longest time one picture
+stays on screen, the share of pictures held for more than one refresh, and
+the delay from a picture appearing on the host's screen to the viewer's
+screen showing it: the mean over each animation's first 300 ms, the mean,
+the 95th percentile and the worst. It also counts target rate changes.
+Scenarios cover a fast LAN, slow clocks after idle, brief GPU stalls,
+uneven arrival, Wi-Fi, an encoder or decoder too slow for 90 fps and a
+link near its limit. The test fails when a scenario misses its bar for
+frames shown, worst gap, 95th percentile or worst delay. Set
+`CADENCE_SLOWEST=1` to list the slowest pictures. Set `CADENCE_TRACE=1` to print when the target rate and the policy's
+ceiling change. The model leaves out real codecs, transport and display
+timing, so confirm a change that moves these numbers on two computers.
+
+### Motion start benchmark
+
+The ignored `motion_start` test plays the same kind of animation through
+the real pipeline on one computer: two paired nodes on localhost, the real
+sender loop, transport, flow control, frame rate policy and viewer. A
+scripted 1920×1080, 120 Hz screen stays still for a second and then moves
+for 1.5 s, six times, either scrolling text or dragging a window of text
+sideways. Every picture carries its number in its top rows, so the viewer
+can tell which picture it shows and since when. By default the codecs are
+stand-ins with the timing of a hardware codec: warm, with clocks that slow
+down after stillness, and one too slow for 120 fps. The test fails when
+one of them misses its bar.
+
+```powershell
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture --test-threads=1 motion_start::motion_start
+```
+
+It reports, for each animation, frames shown per second over all of it
+(`fps`) and over its first 300 ms (`start`), the longest gap between two
+pictures, the share of pictures held for more than one and a half
+refreshes, and the delay from a picture appearing to the viewer having
+it: mean, 95th percentile and worst. Settings, as environment variables:
+
+- `MOTION_START_CODEC=real` uses this computer's H.264 encoder and
+  decoder. Their timing follows the computer's state (other work, heat,
+  power): compare two builds in alternating runs, never one run each.
+- `MOTION_START_SMOOTH=1` streams with the Smooth profile (what most
+  people who want 120 fps use); otherwise the default profile at 120 fps.
+- `MOTION_START_CONTENT=scroll` or `window` plays only that animation.
+- `MOTION_START_MODES=detail` or `motion` plays only that adaptive mode
+  (all three by default).
+- `MOTION_START_TRACE=1` adds, for each animation, the encodes during the
+  still second before it, when the first picture arrived, every gap over
+  2.5 refreshes and the first eight encodes.
+- `MOTION_START_SLEEP=1` lets the codecs idle while the screen is still,
+  as before 0.5.2, to compare with keeping them awake.
+
+The ignored `encoder_after_stillness` test times this computer's encoder
+alone over the first pictures after a still second, and
+`encoder_at_each_rate` times it until each picture comes out when it is
+asked for 120, 90 and 60 pictures a second. 120 fps needs a picture in
+8.3 ms; a laptop that heats up or saves power can make its encoder slower
+for a while, and the stream then runs at 60 or 90.
+
 On Windows use a non-sensitive 1920×1080 RGB or RGBA PNG with text and a
 working H.264 encoder and decoder. The ignored test reads only the PNG.
 In PowerShell run
