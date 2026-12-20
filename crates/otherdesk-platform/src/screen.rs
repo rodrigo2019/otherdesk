@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-pub use otherdesk_proto::{Monitor, PointerShape, Side, VideoCodec, VideoFormat};
+pub use otherdesk_proto::{Acceleration, Engine, Monitor, PointerShape, Side, VideoCodec, VideoFormat};
 
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputInjector, InputSink, Shortcut};
@@ -78,8 +78,37 @@ impl std::fmt::Debug for Frame {
     }
 }
 
+/// Keep accelerated pictures on their device through encode or presentation.
+pub enum VideoFrame {
+    Cpu(Frame),
+    #[cfg(windows)]
+    Gpu(crate::win32::codec::GpuFrame),
+}
+
 /// This computer's screen, as it changes.
 pub trait Capture: Send {
+    /// Interval between distinct source pictures, excluding pointer updates.
+    fn frame_interval(&self) -> Option<Duration> {
+        None
+    }
+    fn set_gpu(&mut self, _enabled: bool) {}
+    fn size(&self) -> Option<(u32, u32)> {
+        self.frame().map(|f| (f.width, f.height))
+    }
+    fn texture(&mut self, _width: u32, _height: u32) -> Option<VideoFrame> {
+        None
+    }
+    fn cpu_frame(&mut self) -> Option<&Frame> {
+        self.frame()
+    }
+    /// Time spent converting the last texture, if measured.
+    fn conversion_time(&self) -> Option<Duration> {
+        None
+    }
+    /// Active output frequency, not a nominal maximum or a guess.
+    fn refresh_hz(&self) -> Option<u32> {
+        None
+    }
     /// Waits up to `timeout` for the screen (or the mouse pointer on it) to
     /// change; true if it did, and [`Capture::frame`] shows it.
     fn next(&mut self, timeout: Duration) -> Result<bool>;
@@ -224,6 +253,29 @@ impl Default for VideoOptions {
 
 /// Compresses frames of one size into a video stream.
 pub trait Encoder: Send {
+    /// Consume the notification that this submission started a new chain
+    /// with a keyframe, superseding any unsent work from the old instance.
+    fn take_restart(&mut self) -> bool {
+        false
+    }
+    /// The selected input type can consume an NV12 texture directly.
+    fn accepts_texture(&self) -> bool {
+        false
+    }
+    fn engine(&self) -> Engine {
+        Engine::Unknown
+    }
+    /// Color conversion within the most recent encode call, if timed.
+    fn conversion_time(&self) -> Option<Duration> {
+        None
+    }
+    fn encode_video(&mut self, frame: &VideoFrame, keyframe: bool) -> Result<Vec<u8>> {
+        match frame {
+            VideoFrame::Cpu(f) => self.encode(f, keyframe),
+            #[cfg(windows)]
+            VideoFrame::Gpu(f) => self.encode(&f.to_cpu()?, keyframe),
+        }
+    }
     /// Compressed data for `frame`, possibly empty when the encoder holds it
     /// back for a moment: [`Encoder::pending`] has it then. `keyframe` asks
     /// for a frame that decodes without the ones before it.
@@ -248,6 +300,17 @@ pub trait Encoder: Send {
 
 /// Turns an encoder's output back into frames.
 pub trait Decoder: Send {
+    fn set_fps(&mut self, _fps: u32) {}
+    fn engine(&self) -> Engine {
+        Engine::Unknown
+    }
+    /// Color conversion within the most recent decode call, if timed.
+    fn conversion_time(&self) -> Option<Duration> {
+        None
+    }
+    fn decode_video(&mut self, data: &[u8], width: u32, height: u32) -> Result<Option<VideoFrame>> {
+        self.decode(data, width, height).map(|f| f.map(VideoFrame::Cpu))
+    }
     /// The frame `data` completes, if any, `width` by `height` pixels.
     fn decode(&mut self, data: &[u8], width: u32, height: u32) -> Result<Option<Frame>>;
 }
@@ -267,6 +330,30 @@ pub struct Signal {
 /// A window showing another computer's screen. Clones of a handle share
 /// the window; it closes when the last is dropped.
 pub trait Viewer: Send + Sync {
+    /// Consume a request to recover a lost picture. Set before `done(false)`
+    /// only for a local presentation failure, never for a queue drop. Request
+    /// once per failure episode and rearm after a successful presentation.
+    fn take_keyframe_request(&self) -> bool {
+        false
+    }
+    /// Time in presentation, published before the completion callback.
+    fn last_present(&self) -> Option<Duration> {
+        None
+    }
+    /// Frequency of the display presenting this window.
+    fn refresh_hz(&self) -> Option<u32> {
+        None
+    }
+    fn present_video(&self, frame: VideoFrame, done: Box<dyn FnOnce(bool) + Send>) {
+        match frame {
+            VideoFrame::Cpu(f) => self.present(f, done),
+            #[cfg(windows)]
+            VideoFrame::Gpu(f) => match f.to_cpu() {
+                Ok(f) => self.present(f, done),
+                Err(_) => done(false),
+            },
+        }
+    }
     /// Shows a new picture of the other screen, scaled to fit.
     fn show(&self, frame: Frame);
     /// Report whether a queued picture reached presentation.
@@ -330,6 +417,26 @@ pub trait Screens: Send + Sync {
     /// computer can't make `options.format`.
     fn encoder(&self, width: u32, height: u32, options: &VideoOptions) -> Result<Box<dyn Encoder>>;
     fn decoder(&self, format: VideoFormat) -> Result<Box<dyn Decoder>>;
+    /// Software-only mode must apply to both halves of a full-color stream.
+    fn encoder_with(
+        &self,
+        width: u32,
+        height: u32,
+        options: &VideoOptions,
+        acceleration: Acceleration,
+        _fps: u32,
+    ) -> Result<Box<dyn Encoder>> {
+        if acceleration == Acceleration::Disabled && options.format.codec != VideoCodec::Lossless {
+            return Err(PlatformError::Unsupported);
+        }
+        self.encoder(width, height, options)
+    }
+    fn decoder_with(&self, format: VideoFormat, acceleration: Acceleration) -> Result<Box<dyn Decoder>> {
+        if acceleration == Acceleration::Disabled && format.codec != VideoCodec::Lossless {
+            return Err(PlatformError::Unsupported);
+        }
+        self.decoder(format)
+    }
     /// The codecs this computer can decode, best first.
     fn decoders(&self) -> Vec<VideoCodec> {
         vec![VideoCodec::H264]

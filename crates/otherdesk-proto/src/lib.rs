@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -113,6 +113,10 @@ pub enum Message {
         /// and reply ScreenStart.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adaptive: Option<Adaptive>,
+        /// Required since protocol 16. Accept the old shape only to return
+        /// a clear refusal before opening capture.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tuning: Option<StreamTuning>,
     },
     /// The screen stream starts after this frame.
     ScreenStart,
@@ -124,6 +128,8 @@ pub enum Message {
     FrameDone {
         decode_us: u32,
         busy: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<FrameFeedback>,
     },
     /// A hidden desktop keeps its connection warm at a lower cadence.
     Visible(bool),
@@ -213,6 +219,114 @@ pub enum Adaptive {
     Motion,
 }
 
+/// Video policy only. Capturing game input is a separate local choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StreamProfile {
+    #[default]
+    Automatic,
+    Productivity,
+    Smooth,
+    Gaming,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FrameRate {
+    #[default]
+    Auto,
+    Fps30,
+    Fps60,
+    Fps90,
+    Fps120,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Chroma {
+    #[default]
+    Auto,
+    Full,
+    Subsampled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Acceleration {
+    #[default]
+    Auto,
+    Disabled,
+}
+
+/// What actually processes the picture, including both streams for 4:4:4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Engine {
+    #[default]
+    Unknown,
+    Hardware,
+    Software,
+    Mixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamTuning {
+    pub profile: StreamProfile,
+    pub fps: FrameRate,
+    pub chroma: Chroma,
+    pub acceleration: Acceleration,
+    pub preferred: Option<VideoCodec>,
+    pub refresh_hz: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FrameFeedback {
+    pub format: VideoFormat,
+    pub decoder: Engine,
+    pub failed: bool,
+    /// A CPU reference is available for lossless scroll copies.
+    pub scroll_base: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fallback {
+    Codec,
+    Chroma,
+    Mixed,
+    Encoder,
+    Decoder,
+    Throughput,
+    Lossless,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamLimit {
+    Refresh,
+    Engine,
+    Hidden,
+    Encoder,
+    Decoder,
+    Display,
+    Network,
+}
+
+/// Sender observations over one sampling window, in microseconds. No
+/// clocks, desktop content, error strings or input events cross this way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamReport {
+    pub encoder: Engine,
+    /// Nominal rate used for codec timestamps, independent of pacing.
+    pub codec_fps: Option<u32>,
+    pub target_fps: Option<u32>,
+    pub in_flight: u8,
+    pub capture_p95: Option<u32>,
+    pub source_interval_p95: Option<u32>,
+    pub conversion_p95: Option<u32>,
+    pub encode_p95: Option<u32>,
+    pub send_p95: Option<u32>,
+    pub input_p95: Option<u32>,
+    pub fallback: Option<Fallback>,
+    pub limited_by: Option<StreamLimit>,
+}
+
 /// How a screen is streamed: a choice of the computer watching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum StreamQuality {
@@ -266,7 +380,7 @@ impl VideoCodec {
 }
 
 /// How a picture of a screen stream is compressed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VideoFormat {
     pub codec: VideoCodec,
     /// Every pixel keeps its own color (4:4:4): the data is two pictures
@@ -494,6 +608,8 @@ pub enum ScreenUpdate {
     /// Vertical copy spans and new pixels relative to the previous picture.
     /// Only in an adaptive session, with the same credit as a video packet.
     Scroll(Vec<u8>),
+    /// Only for watchers which explicitly sent `Watch::tuning`.
+    Report(StreamReport),
     /// Why there is no picture for now ("the screen is locked"); empty when
     /// pictures resume.
     Status(String),
@@ -637,6 +753,7 @@ const UPDATE_PONG: u8 = 11;
 /// [`ScreenUpdate::Monitors`] with their places, each monitor 13 bytes.
 const UPDATE_PLACED_MONITORS: u8 = 12;
 const UPDATE_SCROLL: u8 = 13;
+const UPDATE_REPORT: u8 = 14;
 
 /// Writes a [`ScreenUpdate`]: a 4-byte length, a kind byte, then for video
 /// a 2-byte width and height, a format byte (the codec, plus 0x80 for full
@@ -645,6 +762,11 @@ pub fn write_update<W: Write + ?Sized>(w: &mut W, update: &ScreenUpdate) -> Resu
     let mut head = Vec::with_capacity(9);
     let list;
     let body: &[u8] = match update {
+        ScreenUpdate::Report(report) => {
+            head.push(UPDATE_REPORT);
+            list = serde_json::to_vec(report)?;
+            &list
+        }
         ScreenUpdate::Monitors { showing, monitors } => {
             let count = u8::try_from(monitors.len()).map_err(|_| ProtoError::TooLarge(monitors.len()))?;
             // With places only when every monitor has one.
@@ -776,6 +898,7 @@ pub fn read_update<R: Read + ?Sized>(r: &mut R) -> Result<ScreenUpdate, ProtoErr
         Some(UPDATE_AUDIO) => Ok(ScreenUpdate::Audio(body.split_off(1))),
         Some(UPDATE_SCROLL) if body.len() <= 1 + 128 * 1024 => Ok(ScreenUpdate::Scroll(body.split_off(1))),
         Some(UPDATE_PONG) if body.len() == 1 => Ok(ScreenUpdate::Pong),
+        Some(UPDATE_REPORT) if body.len() <= 1024 => Ok(ScreenUpdate::Report(serde_json::from_slice(&body[1..])?)),
         Some(UPDATE_POINTER) if body.len() == 2 => match body[1] {
             0 => Ok(ScreenUpdate::Pointer(None)),
             code => PointerShape::from_code(code).map(|s| ScreenUpdate::Pointer(Some(s))).ok_or_else(bad),
@@ -1042,6 +1165,7 @@ mod tests {
                 sound: None,
                 places: false,
                 adaptive: None,
+                tuning: None,
             },
             Message::Watch {
                 width: 1,
@@ -1053,13 +1177,14 @@ mod tests {
                 sound: Some(false),
                 places: true,
                 adaptive: Some(Adaptive::Detail),
+                tuning: Some(StreamTuning { fps: FrameRate::Fps120, ..Default::default() }),
             },
             Message::Sound(true),
             Message::Sound(false),
             Message::ScreenStart,
             Message::ScreenReady(37),
             Message::Listen(37),
-            Message::FrameDone { decode_us: 9000, busy: true },
+            Message::FrameDone { decode_us: 9000, busy: true, feedback: None },
             Message::Visible(false),
             Message::ScreenError("off".into()),
             Message::Keyframe,
@@ -1161,6 +1286,12 @@ mod tests {
             ScreenUpdate::Audio(vec![]),
             ScreenUpdate::Scroll(vec![1, 2, 3]),
             ScreenUpdate::Pong,
+            ScreenUpdate::Report(StreamReport {
+                encoder: Engine::Mixed,
+                encode_p95: Some(7240),
+                fallback: Some(Fallback::Chroma),
+                ..Default::default()
+            }),
         ];
         let mut wire = Vec::new();
         for u in &updates {
@@ -1192,6 +1323,7 @@ mod tests {
             sound: None,
             places: false,
             adaptive: None,
+            tuning: None,
         };
         assert!(!serde_json::to_string(&quiet).unwrap().contains("sound"));
         assert!(!serde_json::to_string(&quiet).unwrap().contains("places"));
@@ -1223,9 +1355,33 @@ mod tests {
             sound: Some(true),
             places: true,
             adaptive: Some(Adaptive::Detail),
+            tuning: Some(StreamTuning::default()),
         };
         let json = serde_json::to_vec(&asking).unwrap();
         assert!(matches!(serde_json::from_slice(&json).unwrap(), Before::Watch { width: 8, .. }));
+    }
+
+    #[test]
+    fn stream_extensions_are_optional_in_both_directions() {
+        let watch =
+            r#"{"Watch":{"width":8,"height":8,"quality":"Max","in_flight":2,"codecs":["H264"],"adaptive":"Detail"}}"#;
+        assert!(matches!(serde_json::from_str(watch).unwrap(), Message::Watch { tuning: None, .. }));
+        let ack = r#"{"FrameDone":{"decode_us":4100,"busy":false}}"#;
+        let old: Message = serde_json::from_str(ack).unwrap();
+        assert_eq!(old, Message::FrameDone { decode_us: 4100, busy: false, feedback: None });
+        assert_eq!(serde_json::to_string(&old).unwrap(), ack);
+        #[derive(Deserialize)]
+        enum Before {
+            FrameDone { decode_us: u32, busy: bool },
+        }
+        let new = Message::FrameDone {
+            decode_us: 9100,
+            busy: true,
+            feedback: Some(FrameFeedback { decoder: Engine::Hardware, ..Default::default() }),
+        };
+        let json = serde_json::to_vec(&new).unwrap();
+        assert!(matches!(serde_json::from_slice(&json).unwrap(), Before::FrameDone { decode_us: 9100, busy: true }));
+        assert_eq!(serde_json::from_str::<StreamTuning>("{}").unwrap(), StreamTuning::default());
     }
 
     /// Places come without a new protocol version too: a watcher from

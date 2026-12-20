@@ -9,10 +9,11 @@
 //! pictures sent before it, so it times the delay the stream adds too.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use otherdesk_proto::VideoCodec;
+use otherdesk_platform::Viewer;
+use otherdesk_proto::{Engine, Fallback, StreamLimit, StreamReport, VideoCodec, VideoFormat};
 
 /// How long a message takes to the other computer and back, smoothed, and
 /// how much that varies.
@@ -89,7 +90,7 @@ impl Quality {
 
 /// What the stream of another computer's screen into this one carries,
 /// measured over the last second or so.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Streaming {
     /// The delay the stream adds there and back: the network's and the
     /// pictures queued ahead. [`None`] until measured, or when the other
@@ -110,6 +111,33 @@ pub struct Streaming {
     /// The pictures' size, in pixels, and how they are encoded; [`None`]
     /// before the first.
     pub picture: Option<(u16, u16, VideoCodec)>,
+    pub format: Option<VideoFormat>,
+    pub encoder: Engine,
+    pub decoder: Engine,
+    pub target_fps: Option<u32>,
+    /// Outstanding video credits sampled on the sender.
+    pub in_flight: Option<u8>,
+    /// Time between successful presentations, not packet arrivals.
+    pub interval_p95: Option<Duration>,
+    pub interval_p99: Option<Duration>,
+    pub source_interval_p95: Option<Duration>,
+    /// Time in capture (including acquisition wait) on a changed frame.
+    pub capture_p95: Option<Duration>,
+    pub conversion_p95: Option<Duration>,
+    /// Codec calls include their internal conversions.
+    pub encode_p95: Option<Duration>,
+    pub send_p95: Option<Duration>,
+    /// A complete packet waiting for the decoder.
+    pub queue_p95: Option<Duration>,
+    pub decode_p95: Option<Duration>,
+    pub decode_conversion_p95: Option<Duration>,
+    pub present_queue_p95: Option<Duration>,
+    pub present_p95: Option<Duration>,
+    /// Local input queue peak and remote injection time, not input-to-photon.
+    pub input_wait_max: Option<Duration>,
+    pub input_p95: Option<Duration>,
+    pub fallback: Option<&'static str>,
+    pub limited_by: Option<&'static str>,
 }
 
 /// Mbit/s, with one decimal under 10: "8.4 Mbit/s", "23 Mbit/s".
@@ -186,11 +214,55 @@ impl RoundTrips {
 /// counts what arrives before saying how much that was.
 pub(crate) const STREAM_MEASURE_EVERY: Duration = Duration::from_secs(1);
 
+/// Bound memory even if a window overruns or a device reports thousands
+/// of events per second. Sort only once per window and reuse the capacity.
+#[derive(Debug, Default)]
+pub(crate) struct Samples(Vec<Duration>);
+
+impl Samples {
+    pub(crate) fn add(&mut self, elapsed: Duration) {
+        if self.0.len() < 256 && !elapsed.is_zero() {
+            self.0.push(elapsed);
+        }
+    }
+
+    fn take(&mut self) -> (Option<Duration>, Option<Duration>) {
+        self.0.sort_unstable();
+        let percentile = |p: usize| (!self.0.is_empty()).then(|| self.0[(self.0.len() * p).div_ceil(100) - 1]);
+        let result = (percentile(95), percentile(99));
+        self.0.clear();
+        result
+    }
+
+    pub(crate) fn micros(&mut self) -> Option<u32> {
+        self.take().0.map(|d| d.as_nanos().div_ceil(1000).min(u32::MAX.into()) as u32)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Presentations {
-    times: Vec<Duration>,
+    times: Samples,
+    last: Option<Instant>,
+    intervals: Samples,
+    queued: Samples,
+    present: Samples,
+    shown: u32,
     skipped: u32,
     busy: bool,
+}
+
+impl Presentations {
+    fn complete(&mut self, now: Instant, arrived: Instant, queued: Instant, cost: Option<Duration>) {
+        self.shown += 1;
+        self.times.add(now.saturating_duration_since(arrived));
+        if let Some(last) = self.last.replace(now) {
+            self.intervals.add(now.saturating_duration_since(last));
+        }
+        if let Some(present) = cost {
+            self.present.add(present);
+            self.queued.add(now.saturating_duration_since(queued).saturating_sub(present));
+        }
+    }
 }
 
 /// Counts what a screen stream carries.
@@ -203,6 +275,12 @@ pub(crate) struct StreamMeter {
     decoded: u32,
     display: Arc<Mutex<Presentations>>,
     picture: Option<(u16, u16, VideoCodec)>,
+    pub(crate) format: Option<VideoFormat>,
+    pub(crate) decoder: Engine,
+    pub(crate) remote: Option<StreamReport>,
+    pub(crate) queue: Samples,
+    pub(crate) decode: Samples,
+    pub(crate) conversion: Samples,
     last_ping: Option<Instant>,
 }
 
@@ -216,6 +294,12 @@ impl StreamMeter {
             decoded: 0,
             display: Arc::default(),
             picture: None,
+            format: None,
+            decoder: Engine::Unknown,
+            remote: None,
+            queue: Samples::default(),
+            decode: Samples::default(),
+            conversion: Samples::default(),
             last_ping: None,
         }
     }
@@ -235,17 +319,27 @@ impl StreamMeter {
         height: u16,
         codec: VideoCodec,
         arrived: Instant,
+        viewer: Option<Weak<dyn Viewer>>,
+        request_keyframe: impl FnOnce() + Send + 'static,
     ) -> Box<dyn FnOnce(bool) + Send> {
         self.decoded += 1;
         self.picture = Some((width, height, codec));
         let display = self.display.clone();
+        let queued = Instant::now();
         Box::new(move |presented| {
+            let now = Instant::now();
+            let viewer = viewer.and_then(|v| v.upgrade());
+            let recover = !presented && viewer.as_ref().is_some_and(|v| v.take_keyframe_request());
+            if recover {
+                request_keyframe();
+            }
+            let cost = if presented { viewer.and_then(|v| v.last_present()) } else { None };
             let mut stats = display.lock().unwrap_or_else(|e| e.into_inner());
             if presented {
-                stats.times.push(arrived.elapsed());
+                stats.complete(now, arrived, queued, cost);
             } else {
                 stats.skipped += 1;
-                stats.busy = true;
+                stats.busy |= !recover;
             }
         })
     }
@@ -272,21 +366,74 @@ impl StreamMeter {
             return None;
         }
         let secs = span.as_secs_f64();
-        let (mut times, skipped) = {
+        let (shown, skipped, display_p95, intervals, present_queue_p95, present_p95) = {
             let mut stats = self.display.lock().unwrap_or_else(|e| e.into_inner());
-            (std::mem::take(&mut stats.times), std::mem::take(&mut stats.skipped))
+            (
+                std::mem::take(&mut stats.shown),
+                std::mem::take(&mut stats.skipped),
+                stats.times.take().0,
+                stats.intervals.take(),
+                stats.queued.take().0,
+                stats.present.take().0,
+            )
         };
-        times.sort_unstable();
-        let display_p95 = (!times.is_empty()).then(|| times[(times.len() * 95).div_ceil(100) - 1]);
+        let us = |v: u32| Duration::from_micros(v.into());
+        let host = self.remote.unwrap_or_default();
+        if let Some(remote) = self.remote.as_mut() {
+            // Do not present old costs as new observations in quiet windows.
+            remote.capture_p95 = None;
+            remote.source_interval_p95 = None;
+            remote.conversion_p95 = None;
+            remote.encode_p95 = None;
+            remote.send_p95 = None;
+            remote.input_p95 = None;
+        }
         let reading = Streaming {
             latency: self.trips.latency(now),
             bits_per_second: (self.bytes as f64 * 8.0 / secs).round() as u64,
             received: std::mem::take(&mut self.received),
             decoded: std::mem::take(&mut self.decoded),
-            pictures_per_second: (times.len() as f64 / secs) as f32,
+            pictures_per_second: (f64::from(shown) / secs) as f32,
             display_p95,
             skipped,
             picture: self.picture,
+            format: self.format,
+            encoder: host.encoder,
+            decoder: self.decoder,
+            target_fps: host.target_fps,
+            in_flight: self.remote.map(|r| r.in_flight),
+            interval_p95: intervals.0,
+            interval_p99: intervals.1,
+            source_interval_p95: host.source_interval_p95.map(us),
+            capture_p95: host.capture_p95.map(us),
+            conversion_p95: host.conversion_p95.map(us),
+            encode_p95: host.encode_p95.map(us),
+            send_p95: host.send_p95.map(us),
+            queue_p95: self.queue.take().0,
+            decode_p95: self.decode.take().0,
+            decode_conversion_p95: self.conversion.take().0,
+            present_queue_p95,
+            present_p95,
+            input_wait_max: None,
+            input_p95: host.input_p95.map(us),
+            fallback: host.fallback.map(|why| match why {
+                Fallback::Codec => "preferred codec unavailable",
+                Fallback::Chroma => "chroma unavailable",
+                Fallback::Mixed => "mixed engines",
+                Fallback::Encoder => "encoder failed",
+                Fallback::Decoder => "decoder failed",
+                Fallback::Throughput => "codec too slow",
+                Fallback::Lossless => "lossless unavailable",
+            }),
+            limited_by: host.limited_by.map(|why| match why {
+                StreamLimit::Refresh => "refresh rate",
+                StreamLimit::Engine => "engine",
+                StreamLimit::Hidden => "hidden",
+                StreamLimit::Encoder => "encoder",
+                StreamLimit::Decoder => "decoder",
+                StreamLimit::Display => "display",
+                StreamLimit::Network => "network",
+            }),
         };
         self.since = now;
         self.bytes = 0;
@@ -374,10 +521,10 @@ mod tests {
         for _ in 0..60 {
             meter.arrived(25_000);
             meter.received_picture();
-            meter.presenting(1920, 1080, VideoCodec::H264, t)(true);
+            meter.presenting(1920, 1080, VideoCodec::H264, t, None, || unreachable!())(true);
         }
         meter.received_picture();
-        meter.presenting(1920, 1080, VideoCodec::H264, t)(false);
+        meter.presenting(1920, 1080, VideoCodec::H264, t, None, || unreachable!())(false);
         meter.received_picture(); // buffered
         assert!(meter.display_busy());
         assert!(!meter.display_busy());
@@ -394,6 +541,31 @@ mod tests {
         let r = meter.reading(t + ms(2000)).unwrap();
         assert_eq!((r.bits_per_second, r.pictures_per_second), (0, 0.0));
         assert_eq!((r.received, r.decoded, r.skipped, r.display_p95), (0, 0, 0, None));
+    }
+
+    #[test]
+    fn presentation_intervals_span_windows_and_missing_measurements_stay_absent() {
+        let t = Instant::now();
+        let mut meter = StreamMeter::new(t);
+        meter.remote = Some(StreamReport { encode_p95: Some(2300), ..Default::default() });
+        let mut now = t;
+        for i in 0..=100 {
+            now += ms(match i {
+                100 => 70,
+                97.. => 20,
+                _ => 8,
+            });
+            meter.display.lock().unwrap().complete(now, now - ms(6), now - ms(4), Some(ms(1)));
+        }
+        let r = meter.reading(t + ms(1000)).unwrap();
+        assert_eq!((r.interval_p95, r.interval_p99), (Some(ms(8)), Some(ms(20))));
+        assert_eq!((r.present_p95, r.present_queue_p95), (Some(ms(1)), Some(ms(3))));
+        assert_eq!(r.encode_p95, Some(Duration::from_micros(2300)));
+        assert_eq!((r.conversion_p95, r.input_p95, r.queue_p95), (None, None, None));
+        meter.display.lock().unwrap().complete(t + ms(1010), t + ms(1000), t + ms(1005), None);
+        let r = meter.reading(t + ms(2000)).unwrap();
+        assert_eq!(r.interval_p95, Some((t + ms(1010)) - now));
+        assert_eq!((r.present_p95, r.present_queue_p95, r.encode_p95), (None, None, None));
     }
 
     #[test]

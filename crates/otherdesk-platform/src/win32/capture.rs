@@ -16,7 +16,10 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::Mutex;
+mod cursor;
+pub(super) mod video;
+
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::Display::{
@@ -25,27 +28,29 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
     QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_SUCCESS, HMODULE, POINT, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_SUCCESS, HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
+    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1,
-    IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CDS_FULLSCREEN, CDS_TYPE, ChangeDisplaySettingsExW, CreateCompatibleDC,
-    CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
-    DM_PELSWIDTH, DMDO_DEFAULT, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
-    ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsExW, GdiFlush, GetDC, HALFTONE, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
-    SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CDS_FULLSCREEN, CDS_TYPE, ChangeDisplaySettingsExW,
+    CreateCompatibleDC, CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY,
+    DM_PELSHEIGHT, DM_PELSWIDTH, DMDO_DEFAULT, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS,
+    ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsExW, GdiFlush, GetDC, GetObjectW,
+    HALFTONE, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO,
@@ -55,9 +60,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::Interface;
 use windows::core::PCWSTR;
 
+use super::codec::{GpuFrame, video_device};
 use crate::Result;
 use crate::clipboard::os_error;
-use crate::screen::{Capture, Frame, Monitor, PointerShape, ScreenArea, fit, threads};
+use crate::screen::{Capture, Frame, Monitor, PointerShape, ScreenArea, VideoFrame, fit, threads};
 
 /// How often the SDR content brightness of a monitor in HDR is looked up
 /// again, in case it was changed in Settings.
@@ -79,6 +85,22 @@ pub(crate) struct DesktopCapture {
     /// Where the screen starts on the desktop, for placing the pointer.
     origin: POINT,
     dup: Option<IDXGIOutputDuplication>,
+    refresh: Option<u32>,
+    last_tick: Option<i64>,
+    interval: Option<Duration>,
+    rotation: DXGI_MODE_ROTATION,
+    gpu_requested: bool,
+    shared_device: bool,
+    /// Private copy: the duplication's own surface expires at ReleaseFrame.
+    desktop: Option<ID3D11Texture2D>,
+    overlay: Option<cursor::Overlay>,
+    processor: Option<video::Processor>,
+    pool: Vec<(ID3D11Texture2D, Arc<()>)>,
+    failed_target: Option<((u32, u32), Option<HCURSOR>)>,
+    conversion: Option<Duration>,
+    /// No staging/Map or CPU composition unless the consumer needs BGRA.
+    dirty: bool,
+    composed: bool,
     staging: Option<ID3D11Texture2D>,
     /// The desktop as last captured, without the pointer.
     clean: Vec<u8>,
@@ -106,9 +128,37 @@ pub(crate) struct DesktopCapture {
     area: ScreenArea,
 }
 
-// SAFETY: the COM objects and GDI handles are only used through `&mut self`
-// by one thread at a time; D3D11 devices are free-threaded.
+// SAFETY: private capture resources and GDI handles are used by one thread
+// at a time. The codec enables D3D11 multithread protection before sharing.
 unsafe impl Send for DesktopCapture {}
+
+fn capture_device(adapter: &IDXGIAdapter1) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
+    // SAFETY: duplication requires a device on this exact adapter. Never
+    // submit a texture from another adapter to the encoder's device manager.
+    unsafe {
+        if let Ok(device) = video_device()
+            && let Ok(dxgi) = device.cast::<IDXGIDevice>()
+            && let Ok(shared) = dxgi.GetAdapter().and_then(|adapter| adapter.GetDesc())
+            && shared.AdapterLuid == adapter.GetDesc()?.AdapterLuid
+            && let Ok(context) = device.GetImmediateContext()
+        {
+            return Ok((device, context, true));
+        }
+        let (mut device, mut context) = (None, None);
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+        Ok((device.ok_or(E_FAIL)?, context.ok_or(E_FAIL)?, false))
+    }
+}
 
 impl DesktopCapture {
     /// Captures monitor `monitor` (left to right), or the main one. The
@@ -143,23 +193,11 @@ impl DesktopCapture {
                 width: (r.right - r.left).max(1) as u32,
                 height: (r.bottom - r.top).max(1) as u32,
             };
-            let mut device = None;
-            let mut context = None;
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .map_err(fail)?;
+            let (device, context, shared_device) = capture_device(&adapter).map_err(fail)?;
             let mut capture = DesktopCapture {
-                device: device.ok_or_else(|| fail("no Direct3D device"))?,
-                context: context.ok_or_else(|| fail("no Direct3D device"))?,
+                device,
+                context,
+                shared_device,
                 output,
                 gdi_name,
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -167,6 +205,19 @@ impl DesktopCapture {
                 mode_change: None,
                 origin,
                 dup: None,
+                refresh: current_hz(&gdi_name),
+                last_tick: None,
+                interval: None,
+                rotation: DXGI_MODE_ROTATION::default(),
+                gpu_requested: false,
+                desktop: None,
+                overlay: None,
+                processor: None,
+                pool: Vec::new(),
+                failed_target: None,
+                conversion: None,
+                dirty: false,
+                composed: false,
                 staging: None,
                 clean: Vec::new(),
                 canvas: None,
@@ -197,9 +248,22 @@ impl DesktopCapture {
     fn duplicate(&mut self) -> windows::core::Result<()> {
         // SAFETY: as in `new`.
         unsafe {
+            if self.device.GetDeviceRemovedReason().is_err() {
+                let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+                let (adapter, output, _) = outputs(&factory)
+                    .into_iter()
+                    .find(|(_, o, _)| o.GetDesc().is_ok_and(|d| d.DeviceName == self.gdi_name))
+                    .ok_or(DXGI_ERROR_ACCESS_LOST)?;
+                (self.device, self.context, self.shared_device) = capture_device(&adapter)?;
+                self.output = output;
+            }
             let dup = self.duplicate_output()?;
-            let mode = dup.GetDesc().ModeDesc;
-            let (width, height) = (mode.Width, mode.Height);
+            let desc = dup.GetDesc();
+            let mode = desc.ModeDesc;
+            self.rotation = desc.Rotation;
+            self.last_tick = None;
+            self.refresh = rounded_hz(mode.RefreshRate.Numerator, mode.RefreshRate.Denominator)
+                .or_else(|| current_hz(&self.gdi_name));
             let format = if mode.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                 DXGI_FORMAT_R16G16B16A16_FLOAT
             } else {
@@ -213,28 +277,19 @@ impl DesktopCapture {
             } else {
                 self.tonemap = None;
             }
-            if self.frame.as_ref().is_none_or(|f| (f.width, f.height) != (width, height)) || self.format != format {
-                self.format = format;
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: width,
-                    Height: height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: format,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut staging = None;
-                self.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
-                self.staging = staging;
-                self.clean = vec![0; width as usize * height as usize * 4];
-                self.canvas = Some(Canvas::new(width, height)?);
-                self.frame = Some(Frame::new(width, height));
-                self.pointer = None;
-            }
+            self.format = format;
+            self.desktop = None;
+            self.overlay = None;
+            self.processor = None;
+            self.pool.clear();
+            self.failed_target = None;
+            self.staging = None;
+            self.clean.clear();
+            self.canvas = None;
+            self.frame = None;
+            self.pointer = None;
+            self.composed = false;
+            self.dirty = false;
             // The monitor may have changed size (its display mode did) or
             // place since the last duplication.
             let r = self.output.GetDesc()?.DesktopCoordinates;
@@ -277,9 +332,45 @@ impl DesktopCapture {
         }
     }
 
-    /// Copies the new desktop picture, if there is one, into `clean`.
+    fn surface(&self, size: (u32, u32), format: DXGI_FORMAT, staging: bool) -> windows::core::Result<ID3D11Texture2D> {
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        if staging {
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        } else {
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+        }
+        let mut texture = None;
+        // SAFETY: valid descriptor and output slot, no initial contents.
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        texture.ok_or_else(|| E_FAIL.into())
+    }
+
+    fn stage(&mut self, texture: &ID3D11Texture2D) -> windows::core::Result<()> {
+        // SAFETY: the private staging surface matches the source's format
+        // and native (unrotated) dimensions for this duplication.
+        unsafe {
+            if self.staging.is_none() {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                self.staging = Some(self.surface((desc.Width, desc.Height), desc.Format, true)?);
+            }
+            self.context.CopyResource(self.staging.as_ref().unwrap(), texture);
+        }
+        Ok(())
+    }
+
+    /// Keep one clean picture for cursor-only updates and still-frame retries.
     fn acquire(&mut self, timeout: Duration) -> windows::core::Result<bool> {
-        let Some(dup) = &self.dup else { return Ok(false) };
+        let Some(dup) = self.dup.clone() else { return Ok(false) };
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
@@ -292,35 +383,58 @@ impl DesktopCapture {
             let present = info.LastPresentTime != 0;
             let copied = (|| -> windows::core::Result<()> {
                 if present {
-                    let texture: ID3D11Texture2D = resource.as_ref().expect("acquired a frame").cast()?;
-                    let staging = self.staging.as_ref().expect("made with the duplication");
-                    self.context.CopyResource(staging, &texture);
+                    let texture: ID3D11Texture2D = resource.as_ref().ok_or(E_FAIL)?.cast()?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    texture.GetDesc(&mut desc);
+                    let size = (desc.Width, desc.Height);
+                    if oriented(size, self.rotation) != (self.area.width, self.area.height)
+                        || desc.Format != self.format
+                    {
+                        return Err(DXGI_ERROR_ACCESS_LOST.into());
+                    }
+                    if self.gpu_requested && self.shared_device && self.tonemap.is_none() && !rotated(self.rotation) {
+                        if self.desktop.is_none() {
+                            self.desktop = self.surface(size, self.format, false).ok();
+                        }
+                    } else {
+                        self.desktop = None;
+                    }
+                    if let Some(desktop) = &self.desktop {
+                        self.context.CopyResource(desktop, &texture);
+                    } else {
+                        self.stage(&texture)?;
+                    }
+                    self.dirty = true;
+                    self.composed = false;
                 }
                 Ok(())
             })();
             dup.ReleaseFrame()?;
             copied?;
             if present {
-                self.read_staging()?;
+                self.interval = picture_interval(&mut self.last_tick, info.LastPresentTime);
             }
             Ok(present)
         }
     }
 
     fn read_staging(&mut self) -> windows::core::Result<()> {
-        let staging = self.staging.as_ref().expect("made with the duplication");
-        let frame = self.frame.as_ref().expect("made with the duplication");
-        let row = frame.width as usize * 4;
+        let staging = self.staging.as_ref().expect("staged before mapping");
+        let (width, height) = oriented((self.area.width, self.area.height), self.rotation);
+        let row = width as usize * 4;
+        self.clean.resize(row * height as usize, 0);
+        let frame = self.frame.get_or_insert_with(|| Frame::new(self.area.width, self.area.height));
+        let pixels = if rotated(self.rotation) { &mut frame.bgra } else { &mut self.clean };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: the mapped texture is `height` rows of `RowPitch` bytes.
         unsafe {
             self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let pitch = mapped.RowPitch as usize;
-            let src = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * frame.height as usize);
+            let src = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * height as usize);
             match &self.tonemap {
-                Some(tonemap) => tonemap.convert(src, pitch, frame.width as usize, &mut self.clean),
+                Some(tonemap) => tonemap.convert(src, pitch, width as usize, pixels),
                 None => {
-                    for (y, dst) in self.clean.chunks_exact_mut(row).enumerate() {
+                    for (y, dst) in pixels.chunks_exact_mut(row).enumerate() {
                         let start = y * pitch;
                         dst.copy_from_slice(&src[start..start + row]);
                     }
@@ -328,18 +442,21 @@ impl DesktopCapture {
             }
             self.context.Unmap(staging, 0);
         }
+        if rotated(self.rotation) {
+            rotate(&frame.bgra, &mut self.clean, width as usize, height as usize, self.rotation);
+        }
+        self.dirty = false;
         Ok(())
     }
 
     /// Whether the pointer at `at` (on the desktop) is where the watcher
     /// put it lately.
     fn put_there(&self, at: POINT) -> bool {
-        let Some(frame) = &self.frame else { return false };
         let (x, y) = (i64::from(at.x - self.origin.x), i64::from(at.y - self.origin.y));
         self.put_at.iter().any(|&(px, py)| {
             // How SendInput spreads 0 to 65535 over the screen's pixels.
-            let px = i64::from(px) * i64::from(frame.width) / 65536;
-            let py = i64::from(py) * i64::from(frame.height) / 65536;
+            let px = i64::from(px) * i64::from(self.area.width) / 65536;
+            let py = i64::from(py) * i64::from(self.area.height) / 65536;
             (px - x).abs() <= 2 && (py - y).abs() <= 2
         })
     }
@@ -352,18 +469,60 @@ impl DesktopCapture {
         (info.flags == CURSOR_SHOWING && !info.hCursor.is_invalid()).then_some((info.hCursor, info.ptScreenPos))
     }
 
-    fn compose(&mut self, pointer: Option<(HCURSOR, POINT)>) {
-        let frame = self.frame.as_mut().expect("made with the duplication");
-        let canvas = self.canvas.as_mut().expect("made with the duplication");
-        let Some((cursor, at)) = pointer else {
-            frame.bgra.copy_from_slice(&self.clean);
-            return;
+    fn nv12(&mut self, target: (u32, u32)) -> windows::core::Result<GpuFrame> {
+        let source = (self.area.width, self.area.height);
+        if self.processor.as_ref().is_none_or(|p| p.target != target) {
+            self.processor = Some(video::Processor::new(&self.device, source, target, video::Conversion::ToNv12)?);
+            self.pool.clear();
+        }
+        // All holders, including a still-picture retry and any encoder queue,
+        // must have released the lease before this surface can be written again.
+        let (texture, lease) = match self.pool.iter().find(|(_, lease)| Arc::strong_count(lease) == 1) {
+            Some(pair) => pair.clone(),
+            None => {
+                let pair = (self.surface(target, DXGI_FORMAT_NV12, false)?, Arc::new(()));
+                if self.pool.len() < 4 {
+                    self.pool.push(pair.clone());
+                }
+                pair
+            }
         };
+        let desktop = self.desktop.as_ref().unwrap();
+        let blit = || self.processor.as_ref().unwrap().blit(desktop, 0, &texture);
+        if let Some((cursor, at)) = self.pointer {
+            if self.overlay.is_none() {
+                self.overlay = Some(cursor::Overlay::new(&self.device)?);
+            }
+            let local = POINT { x: at.x - self.origin.x, y: at.y - self.origin.y };
+            self.overlay.as_mut().unwrap().draw(desktop, cursor, local, blit)?;
+        } else {
+            blit()?;
+        }
+        Ok(GpuFrame::new(texture, 0, target.0, target.1).with_lease(lease))
+    }
+
+    fn compose(&mut self) -> windows::core::Result<()> {
+        if self.dirty {
+            if let Some(desktop) = self.desktop.clone() {
+                self.stage(&desktop)?;
+            }
+            self.read_staging()?;
+        }
+        let frame = self.frame.as_mut().expect("read before composition");
+        let Some((cursor, at)) = self.pointer else {
+            frame.bgra.copy_from_slice(&self.clean);
+            self.composed = true;
+            return Ok(());
+        };
+        if self.canvas.is_none() {
+            self.canvas = Some(Canvas::new(frame.width, frame.height)?);
+        }
+        let canvas = self.canvas.as_mut().unwrap();
         canvas.pixels().copy_from_slice(&self.clean);
         let hotspot = match self.hotspot {
             Some((c, h)) if c == cursor => h,
             _ => {
-                let h = hotspot_of(cursor);
+                let h = icon_info(cursor).0;
                 self.hotspot = Some((cursor, h));
                 h
             }
@@ -381,13 +540,76 @@ impl DesktopCapture {
                 None,
                 DI_NORMAL,
             );
+            let _ = GdiFlush();
         }
         frame.bgra.copy_from_slice(canvas.pixels());
+        self.composed = true;
+        Ok(())
     }
 }
 
 impl Capture for DesktopCapture {
+    fn set_gpu(&mut self, enabled: bool) {
+        self.gpu_requested = enabled;
+    }
+
+    fn size(&self) -> Option<(u32, u32)> {
+        (self.dup.is_some() && (self.dirty || self.frame.is_some())).then_some((self.area.width, self.area.height))
+    }
+
+    fn texture(&mut self, width: u32, height: u32) -> Option<VideoFrame> {
+        self.conversion = None;
+        let target = (width, height);
+        let key = (target, self.pointer.map(|(cursor, _)| cursor));
+        if !self.gpu_requested
+            || self.dup.is_none()
+            || self.desktop.is_none()
+            || self.failed_target == Some(key)
+            || width == 0
+            || height == 0
+            || (width | height) & 1 != 0
+        {
+            return None;
+        }
+        let start = Instant::now();
+        match self.nv12(target) {
+            Ok(frame) => {
+                // Host submission time, not a GPU completion fence.
+                self.conversion = Some(start.elapsed());
+                Some(VideoFrame::Gpu(frame))
+            }
+            Err(e) => {
+                self.failed_target = Some(key);
+                eprintln!("otherdesk: GPU NV12 conversion unavailable at {width}x{height}, using CPU: {e}");
+                None
+            }
+        }
+    }
+
+    fn conversion_time(&self) -> Option<Duration> {
+        self.conversion
+    }
+
+    fn refresh_hz(&self) -> Option<u32> {
+        self.refresh
+    }
+
+    fn frame_interval(&self) -> Option<Duration> {
+        self.interval
+    }
+
+    fn cpu_frame(&mut self) -> Option<&Frame> {
+        self.size()?;
+        if !self.composed && self.compose().is_err() {
+            self.dup = None;
+            return None;
+        }
+        self.frame()
+    }
+
     fn next(&mut self, timeout: Duration) -> Result<bool> {
+        self.conversion = None;
+        self.interval = None;
         if self.dup.is_none() {
             // Lost to the lock screen, UAC or a display change: try again
             // now and then until it comes back.
@@ -415,7 +637,10 @@ impl Capture for DesktopCapture {
         }
         let desktop_changed = match self.acquire(timeout) {
             Ok(changed) => changed,
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+            // SAFETY: only queries the device's current removal status.
+            Err(e)
+                if e.code() == DXGI_ERROR_ACCESS_LOST || unsafe { self.device.GetDeviceRemovedReason().is_err() } =>
+            {
                 self.dup = None;
                 return Ok(false);
             }
@@ -430,11 +655,21 @@ impl Capture for DesktopCapture {
         self.follows = pointer.is_some_and(|(_, at)| self.put_there(at));
         self.stand_in = pointer.and_then(|(cursor, at)| self.put_there(at).then(|| shape_of(cursor)).flatten());
         let pointer = if self.stand_in.is_some() { None } else { pointer };
-        if !desktop_changed && pointer == self.pointer {
+        if !desktop_changed && (pointer == self.pointer || self.size().is_none()) {
             return Ok(false);
         }
         self.pointer = pointer;
-        self.compose(pointer);
+        self.composed = false;
+        if (self.desktop.is_none() || !self.gpu_requested)
+            && let Err(e) = self.compose()
+        {
+            self.dup = None;
+            // SAFETY: only queries the device's current removal status.
+            if unsafe { self.device.GetDeviceRemovedReason().is_err() } {
+                return Ok(false);
+            }
+            return Err(os_error("reading the screen", e));
+        }
         Ok(true)
     }
 
@@ -477,13 +712,53 @@ impl Capture for DesktopCapture {
     }
 
     fn frame(&self) -> Option<&Frame> {
-        self.frame.as_ref()
+        self.frame.as_ref().filter(|_| self.composed && self.dup.is_some())
     }
 
     fn unavailable(&self) -> Option<&str> {
         // Windows keeps the lock screen and UAC prompts from being captured.
         let settling = self.settling.is_some_and(|t| Instant::now() < t);
         (self.dup.is_none() && !settling).then_some("the screen is locked")
+    }
+}
+
+/// LastPresentTime is a QPC timestamp, independent of when our thread woke.
+/// If DXGI coalesced updates this is the gap between the pictures we got.
+fn picture_interval(last: &mut Option<i64>, tick: i64) -> Option<Duration> {
+    if tick <= 0 {
+        return None;
+    }
+    let elapsed = tick.checked_sub(last.replace(tick)?)?;
+    let mut frequency = 0;
+    // SAFETY: a valid out-pointer for the performance counter frequency.
+    unsafe { QueryPerformanceFrequency(&mut frequency).ok()? };
+    (elapsed > 0 && frequency > 0).then(|| Duration::from_secs_f64(elapsed as f64 / frequency as f64))
+}
+
+fn rotated(rotation: DXGI_MODE_ROTATION) -> bool {
+    matches!(rotation, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE180 | DXGI_MODE_ROTATION_ROTATE270)
+}
+
+fn oriented((w, h): (u32, u32), rotation: DXGI_MODE_ROTATION) -> (u32, u32) {
+    match rotation {
+        DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => (h, w),
+        _ => (w, h),
+    }
+}
+
+/// DXGI duplicates an unrotated surface even for portrait monitors. Turn
+/// its pixels before composing the pointer in logical monitor coordinates.
+fn rotate(src: &[u8], dst: &mut [u8], w: usize, h: usize, rotation: DXGI_MODE_ROTATION) {
+    let dst = dst.as_chunks_mut::<4>().0;
+    for (i, &pixel) in src.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let index = match rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => x * h + h - 1 - y,
+            DXGI_MODE_ROTATION_ROTATE180 => w * h - 1 - i,
+            DXGI_MODE_ROTATION_ROTATE270 => (w - 1 - x) * h + y,
+            _ => i,
+        };
+        dst[index] = pixel;
     }
 }
 
@@ -679,12 +954,34 @@ fn half_to_f32(h: u16) -> f32 {
     }
 }
 
-/// The brightness, in nits, Windows gives ordinary (SDR) windows on the
-/// monitor named `gdi_name` while it is in HDR: the "SDR content
-/// brightness" slider in Settings. 200 nits, about the middle, when it
-/// can't be found.
-fn sdr_white_nits(gdi_name: &[u16; 32]) -> f32 {
-    const UNKNOWN: f32 = 200.0;
+fn rounded_hz(n: u32, d: u32) -> Option<u32> {
+    let hz = (u64::from(n) + u64::from(d) / 2).checked_div(u64::from(d))? as u32;
+    (hz > 1).then_some(hz)
+}
+
+pub(super) fn current_hz(gdi_name: &[u16; 32]) -> Option<u32> {
+    if let Some(path) = display_path(gdi_name) {
+        let rate = path.targetInfo.refreshRate;
+        if let Some(hz) = rounded_hz(rate.Numerator, rate.Denominator) {
+            return Some(hz);
+        }
+    }
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: GDI names come from Windows, NUL terminated; size set above.
+    unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR(gdi_name.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+        .as_bool()
+        .then_some(mode.dmDisplayFrequency)
+        .filter(|&hz| hz > 1)
+    }
+}
+
+fn display_path(gdi_name: &[u16; 32]) -> Option<DISPLAYCONFIG_PATH_INFO> {
     let name = |n: &[u16]| n.iter().take_while(|&&c| c != 0).copied().collect::<Vec<u16>>();
     let wanted = name(gdi_name);
     // SAFETY: the arrays are as long as Windows says, and each request
@@ -692,7 +989,7 @@ fn sdr_white_nits(gdi_name: &[u16; 32]) -> f32 {
     unsafe {
         let (mut paths_len, mut modes_len) = (0u32, 0u32);
         if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len) != ERROR_SUCCESS {
-            return UNKNOWN;
+            return None;
         }
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); paths_len as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_len as usize];
@@ -705,7 +1002,7 @@ fn sdr_white_nits(gdi_name: &[u16; 32]) -> f32 {
             None,
         ) != ERROR_SUCCESS
         {
-            return UNKNOWN;
+            return None;
         }
         paths.truncate(paths_len as usize);
         for path in &paths {
@@ -721,6 +1018,18 @@ fn sdr_white_nits(gdi_name: &[u16; 32]) -> f32 {
             if DisplayConfigGetDeviceInfo(&mut source.header) != 0 || name(&source.viewGdiDeviceName) != wanted {
                 continue;
             }
+            return Some(*path);
+        }
+    }
+    None
+}
+
+/// Brightness in nits of SDR content on an HDR monitor. 200 nits, near
+/// the middle of the Settings slider, when it can't be found.
+fn sdr_white_nits(gdi_name: &[u16; 32]) -> f32 {
+    if let Some(path) = display_path(gdi_name) {
+        // SAFETY: request carries its size and the target from the active path.
+        unsafe {
             let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                     r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
@@ -736,7 +1045,7 @@ fn sdr_white_nits(gdi_name: &[u16; 32]) -> f32 {
             }
         }
     }
-    UNKNOWN
+    200.0
 }
 
 /// A display mode: its size in pixels and how many times a second it
@@ -874,21 +1183,30 @@ impl Drop for ModeChange {
     }
 }
 
-fn hotspot_of(cursor: HCURSOR) -> POINT {
+fn icon_info(cursor: HCURSOR) -> (POINT, i32, i32) {
     let mut info = ICONINFO::default();
+    let mut bitmap = BITMAP::default();
     // SAFETY: GetIconInfo makes two bitmaps we must delete.
     unsafe {
         if GetIconInfo(HICON(cursor.0), &mut info).is_err() {
-            return POINT::default();
+            return (POINT::default(), 0, 0);
         }
         if !info.hbmMask.is_invalid() {
+            GetObjectW(
+                HGDIOBJ(info.hbmMask.0),
+                size_of::<BITMAP>() as i32,
+                Some(std::ptr::addr_of_mut!(bitmap).cast()),
+            );
             let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
         }
         if !info.hbmColor.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+        } else {
+            // Monochrome masks store AND and XOR one above the other.
+            bitmap.bmHeight /= 2;
         }
     }
-    POINT { x: info.xHotspot as i32, y: info.yHotspot as i32 }
+    (POINT { x: info.xHotspot as i32, y: info.yHotspot as i32 }, bitmap.bmWidth, bitmap.bmHeight)
 }
 
 /// A picture GDI can draw on, for putting the pointer on the screen.
@@ -945,6 +1263,102 @@ impl Drop for Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only off-screen, solid-color textures and Windows' shared icons. Never
+    /// reads or moves the actual pointer, opens a window or duplicates a screen.
+    #[test]
+    #[ignore = "requires a D3D11 video device"]
+    fn stream_cursor_matches_gdi_and_restores_the_desktop() -> windows::core::Result<()> {
+        let device = video_device().unwrap();
+        let mut overlay = cursor::Overlay::new(&device)?;
+        let (w, h) = (128, 96);
+        let background = Frame::filled(w, h, [32, 143, 215, 255]);
+        let mut expected = Canvas::new(w, h)?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: upload the full synthetic picture; GDI draws into our DIB.
+        unsafe {
+            let mut desktop = None;
+            device.CreateTexture2D(&desc, None, Some(&mut desktop))?;
+            let desktop = desktop.unwrap();
+            device.GetImmediateContext()?.UpdateSubresource(
+                &desktop,
+                0,
+                None,
+                background.bgra.as_ptr().cast(),
+                w * 4,
+                0,
+            );
+            let image = GpuFrame::new(desktop.clone(), 0, w, h);
+            for id in [IDC_ARROW, IDC_IBEAM] {
+                let cursor = LoadCursorW(None, id)?;
+                let (hotspot, _, _) = icon_info(cursor);
+                for (x, y) in [(32, 32), (-6, -4), (120, 88), (256, 0)] {
+                    expected.pixels().copy_from_slice(&background.bgra);
+                    DrawIconEx(expected.dc, x, y, HICON(cursor.0), 0, 0, 0, None, DI_NORMAL)?;
+                    GdiFlush().ok()?;
+                    let at = POINT { x: x + hotspot.x, y: y + hotspot.y };
+                    overlay.draw(&desktop, cursor, at, || {
+                        let got = image.to_cpu().unwrap();
+                        let max = got
+                            .bgra
+                            .iter()
+                            .zip(expected.pixels())
+                            .enumerate()
+                            .filter(|(i, _)| i % 4 != 3)
+                            .map(|(_, (a, b))| a.abs_diff(*b))
+                            .max()
+                            .unwrap();
+                        assert!(max <= 2, "cursor at {x},{y}: max channel difference {max}");
+                        Ok(())
+                    })?;
+                    assert_eq!(image.to_cpu().unwrap(), background);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_timing_ignores_pointer_ticks_and_restarts_after_clock_reset() {
+        assert_eq!(rounded_hz(60_000, 1_001), Some(60));
+        assert_eq!(rounded_hz(144, 1), Some(144));
+        assert_eq!(rounded_hz(0, 0), None);
+        assert_eq!(rounded_hz(1, 1), None);
+        let mut frequency = 0;
+        // SAFETY: a valid out-pointer; timestamps below are synthetic.
+        unsafe { QueryPerformanceFrequency(&mut frequency).unwrap() };
+        let mut last = None;
+        assert_eq!(picture_interval(&mut last, frequency), None);
+        assert_eq!(picture_interval(&mut last, 0), None);
+        assert_eq!(picture_interval(&mut last, frequency * 2), Some(Duration::from_secs(1)));
+        assert_eq!(picture_interval(&mut last, frequency * 2), None);
+        assert_eq!(picture_interval(&mut last, 1), None);
+        assert_eq!(picture_interval(&mut last, frequency + 1), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn stream_rotates_the_desktop_before_composing_the_pointer() {
+        let src: Vec<_> = (1..=6).flat_map(|v| [v; 4]).collect();
+        let mut dst = vec![0; src.len()];
+        for (rotation, size, values) in [
+            (DXGI_MODE_ROTATION_ROTATE90, (2, 3), [4, 1, 5, 2, 6, 3]),
+            (DXGI_MODE_ROTATION_ROTATE180, (3, 2), [6, 5, 4, 3, 2, 1]),
+            (DXGI_MODE_ROTATION_ROTATE270, (2, 3), [3, 6, 2, 5, 1, 4]),
+        ] {
+            assert_eq!(oriented((3, 2), rotation), size);
+            rotate(&src, &mut dst, 3, 2, rotation);
+            assert_eq!(dst.as_chunks::<4>().0, values.map(|v| [v; 4]));
+        }
+    }
 
     #[test]
     fn the_main_screen_can_be_captured() {
