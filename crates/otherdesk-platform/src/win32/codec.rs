@@ -406,8 +406,14 @@ impl MfEncoder {
                     }
                 }
                 let _ = c.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
-                // A keyframe every 10 seconds, and whenever asked.
-                let _ = c.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 10));
+                // Keyframes only when asked: the stream is never lossy, and
+                // a watcher asks whenever it needs one. Over a megabyte for
+                // a screen of text, one unasked for stalls motion for about
+                // 100 ms. An encoder that won't go that long keeps one
+                // every 10 seconds.
+                if c.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 3600)).is_err() {
+                    let _ = c.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 10));
+                }
                 // Slices of a few rows of blocks each, so the decoder can
                 // work on a picture with all its threads at once. (Not for
                 // HEVC, whose encoders then refuse the output type.)
@@ -431,17 +437,24 @@ impl MfEncoder {
                 VideoCodec::Hevc => &[eAVEncH265VProfile_Main_420_8.0 as u32],
                 VideoCodec::Av1 | VideoCodec::Lossless => &[],
             };
-            let mut set = false;
-            for &p in profiles {
-                output.SetUINT32(&MF_MT_MPEG2_PROFILE, p)?;
-                if mft.SetOutputType(0, &output, 0).is_ok() {
-                    set = true;
-                    break;
+            let set_output = || -> windows::core::Result<()> {
+                for &p in profiles {
+                    output.SetUINT32(&MF_MT_MPEG2_PROFILE, p)?;
+                    if mft.SetOutputType(0, &output, 0).is_ok() {
+                        return Ok(());
+                    }
                 }
-            }
-            if !set {
                 let _ = output.DeleteItem(&MF_MT_MPEG2_PROFILE);
-                mft.SetOutputType(0, &output, 0)?;
+                mft.SetOutputType(0, &output, 0)
+            };
+            // An encoder may take the long keyframe interval as a setting
+            // and only refuse it with the output type.
+            if let Err(e) = set_output() {
+                let Some(c) = &api else { return Err(e) };
+                if c.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 10)).is_err() {
+                    return Err(e);
+                }
+                set_output()?;
             }
             let input = video_type(MFVideoFormat_NV12, width, height, fps)?;
             mft.SetInputType(0, &input, 0)?;
@@ -644,7 +657,17 @@ pub(crate) struct MfVideoEncoder {
     out: Samples,
     out_aux: Samples,
     resync: bool,
+    /// When a stalled hardware session was last replaced by a new one of
+    /// the same kind.
+    reopened: Option<Instant>,
 }
+
+/// A hardware session that stalls is replaced by a new one of the same
+/// kind, unless the last was replaced this recently: then by the next
+/// slower kind. A driver can hold an encoder up once, with its clocks
+/// down or the computer busy, and software is several times slower on a
+/// screen of text and stays at most at 60 fps.
+const REOPEN_AFTER: Duration = Duration::from_secs(60);
 
 impl MfVideoEncoder {
     pub fn new(width: u32, height: u32, options: &VideoOptions) -> Result<Self> {
@@ -677,26 +700,38 @@ impl MfVideoEncoder {
         }
         // Never leak synthetic pictures, references or delayed events into
         // the real stream. Reopen the winning backend with a clean clock.
-        let start = Instant::now();
-        let candidates = [Backend::Texture, Backend::HardwareMemory, Backend::Software]
-            .into_iter()
-            .filter(|&b| b != Backend::Software || key.format.codec == VideoCodec::H264)
-            .filter_map(|backend| {
-                let until = probe::window(start, Instant::now(), backend)?;
-                let result = Self::open(key, options, backend)
-                    .and_then(|mut candidate| candidate.measure(until).map_err(fail("probing video encoder")));
-                #[cfg(test)]
-                eprintln!(
-                    "{:?}@{} probe {backend:?} elapsed={:?} result={:?}",
-                    key.format.codec,
-                    key.fps,
-                    start.elapsed(),
-                    result.as_ref().map(|m| (m.count, m.held, (m.count > 0).then(|| m.p95())))
-                );
-                let metrics = result.ok()?;
-                Some(Choice { backend, metrics })
-            });
-        for Choice { backend, metrics } in probe::rank(key.fps, candidates) {
+        let probe = |backends: &[Backend]| {
+            let start = Instant::now();
+            backends
+                .iter()
+                .copied()
+                .filter(|&b| b != Backend::Software || key.format.codec == VideoCodec::H264)
+                .filter_map(|backend| {
+                    let until = probe::window(start, Instant::now(), backend)?;
+                    let result = Self::open(key, options, backend)
+                        .and_then(|mut candidate| candidate.measure(until).map_err(fail("probing video encoder")));
+                    #[cfg(test)]
+                    eprintln!(
+                        "{:?}@{} probe {backend:?} elapsed={:?} result={:?}",
+                        key.format.codec,
+                        key.fps,
+                        start.elapsed(),
+                        result.as_ref().map(|m| (m.count, m.held, (m.count > 0).then(|| m.p95())))
+                    );
+                    let metrics = result.ok()?;
+                    Some(Choice { backend, metrics })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut candidates = probe(&[Backend::Texture, Backend::HardwareMemory, Backend::Software]);
+        // A GPU at rest can take longer than its window to ask for the first
+        // pictures. Software would then win by default, and a stream that
+        // opens on it stays at most at 60 fps: give hardware a second look,
+        // its clocks now up.
+        if candidates.iter().all(|c| c.backend == Backend::Software) {
+            candidates.extend(probe(&[Backend::Texture, Backend::HardwareMemory]));
+        }
+        for Choice { backend, metrics } in probe::rank(key.fps, candidates.into_iter()) {
             if let Ok(mut instance) = Self::open(key, options, backend) {
                 instance.preference = key.remember_encoder(backend, metrics);
                 return Ok(instance);
@@ -731,6 +766,7 @@ impl MfVideoEncoder {
             out: Samples::new(),
             out_aux: Samples::new(),
             resync: false,
+            reopened: None,
         })
     }
 
@@ -897,7 +933,12 @@ impl MfVideoEncoder {
                 }
                 // A replacement must begin with a keyframe, and never change
                 // the negotiated wire format. Otherwise let the core renegotiate.
+                let (backend, reopened) = (self.backend, self.reopened);
+                let again = reopened.is_none_or(|t| t.elapsed() >= REOPEN_AFTER);
                 self.restart(|old| {
+                    if again && let Ok(next) = Self::open(old.key, &old.options, old.backend) {
+                        return Ok(next);
+                    }
                     if old.backend == Backend::Texture
                         && let Ok(next) = Self::open(old.key, &old.options, Backend::HardwareMemory)
                     {
@@ -908,6 +949,7 @@ impl MfVideoEncoder {
                     }
                     Err(fail("encoding video")(e))
                 })?;
+                self.reopened = if self.backend == backend { Some(Instant::now()) } else { reopened };
                 let data = self.encode_input(texture, keyframe)?;
                 if replace {
                     self.preference = self.key.remember_encoder(self.backend, Metrics::default());
@@ -1690,7 +1732,9 @@ mod tests {
         let mut enc = MfVideoEncoder::with(640, 360, &options, Acceleration::Disabled, 73).unwrap();
         for backend in [Backend::Texture, Backend::HardwareMemory, Backend::Software] {
             enc.key.remember(backend, Metrics::default());
-            enc.waiting.push_back(Instant::now() - probe::BUDGET);
+            // Two overdue pictures: a late output from opening can answer
+            // one of them.
+            enc.waiting.extend([Instant::now() - probe::BUDGET * 2; 2]);
             assert!(enc.pending().is_err());
             assert_eq!(enc.key.lookup().unwrap().backend, backend);
             enc.waiting.clear();
@@ -1736,9 +1780,11 @@ mod tests {
     fn fallback_can_invalidate_its_own_new_preference() {
         let options = VideoOptions::default();
         let mut enc = MfVideoEncoder::with(640, 360, &options, Acceleration::Disabled, 75).unwrap();
-        // Model a failed Auto hardware session without requiring a GPU.
+        // Model a failed Auto hardware session without requiring a GPU,
+        // the second within a minute.
         enc.main = None;
         enc.backend = Backend::HardwareMemory;
+        enc.reopened = Some(Instant::now());
         enc.preference = enc.key.remember_encoder(enc.backend, Metrics::default());
         enc.encode(&Frame::new(640, 360), true).unwrap();
         assert!(enc.take_restart());
@@ -1746,6 +1792,28 @@ mod tests {
         enc.main = None;
         assert!(enc.pending().is_err());
         assert!(enc.key.lookup().is_none());
+    }
+
+    #[test]
+    fn a_stalled_hardware_session_is_replaced_by_hardware_once_a_minute() {
+        let options = VideoOptions::default();
+        let Ok(mut enc) = MfVideoEncoder::with(640, 360, &options, Acceleration::Auto, 76) else { return };
+        if enc.backend == Backend::Software {
+            enc.key.invalidate();
+            return;
+        }
+        enc.backend = Backend::HardwareMemory;
+        enc.main = None;
+        enc.encode(&Frame::new(640, 360), true).unwrap();
+        assert!(enc.take_restart());
+        assert_eq!(enc.backend, Backend::HardwareMemory);
+        assert!(enc.reopened.is_some());
+        assert_eq!(enc.key.lookup().unwrap().backend, Backend::HardwareMemory);
+        enc.main = None;
+        enc.encode(&Frame::new(640, 360), true).unwrap();
+        assert!(enc.take_restart());
+        assert_eq!(enc.backend, Backend::Software);
+        enc.key.invalidate();
     }
 
     #[test]

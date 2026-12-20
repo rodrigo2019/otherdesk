@@ -46,6 +46,9 @@ pub(super) struct Flow {
     visible: bool,
     probe: Option<Instant>,
     floor: Option<Duration>,
+    // The link's latest quickest round trip: unlike `floor`, it outlasts
+    // pauses, which say nothing about the link.
+    link: Option<Duration>,
     // Estimated time to move one byte, from packets sent with an empty queue.
     seconds_per_byte: Option<(Instant, f64)>,
     compression: usize,
@@ -86,6 +89,7 @@ impl Flow {
             visible: true,
             probe: Some(Instant::now()),
             floor: None,
+            link: None,
             seconds_per_byte: None,
             compression: 0,
             ceiling,
@@ -114,6 +118,7 @@ impl Flow {
         // The first reply to ScreenReady precedes any decoding.
         if let Some(sent) = self.probe.take() {
             self.floor = Some(now.saturating_duration_since(sent));
+            self.link = self.floor;
         }
     }
 
@@ -162,6 +167,7 @@ impl Flow {
         }
         if !overload {
             self.floor = Some(base);
+            self.link = Some(base);
             if packet.solo && packet.bytes >= 8192 && self.congested != 1 {
                 let sample = extra.as_secs_f64() / packet.bytes as f64;
                 let rate = self.seconds_per_byte.map_or(sample, |(_, old)| old * 0.75 + sample * 0.25);
@@ -379,6 +385,17 @@ impl Flow {
         Some(if left > REFINE { RAMP[(REFINE + RAMP.len() as u32 - left) as usize] } else { 4 })
     }
 
+    /// Whether an extra picture while the screen is still costs the next
+    /// motion nothing: the link isn't what limits the stream, and a picture
+    /// of some 20 KB is there and acknowledged in a few milliseconds, so it
+    /// never holds back the first moving one.
+    pub(super) fn spare(&self) -> bool {
+        self.visible
+            && self.compression == 0
+            && self.link.is_some_and(|rtt| rtt <= 4 * MS)
+            && self.seconds_per_byte.is_none_or(|(_, rate)| rate * 20_000. <= 0.002)
+    }
+
     pub(super) fn can_refine(&self, quiet: Duration) -> bool {
         self.visible
             && (self.mode == Adaptive::Off
@@ -389,6 +406,25 @@ impl Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_still_pictures_only_on_a_quick_link() {
+        let start = Instant::now();
+        let quick = |rtt: u32, mode| {
+            let mut flow = Flow::new(mode, 2, 120);
+            flow.visible(true, start + rtt * MS);
+            flow
+        };
+        assert!(quick(1, Adaptive::Detail).spare());
+        assert!(quick(1, Adaptive::Off).spare());
+        assert!(!quick(30, Adaptive::Detail).spare(), "motion would wait for their reply");
+        let mut slow = quick(1, Adaptive::Detail);
+        slow.seconds_per_byte = Some((start, 1. / 1_000_000.));
+        assert!(!slow.spare(), "motion would wait for them to drain");
+        let mut paused = quick(1, Adaptive::Detail);
+        paused.new_generation();
+        assert!(paused.spare(), "a pause doesn't change the link");
+    }
 
     fn run(flow: &mut Flow, start: Instant, count: u32, net: u32, decode: u32) -> Instant {
         let mut now = start;

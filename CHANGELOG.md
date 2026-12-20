@@ -12,12 +12,23 @@ What people using the app see of each version is in
 ### Added
 
 - A deterministic frame pacing benchmark, `cadence`, runs with the regular tests. It drives the sender's flow control and frame rate policy against a modeled host, link and 120 Hz viewer, and fails when a scenario falls below its bar for frames shown, worst gap, or typical or worst delay from the host's screen to the viewer's. Each scenario runs eight times with different random delays and display phases.
+- An ignored benchmark, `motion_start`, plays animations after a still second through the real pipeline on one computer: two paired nodes on localhost, the real sender, transport, frame rate policy and viewer, with stand-in hardware codecs (which have bars) or this computer's own. Every picture is numbered, so it measures frames shown, gaps and delay per animation. `encoder_after_stillness` times the encoder alone after a still second, and `encoder_at_each_rate` at 120, 90 and 60 pictures a second.
 
 ### Changed
 
 - Streaming above 60 fps starts sooner. Six frames within budget on hardware encoding and decoding lift the rate instead of twelve, and an occasional slow frame takes back part of that progress instead of all of it.
 - Slow frames in the first 200 ms of motion after a still screen no longer lower the frame rate. Fewer than six slow encodes or decodes in a row no longer lower it either; a busy display or a congested link still does after three.
 - After the frame rate drops, 300 ms of headroom brings it back to the highest rate the measured encode and decode times fit, instead of one step every 1.2 s. Display and network limits are tried again after 300 ms, waiting up to 2.4 s while each try fails.
+- For 3 s after the screen last changed, a hardware encoder gets the still picture again every 100 ms, so GPU clocks at both ends stay up for the next motion. Only on a link with a round trip of 4 ms or less that moves those pictures in a couple of milliseconds, so they never hold back the first moving one. On a hardware codec this brings the first moving picture from about 30 ms to about 10 ms after the motion starts, and removes the 20 to 35 ms gap that followed it.
+- Still pictures that both ends encode and decode in hardware within the budget now count towards 90 and 120 fps, so motion starts at the fastest allowed rate instead of 60. Eight slow moving frames in a row still lower the rate, and after that, or after three slow moving frames in a row, still pictures don't raise it again for 10 s.
+- Hardware video encoders no longer make a keyframe every 10 seconds unasked. On a screen of text one is over a megabyte and held motion for about 100 ms; viewers still ask for one whenever they need it. An encoder that refuses so long an interval keeps one every 10 seconds.
+
+### Fixed
+
+- When choosing a video encoder, a hardware encoder that works now always comes before software. Software used to win whenever it encoded the flat test picture faster, and a GPU at rest takes 70 to 115 ms a picture in the quarter of a second the test gives it, where it takes about 7 ms once streaming; on a screen of text the software encoder is several times slower, and a stream that chose it stayed at 40 to 60 fps for up to five minutes. When neither hardware encoder answers in time, they are tested once more before software is chosen.
+- A hardware video encoder that holds a picture back for 250 ms is now replaced by a new hardware session, and moves on to the next slower kind only if that happens again within a minute. It used to go straight to the software encoder, and to keep that choice for five minutes, after a single hold-up from the driver.
+- Encode times in the first 250 ms of motion after a pause no longer count as evidence for trying the software encoder: the hardware encoder's clocks are still coming up.
+- Over the internet, screen replies (acknowledgements and input) to the host are no longer held back by Nagle's algorithm on the local bridge.
 
 ## [0.5.1] - 2026-12-20
 
