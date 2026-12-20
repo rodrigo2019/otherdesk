@@ -11,7 +11,7 @@ What people using the app see of each version is in
 
 ### Added
 
-- A deterministic frame pacing benchmark, `cadence`, runs with the regular tests. It drives the sender's flow control and frame rate policy against a modeled host, link and 120 Hz viewer, and fails when a scenario falls below its bar for frames shown, worst gap and delay.
+- A deterministic frame pacing benchmark, `cadence`, runs with the regular tests. It drives the sender's flow control and frame rate policy against a modeled host, link and 120 Hz viewer, and fails when a scenario falls below its bar for frames shown, worst gap, or typical or worst delay from the host's screen to the viewer's. Each scenario runs eight times with different random delays and display phases.
 
 ### Changed
 

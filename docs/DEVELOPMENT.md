@@ -41,20 +41,28 @@ them with `connect 127.0.0.1:PORT`.
 
 The `cadence` test runs with the regular tests and needs no screen, codec
 or second computer. It runs the sender's real flow control and frame rate
-policy in virtual time against a modeled host, link and 120 Hz viewer, so
-every run gives the same numbers. To see its report:
+policy in virtual time against a modeled host, link and 120 Hz viewer.
+Each scenario runs eight times with different random delays and display
+phases, and every run of the test gives the same numbers. To see its
+report:
 
 ```powershell
 cargo test --locked -p otherdesk-core --lib cadence -- --nocapture
 ```
 
 Each scenario plays a 1.5 s animation after 1 s of stillness, five times.
-It reports frames shown per second over the animation (`fps`), over its
-first 300 ms (`start`) and over the session's first 300 ms (`first`), the
-longest time one picture stays on screen, the share of pictures held for
-more than one refresh, the 95th percentile from capture to screen and the
-number of target rate changes. The test fails when a scenario misses its
-bar. Set `CADENCE_TRACE=1` to print when the target rate and the policy's
+It reports frames shown per second over the animation (`fps`, the mean
+of the runs, and `low`, the lowest), over its first 300 ms (`start`) and
+over the session's first 300 ms (`first`), the longest time one picture
+stays on screen, the share of pictures held for more than one refresh, and
+the delay from a picture appearing on the host's screen to the viewer's
+screen showing it: the mean over each animation's first 300 ms, the mean,
+the 95th percentile and the worst. It also counts target rate changes.
+Scenarios cover a fast LAN, slow clocks after idle, brief GPU stalls,
+uneven arrival, Wi-Fi, an encoder or decoder too slow for 90 fps and a
+link near its limit. The test fails when a scenario misses its bar for
+frames shown, worst gap, 95th percentile or worst delay. Set
+`CADENCE_SLOWEST=1` to list the slowest pictures. Set `CADENCE_TRACE=1` to print when the target rate and the policy's
 ceiling change. The model leaves out real codecs, transport and display
 timing, so confirm a change that moves these numbers on two computers.
 
