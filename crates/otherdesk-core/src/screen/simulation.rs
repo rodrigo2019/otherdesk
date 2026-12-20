@@ -1,7 +1,10 @@
-//! Compare Best and Auto on the same scrolling PNG. Real H.264 packets,
-//! synthetic symmetric link and instantaneous processing to isolate the
-//! effect of flow control. Never takes a screenshot.
+//! Optional streaming experiments. Never take a screenshot or inject input.
+//! `adaptive_link` uses real H.264 packets from a scrolling PNG, a symmetric
+//! model link and instantaneous processing. The transport tests need no PNG.
 use super::*;
+
+mod transport;
+mod wire;
 
 fn edge_psnr(frame: &Frame, decoded: &Frame) -> f64 {
     assert_eq!((frame.width, frame.height), (decoded.width, decoded.height));
@@ -53,7 +56,7 @@ fn adaptive_link() {
             let mut patches = 0;
             let mut after_scroll = false;
             let mut patch_time = Duration::ZERO;
-            let mut flow = Flow::new(auto, 2);
+            let mut flow = Flow::new(auto, 2, 60);
             let trip = Duration::from_millis(rtt);
             let start = Instant::now() + trip;
             flow.visible(true, start);
@@ -108,7 +111,7 @@ fn adaptive_link() {
                 acks.push_back(wire + trip);
                 delivery.push(wire + trip / 2 - now);
                 sum += n;
-                next = now + flow.period(60);
+                next = now + flow.period();
                 now = next;
             }
             for t in acks {

@@ -4,8 +4,9 @@
 use std::net::IpAddr;
 
 use otherdesk_core::{
-    Adaptive, Computer, DriveState, InternetStatus, Link, N0_SERVERS, PROTOCOL_VERSION, Quality, RemoteUpdate,
-    Settings, Snapshot, Status, StreamQuality, StreamSettings, UpdateReply, VideoCodec, Wake, megabits, millis,
+    Acceleration, Adaptive, Chroma, Computer, DriveState, Engine, FrameRate, InternetStatus, Link, N0_SERVERS,
+    PROTOCOL_VERSION, Quality, RemoteUpdate, Settings, Snapshot, Status, StreamProfile, StreamQuality, StreamSettings,
+    Streaming, UpdateReply, VideoCodec, Wake, megabits, millis,
 };
 use otherdesk_update::{Download, is_newer};
 use rune::{Align, Color, El, col, el, icon, row, text, text_input};
@@ -147,9 +148,9 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
     let line = if more.is_empty() {
         line
     } else {
-        let mut lines = col().gap(2.0).child(line);
+        let mut lines = col().w_full().gap(2.0).child(line);
         for (words, color) in more {
-            lines = lines.child(text(words).font(ty::CAPTION).color(color).truncate());
+            lines = lines.child(text(words).w_full().wrap().font(ty::CAPTION).color(color));
         }
         lines
     };
@@ -293,13 +294,14 @@ fn versions(c: &Computer) -> Versions {
     }
     if newer {
         let words = if incompatible {
-            format!("Runs {}: update this one to connect", named(theirs))
+            format!("Runs {}. Update this computer so both run the same version.", named(theirs))
         } else {
             format!("Runs {}, newer than this one", named(theirs))
         };
         Versions { words: Some(words), warn: incompatible, offer: Offer::UpdateThisOne }
     } else if incompatible {
-        let words = format!("Runs {}, which can't connect to this one", named(theirs));
+        let words =
+            format!("Runs {}. To connect, update Otherdesk to the same version on both computers.", named(theirs));
         Versions { words: Some(words), warn: true, offer: Offer::UpdateIt(Kind::Primary) }
     } else if older {
         Versions {
@@ -462,11 +464,11 @@ pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
         rows.push(service_row(p, service));
     }
     sections.push(section("share", None, group(p, "share", rows)));
+    sections.push(stream_section(s, p, &net.settings.stream));
     sections.push(desktops_section(p, net));
-    if let Some(connections) = connections_section(p, net) {
+    if let Some(connections) = connections_section(s, p, net) {
         sections.push(connections);
     }
-    sections.push(stream_section(s, p, &net.settings.stream));
     (None, sections)
 }
 
@@ -477,8 +479,10 @@ fn quality_words(quality: Quality) -> String {
 /// How good the connection to each connected computer is, with the
 /// numbers: how long it takes there and back and, while its screen shows
 /// here, what that stream carries.
-fn connections_section(p: &Palette, net: &Snapshot) -> Option<El> {
-    let connected: Vec<&Computer> = net.computers.iter().filter(|c| c.status == Status::Connected).collect();
+fn connections_section(ui: &Ui, p: &Palette, net: &Snapshot) -> Option<El> {
+    // The screen service can stream even when nobody is signed in to run the main session.
+    let connected: Vec<&Computer> =
+        net.computers.iter().filter(|c| c.status == Status::Connected || c.streaming.is_some()).collect();
     if connected.is_empty() {
         return None;
     }
@@ -488,7 +492,7 @@ fn connections_section(p: &Palette, net: &Snapshot) -> Option<El> {
         .iter()
         .map(|c| {
             let key = c.id.to_hex();
-            let mut lines = col().gap(2.0);
+            let mut lines = col().w_full().gap(2.0);
             let first = match c.latency {
                 Some(l) => {
                     let mut words = format!("{} · {} there and back", l.quality().word(), millis(l.round_trip));
@@ -500,46 +504,67 @@ fn connections_section(p: &Palette, net: &Snapshot) -> Option<El> {
                     }
                     words
                 }
+                None if c.status != Status::Connected => "Screen stream only".to_owned(),
                 None => "Measuring…".to_owned(),
             };
-            lines = lines.child(text(first).font(ty::CAPTION).color(p.text2).truncate());
+            lines = lines.child(caption(p, first));
+            let mut trailing = row().gap(12.0).center_y();
+            if let Some(q) = c.quality() {
+                trailing = trailing.child(signal_meter(p, q.bars()));
+            }
+            let id = c.id;
+            let open = ui.diagnostics == Some(id);
             if let Some(s) = &c.streaming {
-                let mut parts = vec![megabits(s.bits_per_second), format!("{:.0} fps", s.pictures_per_second)];
-                if let Some((w, h, codec)) = s.picture {
-                    parts.push(format!("{w} × {h} {}", codec_name(codec)));
+                let size = s.picture.map(|(w, h, _)| format!("{w}×{h} · ")).unwrap_or_default();
+                lines = lines.child(caption(
+                    p,
+                    format!("{size}{:.0} fps shown · {}", s.pictures_per_second, megabits(s.bits_per_second)),
+                ));
+                if let Some(why) = s.fallback {
+                    lines = lines.child(caption(p, format!("Fallback: {why}")));
                 }
-                if let Some(l) = s.latency {
-                    parts.push(format!("{} with the pictures queued", millis(l.round_trip)));
-                }
-                lines = lines.child(
-                    text(format!("Its screen: {}", parts.join(" · "))).font(ty::CAPTION).color(p.text2).truncate(),
+                trailing = trailing.child(
+                    button(
+                        p,
+                        "details",
+                        if open { "Hide details" } else { "Details" },
+                        Kind::Secondary,
+                        act(move |s, _| s.diagnostics = (!open).then_some(id)),
+                    )
+                    .label(format!("Stream details for {}", c.name))
+                    .expanded(open),
                 );
-                if s.received > 0 || s.display_p95.is_some() || s.skipped > 0 {
-                    let mut local = format!("{} received · {} decoded · {} skipped", s.received, s.decoded, s.skipped);
-                    if let Some(p95) = s.display_p95 {
-                        local.push_str(&format!(" · {} local p95", millis(p95)));
-                    }
-                    lines = lines.child(text(local).font(ty::CAPTION).color(p.text2).truncate());
-                }
             }
             if heavy && c.quality().is_some_and(|q| q >= Quality::Fair) {
                 lines = lines.child(
-                    text("Balanced or Data saver may keep up better on this connection.")
+                    text("Balanced or Data saver in Advanced may keep up better on this connection.")
                         .font(ty::CAPTION)
                         .color(p.text3)
-                        .truncate(),
+                        .w_full()
+                        .wrap(),
                 );
             }
-            item(
-                &format!("connection/{key}"),
-                Some(computer_tile(p, true)),
-                title(p, c.name.clone()),
-                Some(lines),
-                c.quality().map(|q| signal_meter(p, q.bars())),
-            )
+            let summary =
+                item("summary", Some(computer_tile(p, true)), title(p, c.name.clone()), Some(lines), Some(trailing));
+            let mut connection = col().key(format!("connection/{key}")).w_full().child(summary);
+            if open && let Some(stream) = &c.streaming {
+                let mut details = col().key("metrics").w_full().px(16.0).pb(14.0).gap(6.0);
+                for (label, value) in stream_details(stream) {
+                    details = details.child(
+                        row()
+                            .key(label)
+                            .w_full()
+                            .gap(8.0)
+                            .child(text(label).w(116.0).font(ty::CAPTION).color(p.text))
+                            .child(text(value).grow(1.0).min_w(0.0).wrap().font(ty::CAPTION).color(p.text2)),
+                    );
+                }
+                connection = connection.child(details);
+            }
+            connection
         })
         .collect();
-    let about = "How long a message takes to each connected computer and back. While one's screen shows here, what its stream carries too.";
+    let about = "While a screen is streaming, open Details to see what both computers are using.";
     Some(section(
         "connections",
         Some(heading(p, "connections", "Connections", Some(about))),
@@ -554,6 +579,80 @@ fn codec_name(codec: VideoCodec) -> &'static str {
         VideoCodec::Av1 => "AV1",
         VideoCodec::Lossless => "lossless",
     }
+}
+
+fn engine_name(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Hardware => "hardware",
+        Engine::Software => "software",
+        Engine::Mixed => "mixed",
+        Engine::Unknown => "unknown",
+    }
+}
+
+/// Only observations, never preferences: a fallback can change the active format.
+fn stream_details(s: &Streaming) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    let codec = s.format.map(|f| f.codec).or_else(|| s.picture.map(|(_, _, c)| c));
+    if codec == Some(VideoCodec::Lossless) {
+        rows.push(("Format", "Lossless · no video streams".into()));
+    } else {
+        if let Some(codec) = codec {
+            let mut format = codec_name(codec).to_owned();
+            if let Some(f) = s.format {
+                format.push_str(if f.full_chroma { " · 4:4:4 · 2 streams" } else { " · 4:2:0 · 1 stream" });
+            }
+            rows.push(("Format", format));
+        }
+        rows.push((
+            "Acceleration",
+            format!("Host encoder: {} · local decoder: {}", engine_name(s.encoder), engine_name(s.decoder)),
+        ));
+    }
+    let mut rate = format!("{:.1} fps shown", s.pictures_per_second);
+    if let Some(target) = s.target_fps {
+        rate.push_str(&format!(" · {target} fps target"));
+    }
+    if let Some(why) = s.limited_by {
+        rate.push_str(&format!(" · limited by {why}"));
+    }
+    rows.push(("Frame rate", rate));
+    let mut counts = format!("{} received · {} decoded · {} skipped locally", s.received, s.decoded, s.skipped);
+    if let Some(n) = s.in_flight {
+        counts.push_str(&format!(" · {n} in flight"));
+    }
+    rows.push(("Pictures", counts));
+    if let Some(latency) = s.latency {
+        rows.push((
+            "Stream round trip",
+            format!("{} including queued data · {} jitter", millis(latency.round_trip), millis(latency.jitter)),
+        ));
+    }
+    let mut timing = |label, samples: &[(&str, Option<std::time::Duration>)]| {
+        let parts: Vec<_> =
+            samples.iter().filter_map(|(name, time)| time.map(|t| format!("{name} {}", millis(t)))).collect();
+        if !parts.is_empty() {
+            rows.push((label, parts.join(" · ")));
+        }
+    };
+    timing(
+        "Host p95",
+        &[("Capture", s.capture_p95), ("conversion", s.conversion_p95), ("encode", s.encode_p95), ("send", s.send_p95)],
+    );
+    timing(
+        "Local decode p95",
+        &[("Queue", s.queue_p95), ("decode", s.decode_p95), ("conversion", s.decode_conversion_p95)],
+    );
+    timing(
+        "Local display p95",
+        &[("Queue", s.present_queue_p95), ("Present call", s.present_p95), ("receipt to Present", s.display_p95)],
+    );
+    timing(
+        "Frame intervals",
+        &[("Host p95", s.source_interval_p95), ("local p95", s.interval_p95), ("local p99", s.interval_p99)],
+    );
+    timing("Input", &[("Local wait max", s.input_wait_max), ("host injection p95", s.input_p95)]);
+    rows
 }
 
 /// The service that lets paired computers see and use this computer
@@ -684,102 +783,82 @@ fn desktops_section(p: &Palette, net: &Snapshot) -> El {
     section("desktops", Some(heading(p, "desktops", "Desktops", Some(about))), group(p, "desktops", rows))
 }
 
-/// How the screens of other computers are streamed to this one: asked of
-/// the other computer each time a stream starts, so a change shows at once.
-fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
-    let stream = *stream;
-    let pick = move |label: &str, chosen: StreamSettings| -> (String, bool, Act) {
-        (
-            label.to_owned(),
-            stream == chosen,
-            act(move |s, _| s.with_node(|n| n.set_settings(Settings { stream: chosen, ..n.settings() }))),
-        )
-    };
+// Read the latest settings when pressed: sound and stats can also change in the viewer.
+fn change_stream(change: impl Fn(&mut StreamSettings) + 'static) -> Act {
+    act(move |s, _| {
+        s.with_node(|n| {
+            let mut now = n.settings();
+            change(&mut now.stream);
+            n.set_settings(now)
+        })
+    })
+}
 
-    let quality = [
-        (
-            "Auto",
-            StreamQuality::Max,
-            if stream.adaptive == Adaptive::Motion { Adaptive::Motion } else { Adaptive::Detail },
-        ),
-        ("Best (LAN)", StreamQuality::Max, Adaptive::Off),
-        ("Balanced", StreamQuality::Balanced, Adaptive::Off),
-        ("Data saver", StreamQuality::Saver, Adaptive::Off),
-        ("Lossless", StreamQuality::Lossless, Adaptive::Off),
-    ]
-    .into_iter()
-    .map(|(label, quality, adaptive)| pick(label, StreamSettings { quality, adaptive, ..stream }))
-    .collect();
-    let about = match stream.quality {
-        StreamQuality::Max if stream.adaptive == Adaptive::Detail => {
-            "Keeps Best detail and adjusts the frame rate to reduce delay. Older hosts use Best."
+fn choices<T: Copy + Eq + 'static, const N: usize>(
+    current: T,
+    options: [(&str, T); N],
+    apply: fn(&mut StreamSettings, T),
+) -> Vec<(String, bool, Act)> {
+    options
+        .into_iter()
+        .map(|(name, value)| (name.into(), current == value, change_stream(move |s| apply(s, value))))
+        .collect()
+}
+
+fn profile_caption(stream: &StreamSettings) -> &'static str {
+    match stream.quality {
+        StreamQuality::Lossless => return "Lossless is on in Advanced. Choose a profile to switch back to video.",
+        StreamQuality::Balanced => return "Balanced quality is on. Choosing a profile resets quality and delay.",
+        StreamQuality::Saver => return "Data saver is on. Choosing a profile resets quality and delay.",
+        StreamQuality::Max if stream.adaptive == Adaptive::Off => {
+            return "Best quality is on. Choosing a profile resets quality and delay.";
         }
-        StreamQuality::Max if stream.adaptive == Adaptive::Motion => {
-            "Adjusts the frame rate and motion detail to reduce delay. Still text sharpens to Best."
-        }
-        StreamQuality::Max => {
-            "As sharp as this screen, every pixel's own color, 60 pictures a second. For a wired network: about 50 Mbit/s while text scrolls."
-        }
-        StreamQuality::Balanced => "Sharp text with less data: about 20 Mbit/s while text scrolls.",
-        StreamQuality::Saver => {
-            "For a slow or far network (a VPN, the internet): 30 pictures a second, a few Mbit/s. Text sharpens when the screen stops changing."
-        }
-        StreamQuality::Lossless => {
-            "Every pixel exactly as on the other screen, moving or still: no video at all. Only for a wired gigabit network, up to about 300 Mbit/s while the whole screen scrolls."
-        }
-    };
-    let mut rows =
-        vec![choice_row(p, "quality", "Quality", segmented(p, "quality", "Quality", 84.0, quality), Some(about))];
-    if stream.quality == StreamQuality::Max && stream.adaptive != Adaptive::Off {
-        let smooth = stream.adaptive == Adaptive::Motion;
-        rows.push(switch_row(
-            p,
-            "stream/motion",
-            "Prefer smoother motion",
-            Some(caption(p, "On slower connections, allow less detail while the screen changes.")),
-            smooth,
-            act(move |s, _| {
-                s.with_node(|n| {
-                    let now = n.settings();
-                    let adaptive = if smooth { Adaptive::Detail } else { Adaptive::Motion };
-                    n.set_settings(Settings { stream: StreamSettings { adaptive, ..now.stream }, ..now })
-                })
-            }),
-        ));
+        StreamQuality::Max => {}
     }
+    match stream.profile {
+        StreamProfile::Automatic => "Adjusts to the connection to keep text clear and motion responsive.",
+        StreamProfile::Productivity => "Favors sharp text and fine lines, even if motion slows down.",
+        StreamProfile::Smooth => "Favors steady motion. Fine details may soften while the picture changes.",
+        StreamProfile::Gaming => "Favors low video delay. Game in the viewer controls input separately.",
+    }
+}
+
+fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
+    let profiles = choices(
+        stream.profile,
+        [
+            ("Automatic", StreamProfile::Automatic),
+            ("Productivity", StreamProfile::Productivity),
+            ("Smooth", StreamProfile::Smooth),
+            ("Gaming", StreamProfile::Gaming),
+        ],
+        StreamSettings::set_profile,
+    );
+    let label = if stream.quality == StreamQuality::Lossless { "Saved video profile" } else { "Video profile" };
+    let mut rows = vec![choice_row(
+        p,
+        "profile",
+        label,
+        segmented(p, "profile", label, 98.0, profiles),
+        Some(profile_caption(stream)),
+    )];
     let sound = stream.sound;
     rows.push(switch_row(
         p,
         "stream/sound",
         "Play their sound here",
-        Some(caption(
-            p,
-            "While their screen shows. The Sound button at the top of their screen turns it on and off too.",
-        )),
+        Some(caption(p, "You can also use Sound at the top of their screen.")),
         sound,
-        act(move |s, _| {
-            s.with_node(|n| {
-                let now = n.settings();
-                n.set_settings(Settings { stream: StreamSettings { sound: !sound, ..now.stream }, ..now })
-            })
-        }),
+        change_stream(move |s| s.sound = !sound),
     ));
     let overlay = stream.overlay;
     rows.push(switch_row(
         p,
         "stream/overlay",
         "Keep connection stats on their screen",
-        Some(caption(
-            p,
-            "Delay, Mbit/s and pictures a second in a corner of their screen, not only in the notch. The Stats button at the top of their screen turns it on and off too.",
-        )),
+        Some(caption(p, "Show delay, data rate and frame rate in a corner. You can also use Stats in the viewer.")),
         overlay,
-        act(move |s, _| {
-            s.with_node(|n| {
-                let now = n.settings();
-                n.set_settings(Settings { stream: StreamSettings { overlay: !overlay, ..now.stream }, ..now })
-            })
-        }),
+        change_stream(move |s| s.overlay = !overlay),
     ));
 
     let open = s.advanced;
@@ -791,9 +870,9 @@ fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
             Some(caption(
                 p,
                 if stream.quality == StreamQuality::Lossless {
-                    "Delay and resolution"
+                    "Quality, frame rate, delay and resolution"
                 } else {
-                    "Delay, resolution and codec"
+                    "Quality, frame rate, colors, acceleration, codec, delay and resolution"
                 },
             )),
             Some(
@@ -811,57 +890,131 @@ fn stream_section(s: &Ui, p: &Palette, stream: &StreamSettings) -> El {
         .on_press_tx(|s: &mut Ui, _| s.advanced = !s.advanced),
     );
     if open {
-        let latency = [("Lowest", 1), ("Normal", 2), ("Smoothest", 3)]
-            .into_iter()
-            .map(|(label, in_flight)| pick(label, StreamSettings { in_flight, ..stream }))
-            .collect();
-        let about = match stream.in_flight {
-            1 => "Each picture shows as soon as possible; motion may stutter if the network or decoder lags.",
-            2 => "One picture can wait while the next is sent.",
-            _ => "Two pictures can wait: smoothest motion, a little more delay.",
-        };
-        rows.push(choice_row(p, "latency", "Delay", segmented(p, "latency", "Delay", 100.0, latency), Some(about)));
+        rows.extend(advanced_stream(p, stream));
+    }
+    section("stream", Some(heading(p, "stream", "Streaming other screens here", None)), group(p, "stream", rows))
+}
 
-        let resolution = [("Match this screen", true), ("Keep theirs", false)]
-            .into_iter()
-            .map(|(label, match_resolution)| pick(label, StreamSettings { match_resolution, ..stream }))
-            .collect();
-        let about = if stream.match_resolution {
-            "While its screen shows here, the other computer switches to a display mode of this screen's shape, at about its own size, and back after: its picture fills this screen with no black bars, and nothing on it changes size much."
-        } else {
-            "The other computer keeps its own resolution; its picture is made smaller to fit this screen if it has to."
-        };
-        rows.push(choice_row(
-            p,
-            "resolution",
-            "Resolution",
-            segmented(p, "resolution", "Resolution", 100.0, resolution),
-            Some(about),
-        ));
+fn advanced_stream(p: &Palette, stream: &StreamSettings) -> Vec<El> {
+    let mut rows = Vec::new();
+    let mut add = |key: &str, label: &str, width, options, about: &str| {
+        rows.push(choice_row(p, key, label, segmented(p, key, label, width, options), Some(about)));
+    };
+    let quality = choices(
+        (stream.quality, stream.adaptive),
+        [
+            ("Auto", (StreamQuality::Max, Adaptive::Detail)),
+            ("Motion", (StreamQuality::Max, Adaptive::Motion)),
+            ("Best", (StreamQuality::Max, Adaptive::Off)),
+            ("Balanced", (StreamQuality::Balanced, Adaptive::Off)),
+            ("Data saver", (StreamQuality::Saver, Adaptive::Off)),
+            ("Lossless", (StreamQuality::Lossless, Adaptive::Off)),
+        ],
+        |s, (quality, adaptive)| {
+            s.quality = quality;
+            s.adaptive = adaptive;
+        },
+    );
+    let about = match stream.quality {
+        StreamQuality::Max if stream.adaptive == Adaptive::Detail => "Adjusts the frame rate to keep fine detail.",
+        StreamQuality::Max if stream.adaptive == Adaptive::Motion => {
+            "Allows less detail during motion to reduce delay."
+        }
+        StreamQuality::Max => "Keeps detail high even on a busy connection. Best on a wired network.",
+        StreamQuality::Balanced => "Uses less data than Best while keeping text clear.",
+        StreamQuality::Saver => "Uses less data on slow connections. Text sharpens when motion stops.",
+        StreamQuality::Lossless => {
+            "Sends exact pixels instead of video. Needs a fast wired network. Your video preferences are saved."
+        }
+    };
+    add("quality", "Quality", 68.0, quality, about);
+    let fps = choices(
+        stream.fps,
+        [
+            ("Auto", FrameRate::Auto),
+            ("30", FrameRate::Fps30),
+            ("60", FrameRate::Fps60),
+            ("90", FrameRate::Fps90),
+            ("120", FrameRate::Fps120),
+        ],
+        |s, fps| s.fps = fps,
+    );
+    add(
+        "fps",
+        "Frame rate limit (fps)",
+        78.0,
+        fps,
+        "90 and 120 fps need support on both computers and displays. A slow connection can lower the rate.",
+    );
 
-        // Lossless pictures aren't video: no codec to pick.
-        if stream.quality != StreamQuality::Lossless {
-            let codec = [
-                ("Automatic", None),
+    if stream.quality != StreamQuality::Lossless {
+        let colors = choices(
+            stream.chroma,
+            [("Auto", Chroma::Auto), ("4:4:4", Chroma::Full), ("4:2:0", Chroma::Subsampled)],
+            |s, chroma| s.chroma = chroma,
+        );
+        add(
+            "chroma",
+            "Color detail",
+            100.0,
+            colors,
+            "4:4:4 keeps colored text sharp when both computers can handle two streams. 4:2:0 uses one stream and less data.",
+        );
+
+        let acceleration = choices(
+            stream.acceleration,
+            [("Auto", Acceleration::Auto), ("Off", Acceleration::Disabled)],
+            |s, acceleration| s.acceleration = acceleration,
+        );
+        add(
+            "acceleration",
+            "Hardware acceleration",
+            100.0,
+            acceleration,
+            match stream.acceleration {
+                Acceleration::Auto => "Uses hardware where available. Turn it off to troubleshoot video problems.",
+                Acceleration::Disabled => "Requests software processing for troubleshooting. This can slow down video.",
+            },
+        );
+
+        let codec = choices(
+            stream.codec,
+            [
+                ("Auto", None),
                 ("H.264", Some(VideoCodec::H264)),
                 ("HEVC", Some(VideoCodec::Hevc)),
                 ("AV1", Some(VideoCodec::Av1)),
-            ]
-            .into_iter()
-            .map(|(label, codec)| pick(label, StreamSettings { codec, ..stream }))
-            .collect();
-            let about = match stream.codec {
-                None | Some(VideoCodec::H264) => "H.264 works everywhere and its decoder shows each picture at once.",
-                Some(VideoCodec::Hevc) => "HEVC needs less data, but its decoder holds each picture back by one.",
-                Some(VideoCodec::Av1) => {
-                    "AV1 needs the least data, but encodes slower. H.264 is used where it's missing."
-                }
-                Some(VideoCodec::Lossless) => "",
-            };
-            rows.push(choice_row(p, "codec", "Codec", segmented(p, "codec", "Codec", 100.0, codec), Some(about)));
-        }
+            ],
+            |s, codec| s.codec = codec,
+        );
+        add(
+            "codec",
+            "Codec",
+            98.0,
+            codec,
+            "If unavailable, Otherdesk tries another codec. See Connections for details.",
+        );
     }
-    section("stream", Some(heading(p, "stream", "Streaming other screens here", None)), group(p, "stream", rows))
+
+    let latency = choices(stream.in_flight, [("Lowest", 1), ("Normal", 2), ("Smoothest", 3)], |s, n| s.in_flight = n);
+    let about = match stream.in_flight {
+        1 => "Each picture shows as soon as possible; motion may stutter if the network or decoder lags.",
+        2 => "One picture can wait while the next is sent.",
+        _ => "Two pictures can wait: smoothest motion, a little more delay.",
+    };
+    add("latency", "Delay", 100.0, latency, about);
+
+    let resolution =
+        choices(stream.match_resolution, [("Match this screen", true), ("Keep theirs", false)], |s, yes| {
+            s.match_resolution = yes
+        });
+    let about = if stream.match_resolution {
+        "The other computer tries to match this screen's shape, then switches back when you leave."
+    } else {
+        "The other computer keeps its own resolution; its picture is made smaller to fit this screen if it has to."
+    };
+    add("resolution", "Resolution", 126.0, resolution, about);
+    rows
 }
 
 // Clipboard
@@ -1337,4 +1490,73 @@ fn is_letter(path: &str) -> bool {
 /// Where Explorer shows a computer's files, said for people.
 fn where_drive_is(name: &str, path: &str) -> String {
     if is_letter(path) { format!("In This PC as {path}") } else { format!("In Explorer as {name}, next to This PC") }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use otherdesk_core::VideoFormat;
+    use std::time::Duration;
+
+    #[test]
+    fn service_stream_has_diagnostics_without_a_connected_session() {
+        let mut ui = Ui::new();
+        crate::scene_screen_service(&mut ui);
+        let mut net = ui.net.take().unwrap();
+        let p = Palette::new(false);
+        assert_eq!(net.computers[0].status, Status::Paired);
+        assert!(net.computers[0].latency.is_none());
+        assert!(connections_section(&ui, &p, &net).is_some());
+        net.computers[0].streaming = None;
+        assert!(connections_section(&ui, &p, &net).is_none());
+        net.computers[0].status = Status::Connected;
+        assert!(connections_section(&ui, &p, &net).is_some());
+    }
+
+    #[test]
+    fn gaming_is_video_only_and_manual_quality_stays_visible() {
+        let mut stream = StreamSettings::default();
+        stream.set_profile(StreamProfile::Gaming);
+        assert!(profile_caption(&stream).contains("Game in the viewer"));
+        stream.quality = StreamQuality::Lossless;
+        assert!(profile_caption(&stream).contains("Lossless"));
+        stream.quality = StreamQuality::Saver;
+        assert!(profile_caption(&stream).contains("Data saver"));
+    }
+
+    #[test]
+    fn no_estimated_chroma_or_timing_on_partial_readings() {
+        let mut stream = Streaming { picture: Some((800, 600, VideoCodec::Av1)), ..Streaming::default() };
+        let details = stream_details(&stream);
+        assert!(details.contains(&("Format", "AV1".to_owned())));
+        assert!(!details.iter().any(|(name, value)| name.contains("p95") || value.contains("target")));
+        stream.format = Some(VideoFormat { codec: VideoCodec::Lossless, full_chroma: false });
+        let details = stream_details(&stream);
+        assert!(!details.iter().any(|(name, value)| *name == "Acceleration" || value.contains("4:2:0")));
+    }
+
+    #[test]
+    fn host_and_local_queues_are_distinct_from_stream_round_trip() {
+        let ms = Duration::from_millis;
+        let details = stream_details(&Streaming {
+            format: Some(VideoFormat { codec: VideoCodec::Hevc, full_chroma: true }),
+            encoder: Engine::Mixed,
+            decoder: Engine::Hardware,
+            target_fps: Some(90),
+            pictures_per_second: 78.5,
+            latency: Some(otherdesk_core::Latency { round_trip: ms(38), jitter: ms(7) }),
+            source_interval_p95: Some(ms(13)),
+            interval_p99: Some(ms(24)),
+            present_queue_p95: Some(ms(5)),
+            present_p95: Some(ms(2)),
+            ..Streaming::default()
+        });
+        let value = |label: &str| &details.iter().find(|(name, _)| *name == label).unwrap().1;
+        assert_eq!(value("Format"), "HEVC · 4:4:4 · 2 streams");
+        assert_eq!(value("Acceleration"), "Host encoder: mixed · local decoder: hardware");
+        assert_eq!(value("Frame rate"), "78.5 fps shown · 90 fps target");
+        assert!(value("Stream round trip").contains("38 ms"));
+        assert_eq!(value("Frame intervals"), "Host p95 13 ms · local p99 24 ms");
+        assert_eq!(value("Local display p95"), "Queue 5 ms · Present call 2 ms");
+    }
 }

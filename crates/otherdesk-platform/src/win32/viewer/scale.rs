@@ -1,10 +1,11 @@
 //! Upscale only the latest picture, directly into the swap chain.
 //! The CPU path stays available when shader or texture creation fails.
 use crate::screen::Frame;
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile};
+use crate::win32::capture::video::compile;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::core::{PCSTR, Result, s};
+use windows::core::{Result, s};
 
 pub(super) struct Scaler {
     vertex: ID3D11VertexShader,
@@ -12,36 +13,14 @@ pub(super) struct Scaler {
     source: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
 }
 
-fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
-    let source = include_bytes!("scale.hlsl");
-    let mut code = None;
-    // SAFETY: the shader is part of this binary. The blob lives through the copy.
-    unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            PCSTR::null(),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            None,
-        )?;
-        let code = code.expect("D3DCompile succeeded");
-        Ok(std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize()).to_vec())
-    }
-}
-
 impl Scaler {
     pub(super) fn new(device: &ID3D11Device) -> Result<Self> {
         let (mut vertex, mut pixel) = (None, None);
         // SAFETY: valid bytecode and output slots, no class linkage.
         unsafe {
-            device.CreateVertexShader(&compile(s!("vertex"), s!("vs_4_0"))?, None, Some(&mut vertex))?;
-            device.CreatePixelShader(&compile(s!("pixel"), s!("ps_4_0"))?, None, Some(&mut pixel))?;
+            let source = include_bytes!("scale.hlsl");
+            device.CreateVertexShader(&compile(source, s!("vertex"), s!("vs_4_0"))?, None, Some(&mut vertex))?;
+            device.CreatePixelShader(&compile(source, s!("pixel"), s!("ps_4_0"))?, None, Some(&mut pixel))?;
         }
         Ok(Self { vertex: vertex.unwrap(), pixel: pixel.unwrap(), source: None })
     }

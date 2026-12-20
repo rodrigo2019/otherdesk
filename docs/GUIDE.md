@@ -26,6 +26,11 @@ computers in `%APPDATA%\Otherdesk`.
 
 ### Updates
 
+**Update both computers to 0.5.0.** It uses protocol 16. A computer still
+on protocol 15 (including 0.4.0) can't connect for sharing. If **Update it**
+appears under **Paired computers**, you can ask the other computer to update
+even when the protocols differ. Otherwise, run the new setup there too.
+
 The app looks for a newer release on GitHub when it starts and every hour
 after that (**Check now** under *This computer* → *Updates* asks at once).
 An installed copy downloads the new setup by itself, checks its size and
@@ -74,7 +79,7 @@ it doesn't matter which one you turn on first. Two that never did (they were
 paired on 0.3.0 or older and haven't connected since) find each other anyway,
 without sharing a network again: each waits for the other at a meeting point
 on the relay that only the two of them can work out from their pairing. Both
-need Otherdesk 0.3.2 or newer, with the internet on through the same servers.
+need the same protocol, with the internet on through the same servers.
 Until they have met, the computer says under its name that it is being looked
 for.
 
@@ -107,7 +112,7 @@ path, Otherdesk logs there what Explorer asks for while pasting.
 
 ## Another computer's screen on a virtual desktop
 
-In the **Screen** section of Otherdesk's window, press **Make a desktop** next
+In **Screen & streaming**, press **Make a desktop** next
 to a paired computer: Otherdesk adds a virtual desktop named after it, and
 **Remove desktop** takes it away again. Windows has no public API for that, so
 Otherdesk uses Explorer's internal one, whose layout we read from the
@@ -116,15 +121,15 @@ Windows 11 23H2 and 24H2 and later. On other versions, make a desktop with
 `Ctrl+Win+D`, name it in Task View (`Win+Tab`), and pick which computer it
 shows in the same section. From then on that desktop holds a
 full-screen window with the other computer's screen, live; it streams while
-the desktop shows and for 30 seconds after you switch away. With two updated
-computers, a hidden desktop sends at most two pictures a second and pauses
+the desktop shows and for 30 seconds after you switch away. A hidden
+desktop sends at most two pictures a second and pauses
 still-picture refinements. The video is made by the graphics card when it can, and
 travels over the same encrypted connections as everything else. A screen
 bigger than the one showing it is sent at that screen's size (a 2880×1800
 notebook as 1728×1080 on a Full HD screen), since more pixels only add
-delay. At most two pictures are on their way at once (one to three, see
-below): when the network or the other computer falls behind, pictures are
-skipped rather than showing ever later.
+delay. By default, at most two pictures are on their way at once (one to
+three with **Delay**). When the network or the other computer falls behind,
+pictures are skipped rather than showing ever later.
 
 On that desktop your mouse and keyboard work the other computer: the
 pointer goes where it points in the picture, and what you type comes out
@@ -149,6 +154,10 @@ programs running as administrator (Task Manager among them) unless the
 Otherdesk service is installed there (see below).
 
 ### Playing games on Windows
+
+The **Gaming** [video profile](#how-sharp-how-fast) favors low video delay.
+It doesn't take over your mouse or keyboard. You can use **Game** with any
+video profile.
 
 Open the game on the other computer. In the full-screen viewer, move to
 the tab at the top and click **Game**. The tab and local pointer disappear.
@@ -180,15 +189,13 @@ is, and rest against the edge for a moment. The other monitor shows, the
 pointer comes in from that side at the same height, and the drag goes on
 there; let go where you want it. As on the computer itself, it only crosses
 where a monitor touches that edge, so dragging a window to an outer edge
-still snaps it there. Both computers need this version: one on an older
-version doesn't say where its monitors are, and the drag stays on its
-monitor. The same tab, shown whenever your mouse and keyboard
+still snaps it there. The same tab, shown whenever your mouse and keyboard
 work the other computer, has a button for each shortcut Windows keeps here:
 Lock (`Win+L`), Task Manager (`Ctrl+Shift+Esc`) and, with the service,
 Security (`Ctrl+Alt+Del`).
 
 Each computer decides whether paired computers may see its screen (the switch
-at the top of the Screen section; CLI: `screen on|off`) and shows who is
+at the top of **Screen & streaming**; CLI: `screen on|off`) and shows who is
 watching. CLI: `desktops` lists the desktops,
 `desktop new 1` makes one for computer 1, `desktop 2 1` makes desktop 2 show
 computer 1, `desktop 2 none` undoes it and `desktop 2 remove` removes it.
@@ -199,10 +206,11 @@ While another computer's screen shows here, what plays on its speakers plays
 on this computer's default output, in step with the picture (sound that
 falls behind is skipped rather than heard late). The **Sound** button in the
 tab at the top of the screen turns it on and off; so do **Play their sound
-here** under streaming quality and `otherdesk hear on|off`. Sound stops while
-another desktop shows, and nothing is captured while nobody listens. **Let
-them hear this computer's sound** under screen sharing (`otherdesk sound
-on|off`) keeps a computer's sound to itself. It plays one way only, from the
+here** under **Streaming other screens here** and `hear on|off` in
+`otherdesk run`. Sound stops while another desktop shows, and nothing is
+captured while nobody listens. **Let
+them hear this computer's sound** under screen sharing (`sound on|off`)
+keeps a computer's sound to itself. It plays one way only, from the
 computer shown to the one watching it. There's no microphone.
 
 When both computers support it, sound travels over a separate encrypted
@@ -217,16 +225,45 @@ is, with four bars and its numbers: the delay, megabits a second and
 pictures a second. To keep them in sight, press **Stats** in the same tab:
 they stay in a small pill in the top right corner of the screen, which the
 mouse goes through and which fades almost away when the pointer comes near.
-**Keep connection stats on their screen** under streaming quality, and
-`otherdesk stats on|off`, do the same; the choice is kept for every
-computer's screen.
+**Keep connection stats on their screen** under **Streaming other screens
+here** and `stats on|off` in `otherdesk run` do the same. The choice applies
+to every computer's screen.
+
+While a screen is streaming, open **Screen & streaming** → **Connections**
+on the computer you're watching from. The summary shows the route, round
+trip, picture size, frame rate and data rate. A **Fallback** line explains
+when Otherdesk had to change how it sends the picture. Choose **Details**
+for that computer, or type `diagnostics` in `otherdesk run` for a summary
+of streams in that session.
+
+- **Format** and **Acceleration** show the codec and color detail in use,
+  and whether the other computer encodes and this one decodes in hardware
+  or software. A two-stream picture can use a mix of both.
+- **Frame rate** compares the host's current target with the pictures the
+  viewer actually presents. Check **limited by** for a reason such as the
+  display refresh rate, encoder, decoder or network. A still screen needs
+  few updates. Switching away to read the numbers can itself lower the
+  target to 2 fps, so use **Stats** to watch the rate during motion.
+- **Pictures** counts received, decoded and locally skipped pictures and
+  shows how many are in flight. **Stream round trip** includes queued data.
+  Compare it with the connection round trip above to spot delays while
+  pictures are being sent.
+- **Host p95**, **Local decode p95** and **Local display p95** separate
+  capture, video processing, sending, queues and presentation. **Frame
+  intervals** shows gaps between pictures. A p95 of 12 ms means 95% of
+  samples took at most 12 ms; p99 covers 99%. Timings appear as samples
+  become available.
+- **Input** shows the longest local queue wait and the host's time to apply
+  input. Neither measures the time from a key press to a visible change.
+  **receipt to Present** ends at the viewer's presentation call, before
+  accounting for the physical display's refresh.
 
 ### Locked, signing in, UAC prompts: the service
 
 Windows keeps the lock and sign-in screens, UAC prompts and programs run as
 administrator away from ordinary programs. To reach them, install the
 Otherdesk service on the computer whose screen is shown: **Install** under
-"Also on the lock screen and UAC prompts" in the Screen section, or, in a
+"Also on the lock screen and UAC prompts" in **Screen & streaming**, or, in a
 terminal run as administrator:
 
 ```powershell
@@ -274,66 +311,91 @@ same one.
 
 ### How sharp, how fast
 
-The **Streaming other screens here** section sets how the screens this
-computer shows are sent to it; the computer showing its screen does as
-asked, and a change takes effect at once.
+On the computer you watch from, open **Screen & streaming** → **Streaming
+other screens here**. Choose a **Video profile** for all the screens you
+watch here. Changing video settings restarts an active stream. You can
+change sound and stats without restarting it.
 
-| Quality | For | Pictures a second | While text scrolls | When the screen stops |
-|---|---|---|---|---|
-| **Auto** (new installations) | connections that change | up to 60 | depends on the scene and connection | Best detail or exact pixels after a supported scroll |
-| **Best (LAN)** | a wired local network | 60 | about 50 Mbit/s | the same as the screen to the eye |
-| **Balanced** | Wi-Fi | 60 | about 20 Mbit/s | the same as the screen to the eye |
-| **Data saver** | a VPN or the internet | 30 | a few Mbit/s | sharp text, after a moment |
-| **Lossless** | a wired gigabit network | 60 | about 280 Mbit/s | exactly the screen, always |
+| Video profile | When to use it | Quality | Delay |
+|---|---|---|---|
+| **Automatic** (default) | Switch between reading and moving around. Otherdesk can trade color detail for responsiveness. | Auto | Normal |
+| **Productivity** | Read text or work with fine lines, even if motion slows down. | Auto | Normal |
+| **Smooth** | Watch video or scroll quickly. Fine detail can soften during motion. | Motion | Normal |
+| **Gaming** | Favor low video delay. Turn on [game controls](#playing-games-on-windows) separately. | Motion | Lowest |
 
-**Auto** starts with the same resolution, color and compression settings
-as Best. It limits queued data and adjusts the frame rate based on the time
-pictures take to arrive, decode and reach the window. A slower connection
-can still reduce smoothness. Enable **Prefer smoother motion** to also allow
-more compression during movement. Leave it off to prioritize fine text.
-Previous quality selections are preserved. Choose Auto on the computer
-you watch from. Older hosts treat it as Best.
+An update keeps your previous quality choice. Selecting a profile resets
+**Quality** and **Delay** to the values above, including when you switch
+back from **Lossless**. It keeps your other settings. To use a profile's
+defaults for frame rate and color, set those two controls to **Auto**.
 
-When scrolling vertically at native resolution with H.264, Auto can reuse
-unchanged areas and send only the newly exposed pixels and edits. It checks
-each span before reusing it. After such a scroll, small strips restore
-the exact picture while the screen stays still. A new change takes priority.
-Resized streams, buffered codecs and complex motion use regular video.
+#### Advanced
 
-Connection details show received packets, decoded pictures, skipped
-pictures and the presented frame rate. Local p95 covers decoding through the
-presentation call for 95% of presented pictures in the measurement window.
-Network travel, physical monitor refresh and input latency are excluded.
+- **Quality**: **Auto** adjusts the frame rate and queued data to protect
+  fine detail. **Motion** also allows more compression while the picture
+  changes (formerly **Prefer smoother motion**). For a fixed quality,
+  choose **Best** on a fast connection, **Balanced** to use less data or
+  **Data saver** for a slow connection.
+- **Lossless** under **Quality** sends changed 64×64 tiles compressed with
+  [zstd](https://facebook.github.io/zstd/) instead of video. It preserves
+  the pixels at the size sent, but fast motion can need a lot of bandwidth.
+  Color, acceleration and codec controls stay hidden until you return to
+  video. Choose a **Saved video profile** to switch back.
+- **Frame rate limit (fps)**: choose **Auto**, **30**, **60**, **90** or
+  **120**. Auto requests up to 60 fps for Automatic and Productivity, 120
+  for Smooth and Gaming, or 30 with Data saver. These are ceilings. Both
+  displays' refresh rates limit the target; an unknown rate counts as 60 Hz.
+  The stream starts at 60 fps or less. To go higher, the host's hardware
+  encoder and the viewer's hardware decoder must keep up during motion.
+  The connection, screen contents and local display can lower the rate you
+  see. Check [connection stats](#connection-stats) for the actual rate.
+- **Color detail**: **4:4:4** uses two video streams to keep color at every
+  pixel, useful for small colored text. **4:2:0** uses one stream and less
+  color detail. With **Auto**, Smooth and Gaming favor one stream;
+  Automatic and Productivity try full color first. Both computers must be
+  able to process two streams for 4:4:4.
+- **Hardware acceleration**: leave it on **Auto** to use video hardware
+  where available. If video misbehaves, try **Off** to request software
+  encoding and decoding. This can slow the stream. Windows may still use
+  the graphics card to capture and display the screen.
+- **Codec**: leave it on **Auto** or request **H.264**, **HEVC** or **AV1**.
+  Available codecs depend on both computers, their drivers and the codecs
+  installed in Windows. If a preference can't be used, Otherdesk can try
+  another format. See **Connections** for the result.
+- **Delay** limits pictures in flight. **Lowest** allows one and can stutter
+  if the connection or decoder falls behind. **Normal** allows two and
+  **Smoothest** three, trading extra delay for steadier motion.
+- **Resolution**: **Match this screen** asks the other computer to match
+  this screen's shape while you're watching. **Keep theirs** leaves the
+  remote monitor alone. In either case the picture can be resized to fit.
 
-**Lossless** sends no video at all: the screen is cut into 64×64 squares,
-only the squares that changed are sent, every pixel exactly, compressed
-with [zstd](https://facebook.github.io/zstd/) in as many parts as the
-processor has threads. A word typed costs a few KB; a whole 1920×1200 screen
-of text scrolling about 560 KB a picture (16 times smaller than the pixels
-themselves), 3 ms to pack and 3 ms to unpack. If the network can't keep up,
-pictures are skipped, never blurred.
+In `otherdesk run`, type `settings` to see your choices. For example, type
+`profile smooth` and then `fps 60` to favor motion but cap it at 60 fps.
+The commands take one value each:
 
-What makes it sharp:
+```text
+profile automatic|productivity|smooth|gaming
+quality auto|motion|best|balanced|saver|lossless
+fps auto|30|60|90|120
+chroma auto|4:4:4|4:2:0
+acceleration auto|off
+codec auto|h264|hevc|av1
+delay 1|2|3
+resolution match|keep
+```
 
-- **Every pixel's own color (4:4:4).** Video normally keeps color at half
-  resolution (4:2:0), which smears the colored edges ClearType draws around
-  text. Otherdesk sends two ordinary 4:2:0 videos at once: the first holds
-  the brightness of every pixel and the color of every other one, the second
-  the color of the rest. Any H.264, HEVC or AV1 encoder and decoder can make
-  and show them; where the graphics card can't run two encoders at once,
-  the stream falls back to 4:2:0.
-- **Consistent detail.** Manual video presets and Auto use a fixed motion
-  quantizer unless you enable **Prefer smoother motion** in Auto.
-- **Still pictures refined.** Regular video uses three final passes at a
-  finer quantizer. Auto waits for a quiet interval and an empty video queue
-  before refining.
-- **Shrinking by area.** A screen sent smaller is resampled with each
-  pixel's exact coverage (BT.709 color throughout) instead of averaging
-  whole blocks of pixels.
-- **Enlarging sharply.** A screen smaller than the one showing it (a Full
-  HD desktop on a 2880×1800 notebook) is made bigger by Otherdesk with a
-  Catmull-Rom filter at the size it shows at. On Windows the viewer uses
-  Direct3D 11 for this step and falls back to the CPU if needed.
+#### What makes it sharp
+
+- **Still pictures refined.** Auto and Motion wait for a quiet interval and
+  an empty video queue before refining. When scrolling vertically at native
+  resolution with H.264, they can reuse verified areas of the picture and
+  send just the newly exposed pixels and edits. After such a scroll, small
+  strips restore the exact picture while the screen stays still. Resized
+  streams, GPU-only frames and complex motion use regular video.
+- **Scaling.** On Windows, supported single-stream video can use Direct3D 11
+  to resize and convert pictures. The host uses a CPU path for HDR, rotated
+  displays or incompatible hardware when preparing the picture for the
+  encoder. The CPU scaler shrinks by pixel coverage; the viewer can use a
+  Catmull-Rom filter to enlarge a smaller desktop.
 - **The other computer's resolution matched to this screen.** While its
   screen shows here, the other computer switches its monitor to a display
   mode of its own with this screen's shape (16:9, 16:10…), or the nearest
@@ -345,19 +407,18 @@ What makes it sharp:
   or bigger than the mode it had (with nothing of a better shape in that
   range it stays as it is), the change is never saved, and its own mode
   comes back when the stream ends (or if Otherdesk quits, or the computer
-  restarts). **Resolution** in the same section
-  turns it off (CLI: `resolution match|keep`).
+  restarts).
 - **HDR shown right.** A monitor in HDR is captured as Windows composes it,
   in 16-bit floating point, and brought back to ordinary colors using the
   SDR content brightness set in its display settings: windows look the
   same as they do there, not washed out. Things brighter than that (HDR
   video, games) are clipped to white.
 
-Measured on a 2880×1800 screen of text sent at 1728×1080 (Snapdragon X
-encoder, Microsoft's software decoder), against the screen shrunk exactly;
-PSNR in dB over every pixel / over the edges of text, higher is better
-(above 45 dB the difference can't be seen). The two videos of 4:4:4 are
-encoded and decoded side by side:
+These earlier codec measurements predate 0.5.0. They compare a 2880×1800
+screen of text sent at 1728×1080 (Snapdragon X encoder, Microsoft's software
+decoder) against the screen shrunk exactly. PSNR in dB is over every pixel /
+over the edges of text; higher is better. These figures cover codec work,
+not performance between two computers:
 
 | | Moving (text scrolling) | Still | Data while moving | Encode + decode a picture |
 |---|---|---|---|---|
@@ -365,17 +426,6 @@ encoded and decoded side by side:
 | Data saver | 35.4 / 26.9 | 43.7 / 36.7 | 4 Mbit/s (30 a second) | 8.9 + 7.5 ms |
 | Balanced | 39.7 / 31.7 | 48.3 / 42.9 | 21 Mbit/s | 9.3 + 7.8 ms |
 | Best (LAN) | 44.4 / 37.5 | 51.1 / 47.0 | 47 Mbit/s | 9.8 + 9.1 ms |
-
-**Delay** (CLI: `delay 1|2|3`) is how many pictures may be on their way at
-once: **Lowest** shows each one as soon as possible but stutters if the
-network or decoder lags, **Smoothest** lets two wait. **Codec** (CLI:
-`codec auto|h264|hevc|av1`) is H.264 unless you pick another: HEVC needs
-less data but Microsoft's decoder holds each picture back by one, AV1 needs
-the least but encodes slower; a codec either computer lacks falls back to
-H.264. Use `quality auto|motion|best|balanced|saver|lossless` in the CLI.
-`motion` selects Auto with **Prefer smoother motion** on.
-
-The two computers must run the same protocol version of Otherdesk (protocol 15).
 
 ## Another computer's files in Explorer
 

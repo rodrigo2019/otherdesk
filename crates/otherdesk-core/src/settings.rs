@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use otherdesk_proto::{Adaptive, StreamQuality, VideoCodec};
+use otherdesk_proto::{Acceleration, Adaptive, Chroma, FrameRate, StreamProfile, StreamQuality, VideoCodec};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -43,6 +43,10 @@ pub struct Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamSettings {
+    pub profile: StreamProfile,
+    pub fps: FrameRate,
+    pub chroma: Chroma,
+    pub acceleration: Acceleration,
     pub quality: StreamQuality,
     /// Automatic is Best with live feedback. Preserve existing manual
     /// selections when reading settings written before this option.
@@ -51,8 +55,7 @@ pub struct StreamSettings {
     /// Pictures on their way at once (1 to 3): 1 shows each picture
     /// soonest, more keep motion smoother on a slow network or decoder.
     pub in_flight: u8,
-    /// The codec to ask for; `None` lets Otherdesk choose (H.264, whose
-    /// decoder shows each picture as soon as it arrives).
+    /// Prefer this codec if both computers can use it.
     pub codec: Option<VideoCodec>,
     /// Ask the other computer to switch its monitor to the display mode
     /// that suits this screen best while it is shown here (and back
@@ -69,6 +72,17 @@ pub struct StreamSettings {
 }
 
 impl StreamSettings {
+    /// Apply a preset without overwriting explicit codec/display overrides.
+    pub fn set_profile(&mut self, profile: StreamProfile) {
+        self.profile = profile;
+        self.quality = StreamQuality::Max;
+        self.adaptive = match profile {
+            StreamProfile::Automatic | StreamProfile::Productivity => Adaptive::Detail,
+            StreamProfile::Smooth | StreamProfile::Gaming => Adaptive::Motion,
+        };
+        self.in_flight = if profile == StreamProfile::Gaming { 1 } else { 2 };
+    }
+
     /// Whether a stream asked with `self` must start again to be as `now`
     /// asks: sound changes as it goes, and the overlay is this side's own.
     pub(crate) fn restarts_for(&self, now: &StreamSettings) -> bool {
@@ -79,6 +93,10 @@ impl StreamSettings {
 impl Default for StreamSettings {
     fn default() -> Self {
         StreamSettings {
+            profile: StreamProfile::Automatic,
+            fps: FrameRate::Auto,
+            chroma: Chroma::Auto,
+            acceleration: Acceleration::Auto,
             quality: StreamQuality::Max,
             adaptive: Adaptive::Detail,
             in_flight: 2,
@@ -157,6 +175,10 @@ mod tests {
             share_drives: true,
             desktops: [("{D1}".to_owned(), "ab".repeat(32))].into(),
             stream: StreamSettings {
+                profile: StreamProfile::Gaming,
+                fps: FrameRate::Fps90,
+                chroma: Chroma::Subsampled,
+                acceleration: Acceleration::Disabled,
                 quality: StreamQuality::Saver,
                 adaptive: Adaptive::Off,
                 in_flight: 1,
@@ -178,10 +200,33 @@ mod tests {
     fn existing_stream_choices_stay_manual() {
         let old: StreamSettings = serde_json::from_str(r#"{"quality":"Max","in_flight":1,"overlay":true}"#).unwrap();
         assert_eq!(old.adaptive, Adaptive::Off);
+        assert_eq!(old.profile, StreamProfile::Automatic);
+        assert_eq!(old.fps, FrameRate::Auto);
+        assert_eq!(old.chroma, Chroma::Auto);
+        assert_eq!(old.acceleration, Acceleration::Auto);
         assert_eq!(old.in_flight, 1);
         assert!(old.overlay);
         assert_eq!(StreamSettings::default().adaptive, Adaptive::Detail);
         assert!(!StreamSettings::default().overlay);
+    }
+
+    #[test]
+    fn video_presets_restart_streams_but_keep_explicit_overrides() {
+        let start = StreamSettings {
+            codec: Some(VideoCodec::Hevc),
+            acceleration: Acceleration::Disabled,
+            fps: FrameRate::Fps120,
+            chroma: Chroma::Full,
+            ..Default::default()
+        };
+        let mut s = start;
+        s.set_profile(StreamProfile::Gaming);
+        assert!(start.restarts_for(&s));
+        assert_eq!((s.in_flight, s.adaptive), (1, Adaptive::Motion));
+        s.set_profile(StreamProfile::Productivity);
+        assert_eq!((s.in_flight, s.adaptive), (2, Adaptive::Detail));
+        s.set_profile(StreamProfile::Automatic);
+        assert_eq!(s, start);
     }
 
     #[test]

@@ -27,9 +27,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use otherdesk_core::{
-    ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState, Event, InternetStatus, Latency,
-    Link, Me, N0_SERVERS, Node, NodeConfig, PairingCode, PeerVersion, RemoteUpdate, Settings, Snapshot, Status,
-    Streaming, UpdateReply, Updater, VideoCodec, Wake,
+    Acceleration, Adaptive, Chroma, ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState,
+    Engine, Event, FrameRate, InternetStatus, Latency, Link, Me, N0_SERVERS, Node, NodeConfig, PairingCode,
+    PeerVersion, RemoteUpdate, Settings, Snapshot, Status, StreamProfile, StreamQuality, Streaming, UpdateReply,
+    Updater, VideoCodec, VideoFormat, Wake,
 };
 use otherdesk_update::{Download, Release, State as UpdateState, Updates};
 use rune::{
@@ -47,8 +48,10 @@ struct Ui {
     logo: Pixels,
     /// The page the sidebar has open.
     page: Page,
-    /// Whether the streaming settings show delay and codec too.
+    /// Show individual video settings below the profile.
     advanced: bool,
+    /// The computer whose live stream details are open.
+    diagnostics: Option<DeviceId>,
     /// "Your own relay" is chosen under This computer: its address shows,
     /// to type or change.
     own_relay: bool,
@@ -106,6 +109,7 @@ impl Ui {
             logo: logo(),
             page: Page::Overview,
             advanced: false,
+            diagnostics: None,
             own_relay: false,
             relay: TextEdit::new(""),
             focused: true,
@@ -252,6 +256,9 @@ fn main() {
             ("pairing", scene_pairing),
             ("screen", scene_screen),
             ("screen-advanced", scene_screen_advanced),
+            ("screen-details", scene_screen_details),
+            ("screen-service", scene_screen_service),
+            ("screen-lossless", scene_screen_lossless),
             ("clipboard", scene_clipboard),
             ("files", scene_files),
             ("this-computer", scene_this_computer),
@@ -512,6 +519,11 @@ fn scene_computers(s: &mut Ui) {
                     display_p95: Some(Duration::from_millis(12)),
                     skipped: 0,
                     picture: Some((2560, 1440, VideoCodec::Hevc)),
+                    format: Some(VideoFormat { codec: VideoCodec::Hevc, full_chroma: true }),
+                    target_fps: Some(60),
+                    encoder: Engine::Hardware,
+                    decoder: Engine::Hardware,
+                    ..Streaming::default()
                 }),
                 ..sample("LAPTOP", 0x51, "192.168.100.31", Status::Connected)
             },
@@ -561,6 +573,8 @@ fn scene_other_versions(s: &mut Ui) {
     let other = |protocol: u16, app: &str| Some(PeerVersion { protocol, app: Some(app.into()) });
     let old = otherdesk_core::PROTOCOL_VERSION - 1;
     if let Some(net) = &mut s.net {
+        net.watched_by.clear();
+        net.browsed_by.clear();
         net.computers = vec![
             Computer { version: other(old, "0.0.9"), ..sample("LAPTOP", 0x51, "192.168.100.31", Status::Paired) },
             Computer {
@@ -603,6 +617,64 @@ fn scene_screen(s: &mut Ui) {
 fn scene_screen_advanced(s: &mut Ui) {
     scene_screen(s);
     s.advanced = true;
+    let net = s.net.as_mut().unwrap();
+    let stream = &mut net.settings.stream;
+    stream.set_profile(StreamProfile::Gaming);
+    stream.fps = FrameRate::Fps120;
+    stream.chroma = Chroma::Subsampled;
+    stream.acceleration = Acceleration::Disabled;
+    stream.codec = Some(VideoCodec::Av1);
+    net.computers[0].streaming = None;
+}
+
+fn scene_screen_lossless(s: &mut Ui) {
+    scene_screen_advanced(s);
+    let stream = &mut s.net.as_mut().unwrap().settings.stream;
+    stream.quality = StreamQuality::Lossless;
+    stream.adaptive = Adaptive::Off;
+}
+
+fn scene_screen_details(s: &mut Ui) {
+    scene_screen(s);
+    let net = s.net.as_mut().unwrap();
+    s.diagnostics = Some(net.computers[0].id);
+    net.settings.stream.codec = Some(VideoCodec::Av1);
+    net.settings.stream.fps = FrameRate::Fps90;
+    let sample = net.computers[0].streaming.as_mut().unwrap();
+    let ms = |n| Some(Duration::from_millis(n));
+    *sample = Streaming {
+        decoder: Engine::Mixed,
+        skipped: 2,
+        pictures_per_second: 58.0,
+        fallback: Some("preferred codec unavailable"),
+        limited_by: Some("refresh rate"),
+        in_flight: Some(2),
+        source_interval_p95: ms(17),
+        interval_p95: ms(19),
+        interval_p99: ms(31),
+        capture_p95: ms(6),
+        conversion_p95: ms(1),
+        encode_p95: ms(4),
+        send_p95: ms(2),
+        queue_p95: ms(1),
+        decode_p95: ms(5),
+        decode_conversion_p95: ms(1),
+        present_queue_p95: ms(3),
+        present_p95: ms(2),
+        input_wait_max: ms(1),
+        input_p95: Some(Duration::from_micros(400)),
+        ..*sample
+    };
+}
+
+/// Only the screen service answers: no signed-in session or separate network reading.
+fn scene_screen_service(s: &mut Ui) {
+    scene_screen_details(s);
+    let net = s.net.as_mut().unwrap();
+    net.watched_by.clear();
+    net.browsed_by.clear();
+    net.computers =
+        vec![Computer { streaming: net.computers[0].streaming, ..sample("LAPTOP", 0x51, "", Status::Paired) }];
 }
 
 fn scene_clipboard(s: &mut Ui) {

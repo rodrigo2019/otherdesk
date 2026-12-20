@@ -11,6 +11,7 @@ pub(crate) mod input;
 pub(crate) mod keymap;
 pub(crate) mod net;
 pub(crate) mod notch;
+pub(crate) mod pacing;
 pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod shell;
@@ -29,7 +30,7 @@ use arboard::{Error as ClipError, ImageData};
 use crate::Result;
 use crate::clipboard::{ClipData, Clipboard, FileSource, Image, VirtualFile, os_error};
 use crate::desktops::DesktopId;
-use crate::screen::{Capture, Decoder, Encoder, Screens, VideoCodec, VideoFormat, VideoOptions, Viewer};
+use crate::screen::{Acceleration, Capture, Decoder, Encoder, Screens, VideoCodec, VideoFormat, VideoOptions, Viewer};
 
 pub(crate) struct WindowsClipboard {
     inner: arboard::Clipboard,
@@ -126,6 +127,27 @@ impl Screens for WindowsScreens {
             return Ok(Box::new(crate::LosslessDecoder::new()));
         }
         Ok(Box::new(codec::MfVideoDecoder::new(format)?))
+    }
+
+    fn encoder_with(
+        &self,
+        width: u32,
+        height: u32,
+        options: &VideoOptions,
+        acceleration: Acceleration,
+        fps: u32,
+    ) -> Result<Box<dyn Encoder>> {
+        if options.format.codec == VideoCodec::Lossless {
+            return self.encoder(width, height, options);
+        }
+        Ok(Box::new(codec::MfVideoEncoder::with(width, height, options, acceleration, fps)?))
+    }
+
+    fn decoder_with(&self, format: VideoFormat, acceleration: Acceleration) -> Result<Box<dyn Decoder>> {
+        if format.codec == VideoCodec::Lossless {
+            return self.decoder(format);
+        }
+        Ok(Box::new(codec::MfVideoDecoder::with(format, acceleration)?))
     }
 
     fn decoders(&self) -> Vec<VideoCodec> {
