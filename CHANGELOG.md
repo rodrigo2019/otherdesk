@@ -9,6 +9,13 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-20
+
+### Fixed
+
+- Screen streaming no longer combines slow frames or discarded pictures from before a pause with new feedback to lower the frame rate when motion resumes.
+- The capture scheduler no longer skips the next frame when copying a new picture takes more than half a frame interval but still finishes on time.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added
@@ -108,7 +115,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.2...v0.3.3
