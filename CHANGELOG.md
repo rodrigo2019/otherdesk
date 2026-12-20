@@ -9,6 +9,8 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-20
+
 ### Added
 
 - A deterministic frame pacing benchmark, `cadence`, runs with the regular tests. It drives the sender's flow control and frame rate policy against a modeled host, link and 120 Hz viewer, and fails when a scenario falls below its bar for frames shown, worst gap, or typical or worst delay from the host's screen to the viewer's. Each scenario runs eight times with different random delays and display phases.
@@ -136,7 +138,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.3.3...v0.4.0
