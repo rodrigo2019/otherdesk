@@ -12,6 +12,10 @@
 //! link has a rate, a round trip and random extra delay, the viewer decodes
 //! in order and shows the newest decoded picture at each refresh. A picture
 //! replaced before a refresh is skipped and reported as a busy display.
+//! Delay is counted from when a picture appeared on the host's screen to
+//! when the viewer's screen, which runs a little slower, shows it. Each
+//! scenario runs several times with different random delays and display
+//! phases.
 use super::policy::{Credits, Policy};
 use super::timing::Pacer;
 use super::{Flow, Request, Submission, VideoCodec, VideoFormat};
@@ -27,6 +31,9 @@ const BURSTS: u32 = 5;
 const COLD: f64 = 150.;
 /// The start of an animation, where a hitch is most visible.
 const START: Duration = Duration::from_millis(300);
+/// Each scenario runs this many times with different random delays and
+/// display phases; the report gives the mean, and the worst gap and delay.
+const RUNS: u64 = 8;
 
 fn ms(x: f64) -> Duration {
     Duration::from_secs_f64(x.max(0.) / 1000.)
@@ -58,7 +65,8 @@ struct Scenario {
 
 /// Smooth enough: pictures shown a second over the whole animation, over its
 /// first 300 ms and over the session's first 300 ms; the longest time one
-/// picture stays on screen; the 95th percentile from capture to screen.
+/// picture stays on screen; the 95th percentile and the worst time from a
+/// picture appearing on the host's screen to the viewer's screen.
 #[derive(Clone, Copy)]
 struct Bar {
     fps: f64,
@@ -66,11 +74,14 @@ struct Bar {
     first: f64,
     gap: f64,
     latency: f64,
+    worst: f64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Report {
     fps: f64,
+    /// The lowest rate of any run.
+    low: f64,
     start: f64,
     /// The first 300 ms of the session, before anything is measured.
     first: f64,
@@ -78,6 +89,10 @@ struct Report {
     /// Share of pictures held for more than one refresh.
     held: f64,
     latency: f64,
+    worst: f64,
+    mean: f64,
+    /// Mean over each animation's first 300 ms.
+    lag: f64,
     /// Changes of the target rate during motion.
     changes: usize,
 }
@@ -93,28 +108,28 @@ const LAN: Scenario = Scenario {
     cold: 1.,
     stall: 0.,
     kb: 40.,
-    bar: Bar { fps: 115., start: 115., first: 100., gap: 17.5, latency: 20. },
+    bar: Bar { fps: 115., start: 115., first: 100., gap: 17.5, latency: 16., worst: 17. },
 };
 
-const SCENARIOS: [Scenario; 6] = [
+const SCENARIOS: [Scenario; 8] = [
     LAN,
     Scenario {
         name: "LAN, cold clocks after idle",
         cold: 4.,
-        bar: Bar { fps: 115., start: 110., first: 95., gap: 17.5, latency: 25. },
+        bar: Bar { fps: 112., start: 105., first: 95., gap: 17.5, latency: 26., worst: 37. },
         ..LAN
     },
     Scenario {
         name: "LAN, brief stalls",
         stall: 0.015,
-        bar: Bar { fps: 110., start: 105., first: 100., gap: 34., latency: 30. },
+        bar: Bar { fps: 110., start: 108., first: 100., gap: 25.5, latency: 24., worst: 42. },
         ..LAN
     },
     Scenario {
         name: "LAN, uneven arrival",
         jitter: 6.,
         cold: 1.5,
-        bar: Bar { fps: 100., start: 98., first: 95., gap: 25.5, latency: 25. },
+        bar: Bar { fps: 100., start: 100., first: 92., gap: 17.5, latency: 20., worst: 25. },
         ..LAN
     },
     Scenario {
@@ -124,19 +139,33 @@ const SCENARIOS: [Scenario; 6] = [
         jitter: 8.,
         decode: 3.,
         cold: 2.,
-        bar: Bar { fps: 92., start: 88., first: 75., gap: 34., latency: 30. },
+        bar: Bar { fps: 88., start: 85., first: 78., gap: 25.5, latency: 32., worst: 42. },
         ..LAN
     },
     Scenario {
         name: "Encoder near 90 fps",
         encode: 10.,
         cold: 1.3,
-        bar: Bar { fps: 85., start: 85., first: 75., gap: 25.5, latency: 25. },
+        bar: Bar { fps: 88., start: 88., first: 75., gap: 17.5, latency: 31., worst: 34. },
+        ..LAN
+    },
+    Scenario {
+        name: "Decoder too slow for 90",
+        decode: 14.,
+        bar: Bar { fps: 58., start: 60., first: 60., gap: 25.5, latency: 37., worst: 46. },
+        ..LAN
+    },
+    Scenario {
+        name: "Link near its limit",
+        mbps: 60.,
+        rtt: 2.,
+        jitter: 1.,
+        bar: Bar { fps: 110., start: 100., first: 95., gap: 17.5, latency: 31., worst: 49. },
         ..LAN
     },
 ];
 
-fn simulate(s: &Scenario) -> Report {
+fn simulate(s: &Scenario, run: u64) -> Report {
     let base = Instant::now();
     let at = |t: Duration| base + t;
     // Rounded up, so a 1.5 s animation has exactly 180 pictures.
@@ -185,7 +214,7 @@ fn simulate(s: &Scenario) -> Report {
     let mut pace = Pacer::new(base);
     let format = VideoFormat::default();
     let feedback = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_add(run.wrapping_mul(0x2545_f491_4f6c_dd1d));
     let mut random = move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -200,7 +229,9 @@ fn simulate(s: &Scenario) -> Report {
     let mut last_send: Option<Duration> = None;
     let mut stalled = 0u32;
     let (mut wire, mut arrived, mut decoder, mut answered) = (t, t, t, t);
-    let mut vsync = refresh * 37 / 100;
+    // The viewer's display drifts against the host's, as two monitors do.
+    let viewer = Duration::from_nanos(8_342_000);
+    let mut vsync = viewer.mul_f64((0.37 + 0.618 * run as f64).fract());
     let mut slot = None;
     let mut skipped = false;
     let mut shown: Vec<(Duration, Duration)> = Vec::new();
@@ -239,14 +270,17 @@ fn simulate(s: &Scenario) -> Report {
             let timeout = if busy { period.min(Duration::from_millis(33)) } else { Duration::from_millis(100) };
             let ready = next_picture(t, taken).filter(|&p| p <= t + timeout);
             let done = ready.unwrap_or(t + timeout);
-            pace.captured(at(t), at(done), ready.is_some(), period);
+            let start = t;
             t = done;
+            // When it appeared on the host's screen, not when it was taken.
+            let shown = ready.and_then(|_| newest(t)).map(|(i, n)| bursts[i].0 + refresh * n as u32);
+            pace.captured(at(start), at(done), ready.is_some(), period);
             if ready.is_none() {
                 continue;
             }
             taken = newest(t);
             last_motion = Some(t);
-            t
+            shown.unwrap_or(t)
         };
         if flow.waiting(at(t)) {
             dirty = Some(picture);
@@ -275,7 +309,7 @@ fn simulate(s: &Scenario) -> Report {
             if let Some(captured) = slot.take() {
                 shown.push((vsync, captured));
             }
-            vsync += refresh;
+            vsync += viewer;
         }
         let busy = std::mem::take(&mut skipped);
         skipped = slot.replace(picture).is_some();
@@ -297,9 +331,18 @@ fn simulate(s: &Scenario) -> Report {
         let trace: Vec<String> = rates.iter().map(|(t, r, c)| format!("{:.0}:{r}/{c}", of(*t))).collect();
         println!("{}: {}", s.name, trace.join(" "));
     }
+    if std::env::var_os("CADENCE_SLOWEST").is_some() {
+        let mut slowest: Vec<_> = shown
+            .iter()
+            .filter_map(|(v, c)| bursts.iter().find(|b| *c >= b.0 && *c < b.1).map(|b| (of(*v - *c), of(*c - b.0))))
+            .collect();
+        slowest.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let top: Vec<String> = slowest.iter().take(30).map(|(l, at)| format!("{l:.1}@{at:.0}")).collect();
+        println!("{} slowest: {}", s.name, top.join(" "));
+    }
     let mut report = Report::default();
     let (mut frames, mut early, mut held, mut intervals) = (0, 0, 0, 0);
-    let mut latency = Vec::new();
+    let (mut latency, mut lag) = (Vec::new(), Vec::new());
     for (i, &(b0, b1)) in bursts.iter().enumerate() {
         let mine: Vec<_> = shown.iter().filter(|(_, c)| *c >= b0 && *c < b1).collect();
         let starting = mine.iter().filter(|(_, c)| *c < b0 + START).count();
@@ -313,9 +356,10 @@ fn simulate(s: &Scenario) -> Report {
             let gap = pair[1].0 - pair[0].0;
             report.gap = report.gap.max(of(gap));
             intervals += 1;
-            held += usize::from(gap > refresh * 3 / 2);
+            held += usize::from(gap > viewer * 3 / 2);
         }
         latency.extend(mine.iter().map(|(v, c)| of(*v - *c)));
+        lag.extend(mine.iter().filter(|(_, c)| *c < b0 + START).map(|(v, c)| of(*v - *c)));
     }
     let measured = f64::from(BURSTS - 1);
     report.fps = frames as f64 / (measured * MOTION.as_secs_f64());
@@ -323,6 +367,9 @@ fn simulate(s: &Scenario) -> Report {
     report.held = 100. * held as f64 / intervals.max(1) as f64;
     latency.sort_by(f64::total_cmp);
     report.latency = latency.get((latency.len() * 95).div_ceil(100).saturating_sub(1)).copied().unwrap_or(f64::MAX);
+    report.worst = latency.last().copied().unwrap_or(f64::MAX);
+    report.mean = latency.iter().sum::<f64>() / latency.len().max(1) as f64;
+    report.lag = lag.iter().sum::<f64>() / lag.len().max(1) as f64;
     report.changes = rates
         .windows(2)
         .filter(|w| w[0].1 != w[1].1 && bursts[1..].iter().any(|b| w[1].0 >= b.0 && w[1].0 < b.1))
@@ -333,29 +380,64 @@ fn simulate(s: &Scenario) -> Report {
 #[test]
 fn cadence_reference() {
     println!(
-        "{:<28} {:>7} {:>7} {:>7} {:>8} {:>7} {:>8} {:>7}",
-        "scenario", "fps", "start", "first", "gap ms", "held%", "p95 ms", "changes"
+        "{:<28} {:>7} {:>7} {:>7} {:>7} {:>8} {:>7} {:>8} {:>8} {:>8} {:>8} {:>7}",
+        "scenario",
+        "fps",
+        "low",
+        "start",
+        "first",
+        "gap ms",
+        "held%",
+        "start ms",
+        "mean ms",
+        "p95 ms",
+        "max ms",
+        "changes"
     );
     let mut missed = Vec::new();
     for s in &SCENARIOS {
-        let r = simulate(s);
+        let runs: Vec<Report> = (0..RUNS).map(|run| simulate(s, run)).collect();
+        let mean = |f: fn(&Report) -> f64| runs.iter().map(f).sum::<f64>() / runs.len() as f64;
+        let most = |f: fn(&Report) -> f64| runs.iter().map(f).fold(f64::MIN, f64::max);
+        let r = Report {
+            fps: mean(|r| r.fps),
+            low: runs.iter().map(|r| r.fps).fold(f64::MAX, f64::min),
+            start: mean(|r| r.start),
+            first: mean(|r| r.first),
+            gap: most(|r| r.gap),
+            held: mean(|r| r.held),
+            latency: mean(|r| r.latency),
+            worst: most(|r| r.worst),
+            mean: mean(|r| r.mean),
+            lag: mean(|r| r.lag),
+            changes: runs.iter().map(|r| r.changes).max().unwrap_or(0),
+        };
         let b = s.bar;
-        let ok = r.fps >= b.fps && r.start >= b.start && r.first >= b.first && r.gap <= b.gap && r.latency <= b.latency;
+        let ok = r.fps >= b.fps
+            && r.start >= b.start
+            && r.first >= b.first
+            && r.gap <= b.gap
+            && r.latency <= b.latency
+            && r.worst <= b.worst;
         println!(
-            "{:<28} {:>7.1} {:>7.1} {:>7.1} {:>8.1} {:>7.1} {:>8.1} {:>7} {}",
+            "{:<28} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>8.1} {:>7.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>7} {}",
             s.name,
             r.fps,
+            r.low,
             r.start,
             r.first,
             r.gap,
             r.held,
+            r.lag,
+            r.mean,
             r.latency,
+            r.worst,
             r.changes,
             if ok { "ok" } else { "BELOW BAR" }
         );
         println!(
-            "{:<28} {:>7.0} {:>7.0} {:>7.0} {:>8.1} {:>7} {:>8.0}",
-            "  bar", b.fps, b.start, b.first, b.gap, "", b.latency
+            "{:<28} {:>7.0} {:>7} {:>7.0} {:>7.0} {:>8.1} {:>7} {:>8} {:>8} {:>8.0} {:>8.0}",
+            "  bar", b.fps, "", b.start, b.first, b.gap, "", "", "", b.latency, b.worst
         );
         if !ok {
             missed.push(s.name);
