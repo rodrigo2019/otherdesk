@@ -6,6 +6,18 @@ under **This computer**.
 
 ---
 
+## Version 0.5.1 - December 20, 2026
+
+### A smoother start after a pause
+
+When you open an app after the remote screen has been still, the first moments of the animation are less likely to stutter.
+
+### More evenly spaced frames
+
+When you scroll or drag a window, Otherdesk avoids unnecessary gaps between frames, so motion looks steadier.
+
+---
+
 ## Version 0.5.0 - December 20, 2026
 
 ### Update both computers

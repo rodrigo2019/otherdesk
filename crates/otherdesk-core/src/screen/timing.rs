@@ -72,6 +72,13 @@ impl Pacer {
         self.next
     }
 
+    pub fn captured(&mut self, start: Instant, end: Instant, changed: bool, period: Duration) {
+        // Copying a new picture is work in the current slot, not a late
+        // start. A timeout or pointer-only wake still needs an anti-spin
+        // deadline after the wait. Output spacing is enforced separately.
+        self.advance(if changed { start } else { end }, period);
+    }
+
     pub fn advance(&mut self, now: Instant, period: Duration) {
         let late = now.saturating_duration_since(self.next);
         let residual = Duration::from_nanos((late.as_nanos() % period.as_nanos()) as u64);
@@ -258,8 +265,76 @@ mod tests {
         let mut pace = Pacer::new(start);
         let gap = Duration::from_secs(1) / 120;
         let now = start + Duration::from_micros(10);
-        pace.advance(now, gap);
+        pace.captured(start, now, false, gap);
         assert!(pace.deadline() > now && pace.deadline() <= now + gap);
+    }
+
+    #[test]
+    fn capture_work_within_the_slot_does_not_halve_the_requested_rate() {
+        let start = Instant::now();
+        let ms = Duration::from_millis(1);
+        for (fps, copy) in [(60, 8), (60, 9), (30, 20), (90, 6), (120, 5)] {
+            let gap = Duration::from_secs(1) / fps;
+            let mut pace = Pacer::new(start);
+            for i in 0..60 {
+                let due = start + gap * i;
+                let ready = due + copy * ms;
+                pace.captured(due, ready, true, gap);
+                assert_eq!(pace.deadline(), due + gap, "{fps} Hz with {copy} ms capture");
+            }
+        }
+    }
+
+    #[test]
+    fn slow_acquisition_expires_slots_without_bursting_or_polling_an_idle_source() {
+        let start = Instant::now();
+        let gap = Duration::from_secs(1) / 60;
+        let late = start + 2 * gap + gap * 3 / 4;
+        let mut pace = Pacer::new(start);
+        pace.captured(start, late, false, gap);
+        assert!(pace.deadline() >= late + gap / 2);
+
+        let mut pace = Pacer::new(start);
+        pace.captured(start, late, true, gap);
+        pace.sent(late, gap);
+        assert!(pace.deadline() <= late);
+        assert_eq!(pace.send_after, late + gap / 2);
+        pace.captured(late, late, true, gap);
+        assert_eq!(pace.deadline(), start + 4 * gap);
+    }
+
+    #[test]
+    fn slower_sources_do_not_accumulate_capture_debt_at_sixty_hz() {
+        let start = Instant::now();
+        let gap = Duration::from_secs(1) / 60;
+        let ms = Duration::from_millis(1);
+        // DXGI takes whole milliseconds. Exercise both a motion timeout
+        // and an idle acquisition that blocks until the picture arrives.
+        for hz in [24, 30] {
+            let source = Duration::from_secs(1) / hz;
+            for timeout in [16 * ms, 100 * ms] {
+                let mut pace = Pacer::new(start);
+                let mut free = start;
+                for i in 0..4 * hz {
+                    let ready = start + 9 * ms + source * i;
+                    loop {
+                        let enter = pace.deadline().max(free);
+                        let end = ready.max(enter).min(enter + timeout);
+                        pace.captured(enter, end, end >= ready, gap);
+                        assert!(pace.deadline() >= enter + gap / 2);
+                        if end < ready {
+                            assert!(pace.deadline() > end);
+                            continue;
+                        }
+                        assert!(end < ready + source, "missed a {hz} Hz picture");
+                        assert!(end >= pace.send_after, "outputs bunched up");
+                        pace.sent(end, gap);
+                        free = end + 3 * ms; // one credit, returned after decode
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
