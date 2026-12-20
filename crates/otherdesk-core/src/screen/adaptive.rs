@@ -5,13 +5,13 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::{Adaptive, MOST_IN_FLIGHT, REFINE};
+use crate::quality::STREAM_PAUSE as PAUSE;
 use otherdesk_proto::StreamLimit;
 
 const FPS: [u32; 8] = [120, 90, 60, 50, 40, 30, 24, 15];
 const MOTION: [u8; 5] = [18, 21, 24, 27, 30];
 const RAMP: [u8; 2] = [18, 10];
 const MS: Duration = Duration::from_millis(1);
-const PAUSE: Duration = Duration::from_millis(500);
 
 struct Packet {
     sent: Instant,

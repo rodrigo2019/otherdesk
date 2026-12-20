@@ -1,6 +1,7 @@
 //! Negotiate within both displays' limits, then measure the engines actually
 //! opened for this stream. No CPU/GPU model lists or synthetic benchmarks.
 use super::{Encoder, Request, Screens, Submission, VideoCodec, VideoFormat, VideoOptions, video_for};
+use crate::quality::STREAM_PAUSE;
 use otherdesk_proto::{
     Acceleration, Adaptive, Chroma, Engine, Fallback, FrameFeedback, FrameRate, StreamLimit, StreamProfile,
     StreamQuality, StreamTuning,
@@ -31,13 +32,22 @@ pub(super) struct Feedback {
     pub samples: u32,
 }
 
+struct Observation {
+    engine: Engine,
+    frame: Submission,
+    peer: Feedback,
+    acked: Instant,
+    resumed: bool,
+}
+
 /// One entry per credit, including non-video packets. Invalidating older
 /// generations keeps the FIFO positions of their outstanding replies.
 #[derive(Default)]
 pub(super) struct Credits {
-    outstanding: VecDeque<Option<(super::Submission, Engine)>>,
+    outstanding: VecDeque<Option<(Submission, Engine, Instant)>>,
     peer: Feedback,
-    ready: VecDeque<(Engine, super::Submission, Feedback)>,
+    last_motion_ack: Option<Instant>,
+    ready: VecDeque<Observation>,
 }
 
 impl Credits {
@@ -45,28 +55,46 @@ impl Credits {
         self.peer.last.is_some_and(|v| v.scroll_base && !v.failed)
     }
 
-    pub fn sent(&mut self, frame: super::Submission, engine: Option<Engine>) {
-        self.outstanding.push_back(engine.map(|e| (frame, e)));
+    pub fn sent(&mut self, at: Instant, frame: Submission, engine: Option<Engine>) {
+        self.outstanding.push_back(engine.map(|e| (frame, e, at)));
     }
 
     pub fn restart(&mut self) {
         self.outstanding.make_contiguous().fill(None);
         self.ready.clear();
         self.peer.last = None;
+        self.last_motion_ack = None;
     }
 
     pub fn ack(&mut self, decode: Duration, info: Option<FrameFeedback>) {
-        let Some(Some((frame, engine))) = self.outstanding.pop_front() else { return };
+        self.ack_at(Instant::now(), decode, info);
+    }
+
+    fn ack_at(&mut self, now: Instant, decode: Duration, info: Option<FrameFeedback>) {
+        let Some(Some((frame, engine, sent))) = self.outstanding.pop_front() else { return };
         self.peer.ack(decode, info);
         if frame.motion || self.peer.last.is_some_and(|f| f.failed) {
-            self.ready.push_back((engine, frame, self.peer));
+            // Carry the gap with its sample: observe may drain several ACKs
+            // at once. Neither a slow ACK nor encoder work is idle time.
+            let resumed = frame.motion
+                && self
+                    .last_motion_ack
+                    .replace(now)
+                    .is_some_and(|last| sent.saturating_duration_since(last).saturating_sub(frame.cost) > STREAM_PAUSE);
+            self.ready.push_back(Observation { engine, frame, peer: self.peer, acked: now, resumed });
         }
     }
 
     pub fn observe(&mut self, policy: &mut Policy, format: VideoFormat) -> Option<Fallback> {
-        while let Some((engine, frame, peer)) = self.ready.pop_front() {
+        while let Some(Observation { engine, frame, peer, acked, resumed }) = self.ready.pop_front() {
+            if resumed {
+                // Keep proven engine headroom, but don't join two short
+                // bursts into a sustained overload or a codec trial.
+                policy.slow = 0;
+                policy.trial = Trial::default();
+            }
             if frame.motion && peer.last.is_some_and(|v| v.format == format && !v.failed) {
-                policy.record(engine, frame, peer.decode, Instant::now());
+                policy.record(engine, frame, peer.decode, acked);
             }
             if let Some(why) = policy.observe(format, engine, frame.cost, &peer) {
                 return Some(why);
@@ -98,7 +126,6 @@ struct Trial {
 /// Keep a rolling window: Flow may already be pacing down and interrupting
 /// the run of consecutive slow samples used to compare formats.
 const WINDOW: usize = 12;
-const LOCAL_PAUSE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct LocalCosts {
@@ -110,7 +137,7 @@ struct LocalCosts {
 
 impl LocalCosts {
     fn record(&mut self, now: Instant, work: Duration, total: Duration) {
-        if self.last.replace(now).is_some_and(|last| now.duration_since(last) > LOCAL_PAUSE) {
+        if self.last.replace(now).is_some_and(|last| now.duration_since(last) > STREAM_PAUSE) {
             self.count = 0;
         }
         self.samples[self.count % WINDOW] = work;
@@ -588,7 +615,7 @@ impl Policy {
             return false;
         }
         if !matches!(limit, None | Some(StreamLimit::Encoder))
-            || self.local.last.is_none_or(|last| now.duration_since(last) > LOCAL_PAUSE)
+            || self.local.last.is_none_or(|last| now.duration_since(last) > STREAM_PAUSE)
         {
             self.local = LocalCosts::default();
             return false;
@@ -1407,7 +1434,7 @@ mod tests {
                     ..Default::default()
                 };
                 policy.published();
-                credits.sent(input, Some(enc.engine()));
+                credits.sent(Instant::now(), input, Some(enc.engine()));
                 credits.ack(rx * ms, Some(FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() }));
                 if let Some(why) = credits.observe(&mut policy, format)
                     && policy.retry(format, why)
@@ -1668,7 +1695,7 @@ mod tests {
             refs.submitted(input, false, true, None);
             refs.submitted(input, false, false, None);
             for _ in 0..2 {
-                credits.sent(refs.inputs.pop_front().unwrap(), Some(enc.engine()));
+                credits.sent(Instant::now(), refs.inputs.pop_front().unwrap(), Some(enc.engine()));
                 credits.ack(ms, Some(FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() }));
             }
             assert_eq!(credits.observe(&mut policy, format), None);
@@ -1753,6 +1780,71 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_breaks_slow_runs_even_when_both_bursts_are_observed_together() {
+        let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(180));
+        let mut credits = Credits::default();
+        let format = VideoFormat::default();
+        policy.opened = policy.options.iter().find(|v| v.format == format).copied();
+        let peer = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
+        let ms = Duration::from_millis(1);
+        let motion = Submission { motion: true, cost: ms, local: ms, ..Default::default() };
+        let mut sent = Instant::now();
+        for i in 0..19 {
+            let decode = if i < 12 { ms } else { 9 * ms };
+            credits.sent(sent, motion, Some(Engine::Hardware));
+            credits.ack_at(sent + decode, decode, Some(peer));
+            sent += 15 * ms;
+            if i != 18 {
+                assert_eq!(credits.observe(&mut policy, format), None);
+            }
+        }
+        assert_eq!(policy.effective(), 120);
+        for _ in 0..3 {
+            sent += 100 * ms;
+            credits.sent(sent, Submission::default(), Some(Engine::Hardware));
+            credits.ack_at(sent + ms, ms, None);
+        }
+        sent += 300 * ms; // >500 ms since motion, <500 ms since the final refinement
+        for i in 1..=8 {
+            credits.sent(sent, motion, Some(Engine::Hardware));
+            credits.ack_at(sent + 9 * ms, 9 * ms, None);
+            sent += 15 * ms;
+            if i < 8 {
+                assert_eq!(credits.observe(&mut policy, format), None);
+                assert_eq!(policy.effective(), 120);
+                assert_eq!(policy.local.count, i);
+            }
+        }
+        assert_eq!(credits.observe(&mut policy, format), Some(Fallback::Throughput));
+        assert_eq!(policy.effective(), 90);
+        assert_eq!(policy.trial.cost, 8 * 9 * ms);
+    }
+
+    #[test]
+    fn long_processing_is_not_idle_and_a_rejected_decoder_survives_a_pause() {
+        let format = VideoFormat::default();
+        let peer = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
+        let ms = Duration::from_millis(1);
+        for (encode, decode) in [(600 * ms, ms), (ms, 600 * ms)] {
+            let mut credits = Credits::default();
+            let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
+            let mut now = Instant::now();
+            for i in 1..=8 {
+                now += encode;
+                let motion = Submission { motion: true, cost: encode, ..Default::default() };
+                credits.sent(now, motion, Some(Engine::Hardware));
+                now += decode;
+                credits.ack_at(now, decode, Some(peer));
+                assert_eq!(credits.observe(&mut policy, format), (i == 8).then_some(Fallback::Throughput));
+            }
+            now += 2 * STREAM_PAUSE;
+            credits.sent(now, Submission::default(), Some(Engine::Hardware));
+            credits.ack_at(now + ms, ms, Some(FrameFeedback { failed: true, ..peer }));
+            assert_eq!(credits.observe(&mut policy, format), Some(Fallback::Decoder));
+        }
+    }
+
+    #[test]
     fn scroll_still_and_prior_generation_credits_do_not_train_the_codec() {
         let mut credits = Credits::default();
         let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
@@ -1764,20 +1856,20 @@ mod tests {
         refs.submitted(motion, false, true, None);
         let pending = refs.inputs.pop_front().unwrap();
         assert_eq!(pending, motion);
-        credits.sent(motion, Some(Engine::Hardware));
+        credits.sent(Instant::now(), motion, Some(Engine::Hardware));
         credits.restart();
-        credits.sent(pending, Some(Engine::Hardware));
-        credits.sent(motion, None);
+        credits.sent(Instant::now(), pending, Some(Engine::Hardware));
+        credits.sent(Instant::now(), motion, None);
         credits.ack(ms, Some(FrameFeedback { failed: true, ..peer }));
         credits.ack(3 * ms, Some(peer));
         credits.ack(99 * ms, None);
         for _ in 0..15 {
-            credits.sent(Default::default(), Some(Engine::Hardware));
+            credits.sent(Instant::now(), Default::default(), Some(Engine::Hardware));
             credits.ack(ms, None);
         }
         assert_eq!(credits.ready.len(), 1);
-        assert_eq!(credits.ready[0].1.cost, 4 * ms);
-        assert_eq!(credits.ready[0].2.decode, 3 * ms);
+        assert_eq!(credits.ready[0].frame.cost, 4 * ms);
+        assert_eq!(credits.ready[0].peer.decode, 3 * ms);
         assert!(!credits.can_scroll(), "a GPU decoder never advertised a CPU reference");
         assert_eq!(credits.observe(&mut policy, format), None);
         assert_eq!(policy.effective(), 60);
