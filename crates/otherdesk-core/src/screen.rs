@@ -190,7 +190,7 @@ impl FromWatcher {
     }
 
     fn sent(&self, start: Instant, bytes: usize, frame: Submission, engine: Option<Engine>) {
-        self.credits().sent(frame, engine);
+        self.credits().sent(start, frame, engine);
         self.flow().sent(start, bytes, frame.motion, frame.cost);
     }
 
@@ -609,15 +609,14 @@ fn stream(
         };
         let start = Instant::now();
         let changed = if dirty && capture.size().is_some() { false } else { capture.next(timeout)? };
+        let end = Instant::now();
+        pace.captured(start, end, changed, gap);
         if changed {
-            times.capture.add(start.elapsed());
+            times.capture.add(end - start);
             if let Some(interval) = capture.frame_interval() {
                 times.source.add(interval);
             }
         }
-        // Even a pointer-only wake consumes this slot; the next deadline
-        // provides the anti-spin bound without another acquisition timeout.
-        pace.advance(Instant::now(), gap);
         // The monitor moves or changes size with its display mode: input
         // follows it.
         *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
@@ -1345,7 +1344,7 @@ fn watch(
                 meter.remote = Some(report);
             }
             ScreenUpdate::Video { .. } | ScreenUpdate::Scroll(_) => {
-                meter.received_picture();
+                meter.received_picture(arrived);
                 meter.queue.add(arrived.elapsed());
                 let mut feedback = None;
                 let decoded = match update {
