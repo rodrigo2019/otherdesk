@@ -6,6 +6,22 @@ under **This computer**.
 
 ---
 
+## Version 0.5.2 - December 20, 2026
+
+### Motion starts at full speed
+
+When you start scrolling or dragging after the remote screen has been still, on a fast local network, the first frames arrive sooner and without the short hitch that came right after them. With **Smooth** or **Gaming**, or **120** as the **Frame rate limit (fps)** under **Advanced**, motion now starts at the fastest rate your computers can keep up with instead of climbing from 60 fps.
+
+### No more stall every few seconds
+
+During long scrolls or drags, video no longer stops for a tenth of a second from time to time.
+
+### The fast encoder is used more reliably
+
+Computers with a hardware video encoder no longer sometimes stream with the slower software one, which could keep the picture at 40 to 60 fps for minutes.
+
+---
+
 ## Version 0.5.1 - December 20, 2026
 
 ### A smoother start after a pause

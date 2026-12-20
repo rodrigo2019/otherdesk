@@ -105,6 +105,21 @@ pub(super) fn rank(fps: u32, candidates: impl Iterator<Item = Choice>) -> Vec<Ch
         }
     }
     choices.sort_by_key(|c| c.metrics.cost(fps));
+    // The probe can't tell hardware from software. Its flat picture flatters
+    // software, which pays for detail: on a screen of text it is several
+    // times slower, where hardware costs the same. And a quarter of a
+    // second is too short for the clocks of a GPU at rest, or of a hot
+    // computer, to come up: hardware that encodes a picture in 7 ms once
+    // streaming can take 70 to 115 ms here. So hardware that works comes
+    // first; the stream compares them on real pictures and tries software
+    // if hardware can't keep up.
+    if let Some(i) = choices.iter().position(|c| c.backend != Backend::Software)
+        && let Some(sw) = choices.iter().position(|c| c.backend == Backend::Software)
+        && sw < i
+    {
+        let hardware = choices.remove(i);
+        choices.insert(sw, hardware);
+    }
     choices
 }
 
@@ -222,7 +237,9 @@ mod tests {
         let single = measured(Backend::Software, &[12], 0);
         let sampled = measured(Backend::Software, &[12, 13], 0);
         assert_eq!(rank(60, [slow, single].into_iter())[0].backend, Backend::Texture);
-        assert_eq!(rank(60, [slow, sampled].into_iter())[0].backend, Backend::Software);
+        // Measured software is the reference if hardware can't be reopened.
+        let ranked = rank(60, [slow, sampled].into_iter());
+        assert_eq!(ranked.iter().map(|c| c.backend).collect::<Vec<_>>(), [Backend::Texture, Backend::Software]);
     }
 
     #[test]
@@ -232,8 +249,15 @@ mod tests {
             measured(Backend::HardwareMemory, &[2, 1, 15, 1], 0),
             measured(Backend::Software, &[6, 7, 6, 7], 0),
         ];
-        assert_eq!(rank(120, candidates.into_iter())[0].backend, Backend::Software);
         assert_eq!(rank(60, candidates.into_iter())[0].backend, Backend::HardwareMemory);
+        // Even where software probes faster: it does on a flat picture.
+        assert_ne!(rank(120, candidates.into_iter())[0].backend, Backend::Software);
+        // Hardware with its clocks down still comes first.
+        let cold = [measured(Backend::HardwareMemory, &[84, 70, 115, 99], 1), candidates[2]];
+        assert_eq!(rank(120, cold.into_iter())[0].backend, Backend::HardwareMemory);
+        // Not hardware that holds pictures back.
+        let stuck = [measured(Backend::HardwareMemory, &[8, 9, 8, 9], MAX_SKEW + 1), candidates[2]];
+        assert_eq!(rank(120, stuck.into_iter())[0].backend, Backend::Software);
     }
 
     #[test]

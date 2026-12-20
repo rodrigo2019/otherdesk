@@ -666,6 +666,12 @@ fn adopt(
                         let Ok(host) = TcpStream::connect((Ipv4Addr::LOCALHOST, handlers.screen_port)) else {
                             return;
                         };
+                        // The watcher's replies (each picture's ACK, input)
+                        // are small: held back for more, they stall the
+                        // pictures most as motion starts.
+                        if host.set_nodelay(true).is_err() {
+                            return;
+                        }
                         join(host, send, recv).await;
                     }
                     _ => {}
