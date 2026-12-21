@@ -3,9 +3,11 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use otherdesk_platform::PlatformError;
 use otherdesk_platform::http::{self, Timeouts};
+use otherdesk_platform::service;
 use sha2::{Digest, Sha256};
 
 use crate::Error;
@@ -86,22 +88,49 @@ pub fn setup_arguments(log: &Path) -> String {
 
 /// Starts `setup` if it still hashes to `sha256`: it sat in a folder the
 /// person can write to. It's held open, so it can't change, until it has
-/// started; Windows asks the person to let it make changes.
+/// started; Windows asks the person to let it make changes, and this
+/// returns once they answered.
 pub fn start_setup(setup: &Path, sha256: &str) -> Result<(), Error> {
-    let file = held_if_unchanged(setup, sha256)?;
+    let held = held_if_unchanged(setup, sha256)?;
     let log = setup.with_extension("log");
-    let started = otherdesk_platform::service::start(setup, &setup_arguments(&log));
-    drop(file);
-    started.map_err(|e| match e {
+    let _ = fs::remove_file(&log);
+    let started = service::start(&held, &setup_arguments(&log)).map_err(|e| match e {
         PlatformError::Os(m) if m == "not allowed" => Error::NotAllowed,
         e => Error::Start(e.to_string()),
-    })
+    })?;
+    until_allowed(|most| started.wait(most), || log.exists())
+}
+
+/// How long a setup that began is watched, in case it gives up at once.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+/// Waits until setup may make changes. It starts without that right, asks
+/// Windows to be started again with it, and ends if the person says no; its
+/// log (`began`) appears once it goes ahead. `ended` waits a while for its
+/// exit code.
+fn until_allowed(mut ended: impl FnMut(Duration) -> Option<u32>, began: impl Fn() -> bool) -> Result<(), Error> {
+    let (code, began) = loop {
+        if began() {
+            break (ended(SETTLE), true);
+        }
+        if let Some(code) = ended(Duration::from_millis(250)) {
+            break (Some(code), began());
+        }
+    };
+    match code {
+        None | Some(0) => Ok(()),
+        Some(code) if began => Err(Error::Start(format!("setup ended with code {code}"))),
+        Some(_) => Err(Error::NotAllowed),
+    }
 }
 
 /// `setup`, opened so nobody can change it while it is held, once it is
 /// known to still hash to `sha256`: it sat in a folder others can write to.
 pub(crate) fn held_if_unchanged(setup: &Path, sha256: &str) -> Result<File, Error> {
-    let mut file = open_shared_for_reading(setup)?;
+    let mut file = open_shared_for_reading(setup).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Error::Gone,
+        _ => Error::Io(e),
+    })?;
     let mut digest = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -196,7 +225,25 @@ mod tests {
         assert!(file_matches(&path, abc));
         assert!(!file_matches(&path, &"0".repeat(64)));
         assert!(!file_matches(&dir.path().join("missing"), abc));
-        start_setup(&path, &"0".repeat(64)).expect_err("a changed setup isn't started");
+        assert!(matches!(start_setup(&path, &"0".repeat(64)), Err(Error::Mismatch(_))));
+        assert!(matches!(start_setup(&dir.path().join("missing"), abc), Err(Error::Gone)));
+    }
+
+    #[test]
+    fn the_app_stays_open_unless_setup_goes_ahead() {
+        // Asked, and allowed: its log appears while it runs.
+        let asked = std::cell::Cell::new(0);
+        let wait = |_| {
+            asked.set(asked.get() + 1);
+            None
+        };
+        until_allowed(wait, || asked.get() > 3).unwrap();
+        // The person said no.
+        assert!(matches!(until_allowed(|_| Some(2), || false), Err(Error::NotAllowed)));
+        // It began, and gave up.
+        assert!(matches!(until_allowed(|_| Some(1), || true), Err(Error::Start(_))));
+        // It was done before anyone looked.
+        until_allowed(|_| Some(0), || true).unwrap();
     }
 
     #[test]
