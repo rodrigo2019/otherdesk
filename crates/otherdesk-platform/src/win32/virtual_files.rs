@@ -9,7 +9,10 @@
 //!
 //! OLE needs a single-threaded apartment with a message loop for as long as
 //! the object is on the clipboard: [`OleThread`] is that thread, and Explorer's
-//! calls into our objects arrive on it.
+//! calls into the data object arrive on it. It must never be kept waiting:
+//! Windows asks it something each time anyone copies. So the streams, which
+//! wait for the other computer, live in the multithreaded apartment instead
+//! (see [`Streams`]), where each call gets a thread of its own.
 
 #![allow(unsafe_code)]
 
@@ -19,15 +22,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
-    DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_NOTIMPL, FILETIME, HGLOBAL, LPARAM,
+    DV_E_DVASPECT, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_NOTIMPL, E_UNEXPECTED, FILETIME, HGLOBAL, LPARAM,
     OLE_E_ADVISENOTSUPPORTED, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_READFAULT, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
-    CoTaskMemAlloc, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
-    IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATFLAG_NONAME,
-    STATSTG, STGC, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END,
-    STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemAlloc, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink,
+    IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl,
+    LOCKTYPE, STATFLAG, STATFLAG_NONAME, STATSTG, STGC, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK,
+    STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
@@ -40,10 +43,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, TranslateMessage, WM_APP,
 };
-use windows::core::{BOOL, HRESULT, Ref, implement};
+use windows::core::{AgileReference, BOOL, HRESULT, Interface, Ref, implement};
 
+use super::change_count;
 use crate::Result;
-use crate::clipboard::{FileSource, VirtualFile, os_error};
+use crate::clipboard::{FileSource, FilesPut, VirtualFile, os_error};
 
 /// With `OTHERDESK_TRACE` set, logs what Explorer asks of the files we put
 /// on the clipboard: to stderr when it is `1`, otherwise appended to the
@@ -68,12 +72,6 @@ pub(crate) fn trace_line(line: String) {
     }
 }
 
-/// A problem pasting: always on stderr, and in the trace.
-fn complain(what: String) {
-    eprintln!("otherdesk: {what}");
-    trace!("{what}");
-}
-
 /// Longest name Explorer takes in a file descriptor, in UTF-16 units,
 /// including the terminating zero.
 const MAX_NAME: usize = 260;
@@ -81,7 +79,9 @@ const MAX_NAME: usize = 260;
 struct Put {
     files: Vec<VirtualFile>,
     source: Arc<dyn FileSource>,
-    done: mpsc::Sender<Result<()>>,
+    /// The clipboard's change count when this was asked for.
+    count: u64,
+    done: mpsc::Sender<Result<u64>>,
 }
 
 /// The thread that owns what we put on the clipboard.
@@ -108,16 +108,46 @@ impl OleThread {
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                     GetCurrentThreadId()
                 };
+                let streams = match Streams::start() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = started.send(Err(e));
+                        return;
+                    }
+                };
                 let _ = started.send(Ok(id));
                 let formats = Formats::register();
+                // What we put on the clipboard last.
+                let mut ours: Option<IDataObject> = None;
                 let mut msg = MSG::default();
                 // SAFETY: the standard message loop; OLE's hidden clipboard
                 // window lives on this thread and needs it.
                 while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
                     if msg.message == WM_APP {
+                        // Only the newest matters.
+                        let mut newest: Option<Put> = None;
                         while let Ok(put) = inbox.try_recv() {
-                            let _ = put.done.send(set_clipboard(formats, put.files, put.source));
+                            if let Some(older) = newest.replace(put) {
+                                let _ = older.done.send(Ok(older.count));
+                            }
                         }
+                        let Some(put) = newest else { continue };
+                        let current = ours.as_ref().is_some_and(on_clipboard);
+                        if outdated(put.count, change_count(), current) {
+                            trace!("something else was copied before these files got on the clipboard");
+                            ours = None;
+                            let _ = put.done.send(Ok(put.count));
+                            continue;
+                        }
+                        let object = data_object(formats, put.files, put.source, streams.clone());
+                        // SAFETY: hands a valid COM object to OLE, on this STA thread.
+                        let set = unsafe { OleSetClipboard(&object) }
+                            .map(|()| change_count())
+                            .map_err(|e| os_error("putting files on the clipboard", e));
+                        if set.is_ok() {
+                            ours = Some(object);
+                        }
+                        let _ = put.done.send(set);
                         continue;
                     }
                     unsafe {
@@ -131,18 +161,73 @@ impl OleThread {
         Ok(OleThread { thread_id, commands })
     }
 
-    pub fn put_on_clipboard(&self, files: Vec<VirtualFile>, source: Arc<dyn FileSource>) -> Result<()> {
-        let (done, result) = mpsc::channel();
-        let gone = || os_error("putting files on the clipboard", "the clipboard thread stopped");
-        self.commands.send(Put { files, source, done }).map_err(|_| gone())?;
+    pub fn put_on_clipboard(&self, files: Vec<VirtualFile>, source: Arc<dyn FileSource>) -> Result<FilesPut> {
+        let (done, outcome) = mpsc::channel();
+        self.commands
+            .send(Put { files, source, count: change_count(), done })
+            .map_err(|_| os_error("putting files on the clipboard", "the clipboard thread stopped"))?;
         // SAFETY: wakes the thread's message loop; no pointers are passed.
         unsafe { PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0)) }
             .map_err(|e| os_error("putting files on the clipboard", e))?;
-        result.recv().map_err(|_| gone())?
+        Ok(FilesPut::later(outcome))
     }
 }
 
-fn set_clipboard(formats: Formats, files: Vec<VirtualFile>, source: Arc<dyn FileSource>) -> Result<()> {
+/// Whether `object`, put on the clipboard by this thread, is still there.
+fn on_clipboard(object: &IDataObject) -> bool {
+    // The `windows` crate's own takes the answer "no" for a success.
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn OleIsCurrentClipboard(object: *mut core::ffi::c_void) -> HRESULT;
+    }
+    // SAFETY: only compares the pointer with what it has.
+    unsafe { OleIsCurrentClipboard(object.as_raw()) == S_OK }
+}
+
+/// Whether files that were to be put on the clipboard at change count
+/// `asked` came too late, now that it is at `now`: something newer is on
+/// it. Not when that is what we put there ourselves (`ours`).
+fn outdated(asked: u64, now: u64, ours: bool) -> bool {
+    asked != now && !ours
+}
+
+/// Makes the streams files are read from, in the multithreaded apartment.
+#[derive(Clone)]
+struct Streams(mpsc::Sender<(Stream, mpsc::Sender<windows::core::Result<AgileReference<IStream>>>)>);
+
+impl Streams {
+    /// Starts the thread that makes them. It stays, for as long as anyone
+    /// may ask: the apartment ends with its last thread.
+    fn start() -> Result<Self> {
+        let (commands, inbox) = mpsc::channel::<(Stream, mpsc::Sender<_>)>();
+        std::thread::Builder::new()
+            .name("otherdesk-paste".into())
+            .spawn(move || {
+                // SAFETY: a new thread, that doesn't use COM otherwise.
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                while let Ok((stream, made)) = inbox.recv() {
+                    let _ = made.send(AgileReference::new(&IStream::from(stream)));
+                }
+            })
+            .map_err(|e| os_error("starting the paste thread", e))?;
+        Ok(Streams(commands))
+    }
+
+    /// `stream` for a caller in this thread's apartment to pass on. Calls to
+    /// it don't come through here.
+    fn make(&self, stream: Stream) -> windows::core::Result<IStream> {
+        let (made, result) = mpsc::channel();
+        self.0.send((stream, made)).map_err(|_| E_UNEXPECTED)?;
+        result.recv().map_err(|_| E_UNEXPECTED)??.resolve()
+    }
+}
+
+fn data_object(
+    formats: Formats,
+    files: Vec<VirtualFile>,
+    source: Arc<dyn FileSource>,
+    streams: Streams,
+) -> IDataObject {
     // Leave out paths Explorer can't create (empty ones, or longer than a
     // descriptor holds), keeping track of which descriptor is which file.
     let shown: Vec<usize> = (0..files.len())
@@ -152,9 +237,7 @@ fn set_clipboard(formats: Formats, files: Vec<VirtualFile>, source: Arc<dyn File
         eprintln!("otherdesk: {} paths are too long to paste and were left out", files.len() - shown.len());
     }
     trace!("putting {} files and folders on the clipboard", shown.len());
-    let object: IDataObject = DataObject { files, shown, source, formats }.into();
-    // SAFETY: hands a valid COM object to OLE, on this STA thread.
-    unsafe { OleSetClipboard(&object) }.map_err(|e| os_error("putting files on the clipboard", e))
+    DataObject { files, shown, source, formats, streams }.into()
 }
 
 fn name_utf16(path: &str) -> Vec<u16> {
@@ -201,13 +284,15 @@ impl Formats {
     }
 }
 
-#[implement(IDataObject)]
+// Not agile, like the thread it belongs to.
+#[implement(IDataObject, Agile = false)]
 struct DataObject {
     files: Vec<VirtualFile>,
     /// `files` index of each descriptor.
     shown: Vec<usize>,
     source: Arc<dyn FileSource>,
     formats: Formats,
+    streams: Streams,
 }
 
 impl DataObject {
@@ -307,15 +392,14 @@ impl IDataObject_Impl for DataObject_Impl {
             Want::DropEffect => hglobal(&DROPEFFECT_COPY.0.to_ne_bytes()),
             Want::Contents(i) => {
                 let file = &self.files[i];
-                let stream: IStream = Stream {
+                let stream = self.streams.make(Stream {
                     name: file.path.rsplit('/').next().unwrap_or(&file.path).to_owned(),
                     size: file.size,
                     modified: file.modified,
                     index: i,
                     source: self.source.clone(),
-                    state: Mutex::new(StreamState { pos: 0, open: None }),
-                }
-                .into();
+                    state: Mutex::new(StreamState { pos: 0, open: None, whole: false }),
+                })?;
                 Ok(STGMEDIUM {
                     tymed: TYMED_ISTREAM.0 as u32,
                     u: STGMEDIUM_0 { pstm: ManuallyDrop::new(Some(stream)) },
@@ -389,8 +473,9 @@ impl IDataObject_Impl for DataObject_Impl {
     }
 }
 
-/// One file's contents, read from the [`FileSource`] as Explorer asks.
-#[implement(IStream)]
+/// One file's contents, read from the [`FileSource`] as Explorer asks. Not
+/// agile: whoever gets it from another apartment calls it in this one.
+#[implement(IStream, Agile = false)]
 struct Stream {
     name: String,
     size: u64,
@@ -405,49 +490,71 @@ struct StreamState {
     pos: u64,
     /// The open source and how far it has read.
     open: Option<(u64, Box<dyn Read + Send>)>,
+    /// The file was seen to end where it should.
+    whole: bool,
 }
 
 impl Stream {
     /// Fills `buf` from the current position; fewer bytes only at the end
-    /// of the file, or after an error that leaves part of `buf` filled.
+    /// of the file. When that can't be, nothing was read: programs take
+    /// fewer bytes for the end of the file, and would keep half of it as if
+    /// it were whole.
     fn read_into(&self, buf: &mut [u8]) -> std::result::Result<usize, HRESULT> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let start = st.pos;
+        self.fill(&mut st, buf).map_err(|why| {
+            // Without the names: this may end up in a log.
+            eprintln!("otherdesk: could not paste a file from another computer: {}", why.kind());
+            trace!("could not paste {}: {why}", self.name);
+            st.pos = start;
+            st.open = None;
+            STG_E_READFAULT
+        })
+    }
+
+    fn fill(&self, st: &mut StreamState, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut filled = 0;
         while filled < buf.len() && st.pos < self.size {
-            let pos = st.pos;
-            // Open (again) where we are: the first read, or after a seek.
-            if st.open.as_ref().map(|(at, _)| *at) != Some(pos) {
-                st.open = None;
-                match self.source.open(self.index, pos) {
-                    Ok(reader) => st.open = Some((pos, reader)),
-                    Err(e) => {
-                        complain(format!("could not fetch {}: {e}", self.name));
-                        return if filled > 0 { Ok(filled) } else { Err(STG_E_READFAULT) };
-                    }
-                }
+            let want = (buf.len() - filled).min(usize::try_from(self.size - st.pos).unwrap_or(usize::MAX));
+            let n = self.read_some(st, &mut buf[filled..filled + want])?;
+            if n == 0 {
+                let why = "it is shorter than when it was copied";
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, why));
             }
-            let want = (buf.len() - filled).min(usize::try_from(self.size - pos).unwrap_or(usize::MAX));
-            let (at, reader) = st.open.as_mut().expect("opened above");
-            match reader.read(&mut buf[filled..filled + want]) {
-                Ok(0) => {
-                    complain(format!("{} ended early", self.name));
-                    st.open = None;
-                    return if filled > 0 { Ok(filled) } else { Err(STG_E_READFAULT) };
-                }
+            filled += n;
+        }
+        // It has grown since it was copied if there is more: what we have is
+        // then only the start of it.
+        if st.pos == self.size && !st.whole && !buf.is_empty() {
+            if self.read_some(st, &mut [0])? > 0 {
+                let why = "it is longer than when it was copied";
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+            }
+            st.whole = true;
+            st.open = None;
+        }
+        Ok(filled)
+    }
+
+    /// Reads from the current position on, opening the source there for the
+    /// first read, or after a seek.
+    fn read_some(&self, st: &mut StreamState, buf: &mut [u8]) -> std::io::Result<usize> {
+        if st.open.as_ref().map(|(at, _)| *at) != Some(st.pos) {
+            st.open = None;
+            st.open = Some((st.pos, self.source.open(self.index, st.pos)?));
+        }
+        let (at, reader) = st.open.as_mut().expect("opened above");
+        loop {
+            match reader.read(buf) {
                 Ok(n) => {
                     *at += n as u64;
                     st.pos += n as u64;
-                    filled += n;
+                    return Ok(n);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    complain(format!("lost {} while pasting it: {e}", self.name));
-                    st.open = None;
-                    return if filled > 0 { Ok(filled) } else { Err(STG_E_READFAULT) };
-                }
+                Err(e) => return Err(e),
             }
         }
-        Ok(filled)
     }
 }
 
@@ -576,5 +683,125 @@ impl IStream_Impl for Stream_Impl {
 
     fn Clone(&self) -> windows::core::Result<IStream> {
         Err(E_NOTIMPL.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
+
+    use super::*;
+
+    /// A file as it is now, whatever it was when it was copied.
+    struct Now(&'static [u8]);
+
+    impl FileSource for Now {
+        fn open(&self, _index: usize, offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
+            Ok(Box::new(Cursor::new(&self.0[offset as usize..])))
+        }
+    }
+
+    fn stream(size: u64, source: Arc<dyn FileSource>) -> Stream {
+        let state = Mutex::new(StreamState { pos: 0, open: None, whole: false });
+        Stream { name: "a.txt".into(), size, modified: None, index: 0, source, state }
+    }
+
+    #[test]
+    fn a_file_that_changed_size_is_not_pasted() {
+        let mut buf = [0u8; 100];
+        let same = stream(5, Arc::new(Now(b"hello")));
+        assert_eq!(same.read_into(&mut buf[..3]), Ok(3));
+        assert_eq!(same.read_into(&mut buf[3..]), Ok(2));
+        assert_eq!((&buf[..5], same.read_into(&mut [0; 9])), (&b"hello"[..], Ok(0)));
+
+        for (size, now) in [(5, &b"hello, longer"[..]), (5, b"hel"), (0, b"no longer empty")] {
+            let changed = stream(size, Arc::new(Now(now)));
+            assert_eq!(changed.read_into(&mut buf), Err(STG_E_READFAULT), "{size} bytes, now {}", now.len());
+            // And still not when asked again, or in small pieces.
+            assert_eq!(changed.read_into(&mut buf), Err(STG_E_READFAULT));
+            let changed = stream(size, Arc::new(Now(now)));
+            let mut left = 100;
+            while left > 0 && changed.read_into(&mut buf[..1]).is_ok() {
+                left -= 1;
+            }
+            assert!(left > 0, "read to an end that isn't one");
+        }
+        assert_eq!(stream(0, Arc::new(Now(b""))).read_into(&mut buf), Ok(0));
+    }
+
+    #[test]
+    fn a_newer_copy_is_not_replaced_by_late_files() {
+        assert!(!outdated(7, 7, false), "nothing happened meanwhile");
+        assert!(outdated(7, 9, false), "something else was copied");
+        assert!(!outdated(7, 9, true), "only files of ours got there first");
+    }
+
+    /// A file whose contents don't come until the test lets them.
+    struct Stalled {
+        asked: mpsc::Sender<()>,
+        go: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl FileSource for Stalled {
+        fn open(&self, _index: usize, offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
+            let _ = self.asked.send(());
+            let _ = self.go.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            Ok(Box::new(Cursor::new(&b"late"[offset as usize..])))
+        }
+    }
+
+    /// As between Explorer and us, but in this process and without the
+    /// clipboard: a paste that waits for the other computer doesn't keep the
+    /// OLE thread, which everyone who copies or pastes needs.
+    #[test]
+    fn a_stalled_paste_leaves_the_ole_thread_free() {
+        let (asked, was_asked) = mpsc::channel();
+        let (go, gone) = mpsc::channel();
+        let (ready, object) = mpsc::channel();
+        let ole = std::thread::spawn(move || {
+            let file = VirtualFile { path: "a.txt".into(), dir: false, size: 4, modified: None };
+            let source = Arc::new(Stalled { asked, go: Mutex::new(gone) });
+            unsafe {
+                OleInitialize(None).unwrap();
+                let data = data_object(Formats::register(), vec![file], source, Streams::start().unwrap());
+                // As to another process: calls come back to this thread.
+                ready.send((AgileReference::new(&data).unwrap(), GetCurrentThreadId())).unwrap();
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+        let (object, ole_id) = object.recv().unwrap();
+        let data = object.resolve().unwrap();
+        let formats = Formats::register();
+        let contents = FORMATETC { lindex: 0, ..formats.list()[1] };
+        let medium = unsafe { data.GetData(&contents) }.unwrap();
+        let file = AgileReference::new(unsafe { medium.u.pstm.as_ref() }.unwrap()).unwrap();
+        let paste = std::thread::spawn(move || {
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+            let (mut buf, mut n) = ([0u8; 10], 0);
+            let hr = unsafe { file.resolve().unwrap().Read(buf.as_mut_ptr().cast(), 10, Some(&mut n)) };
+            (hr, buf[..n as usize].to_vec())
+        });
+        was_asked.recv_timeout(Duration::from_secs(10)).expect("the paste to start");
+
+        let (answered, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+            let list = unsafe { object.resolve().unwrap().QueryGetData(&formats.list()[0]) };
+            let _ = answered.send(list);
+        });
+        let list = answer.recv_timeout(Duration::from_secs(10));
+        // One for the start of the file, one more in case it is opened again.
+        let _ = (go.send(()), go.send(()));
+        assert_eq!(list.expect("the OLE thread to answer during a paste"), S_OK);
+        assert_eq!(paste.join().unwrap(), (S_OK, b"late".to_vec()));
+        unsafe { PostThreadMessageW(ole_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+        ole.join().unwrap();
     }
 }
