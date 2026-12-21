@@ -34,6 +34,8 @@ pub(crate) struct PairedStore {
     path: PathBuf,
     /// Keyed by the device ID in hex.
     computers: BTreeMap<String, PairedComputer>,
+    /// What is kept here isn't what the file says: saving it failed.
+    unsaved: bool,
 }
 
 impl PairedStore {
@@ -44,7 +46,7 @@ impl PairedStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e.into()),
         };
-        Ok(PairedStore { path, computers })
+        Ok(PairedStore { path, computers, unsaved: false })
     }
 
     pub fn get(&self, id: &DeviceId) -> Option<&PairedComputer> {
@@ -106,6 +108,8 @@ impl PairedStore {
         self.save()
     }
 
+    /// Forgets a paired computer. It is forgotten here even when that can't
+    /// be saved.
     pub fn remove(&mut self, id: &DeviceId) -> Result<()> {
         if self.computers.remove(&id.to_hex()).is_some() {
             self.save()?;
@@ -113,7 +117,18 @@ impl PairedStore {
         Ok(())
     }
 
-    fn save(&self) -> Result<()> {
+    /// Whether all of it is saved, after trying again what wasn't.
+    pub fn save_again(&mut self) -> bool {
+        !self.unsaved || self.save().is_ok()
+    }
+
+    fn save(&mut self) -> Result<()> {
+        let saved = self.write();
+        self.unsaved = saved.is_err();
+        saved
+    }
+
+    fn write(&self) -> Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -122,5 +137,31 @@ impl PairedStore {
         std::fs::write(&tmp, serde_json::to_vec_pretty(&self.computers)?)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_could_not_be_saved_is_saved_later() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = PairedStore::load(home.path()).unwrap();
+        let id = DeviceId([7; 32]);
+        store.insert(id, "desk".into()).unwrap();
+        assert!(store.save_again());
+
+        // A folder where the file is written first: saving fails.
+        let blocked = home.path().join("paired.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(store.remove(&id).is_err());
+        assert!(!store.contains(&id), "forgotten all the same");
+        assert!(!store.save_again());
+        assert!(PairedStore::load(home.path()).unwrap().contains(&id));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(store.save_again());
+        assert!(!PairedStore::load(home.path()).unwrap().contains(&id));
     }
 }
