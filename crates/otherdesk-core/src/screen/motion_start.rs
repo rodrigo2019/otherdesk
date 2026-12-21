@@ -668,11 +668,20 @@ fn motion_start() {
         Ok("window") => vec![true],
         _ => vec![false, true],
     };
+    // MOTION_START_RATE=fixed (120 chosen by number) or auto (the Smooth
+    // profile, which adapts); both by default. Only the fixed rate has bars.
+    let rates: Vec<bool> = match std::env::var("MOTION_START_RATE").as_deref() {
+        Ok("fixed") => vec![true],
+        Ok("auto") => vec![false],
+        _ => vec![true, false],
+    };
     let mut missed = Vec::new();
     for (name, synthetic, bar) in codecs {
         for window in contents.iter().copied() {
-            for adaptive in modes.iter().copied() {
-                println!("== {name}, {}", if window { "a window dragged" } else { "a page scrolled" });
+            for (adaptive, fixed) in modes.iter().flat_map(|&m| rates.iter().map(move |&f| (m, f))) {
+                let bar = bar.filter(|_| fixed);
+                let rate = if fixed { "Smooth, fixed 120" } else { "Smooth, auto" };
+                println!("== {name}, {}, {rate}", if window { "a window dragged" } else { "a page scrolled" });
                 // Still until the clock is set below.
                 let script = Arc::new(Script {
                     start: Mutex::new(Instant::now() + Duration::from_secs(3600)),
@@ -712,11 +721,10 @@ fn motion_start() {
                 let b = node(hb.path().to_owned(), "host");
                 let mut settings = a.settings();
                 settings.stream.sound = false;
-                // As someone after 120 fps sets it: the Smooth profile, or 120
-                // asked of the default one.
-                if std::env::var_os("MOTION_START_SMOOTH").is_some() {
-                    settings.stream.set_profile(otherdesk_proto::StreamProfile::Smooth);
-                } else {
+                // Smooth either way (one video stream, 120 fps): Auto adapts,
+                // 120 chosen by number is fixed.
+                settings.stream.set_profile(otherdesk_proto::StreamProfile::Smooth);
+                if fixed {
                     settings.stream.fps = otherdesk_proto::FrameRate::Fps120;
                 }
                 settings.stream.adaptive = adaptive;
@@ -770,7 +778,7 @@ fn motion_start() {
                 if let Some(bar) = bar {
                     println!("  median   {:>7.1} {:>7.1} {:>8.1} {:>34.1}", got[0], got[1], got[2], got[3]);
                     if got[0] < bar[0] || got[1] < bar[1] || got[2] > bar[2] || got[3] > bar[3] {
-                        missed.push(format!("{name}, {adaptive:?}, window {window}: {got:?} against {bar:?}"));
+                        missed.push(format!("{name}, {adaptive:?}, {rate}, window {window}: {got:?} against {bar:?}"));
                     }
                 }
             }

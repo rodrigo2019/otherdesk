@@ -213,8 +213,6 @@ impl RoundTrips {
 /// How often the watcher pings on a screen stream, and how long it
 /// counts what arrives before saying how much that was.
 pub(crate) const STREAM_MEASURE_EVERY: Duration = Duration::from_secs(1);
-/// A break in motion ends a run of pressure samples, not the stream.
-pub(crate) const STREAM_PAUSE: Duration = Duration::from_millis(500);
 
 /// Bound memory even if a window overruns or a device reports thousands
 /// of events per second. Sort only once per window and reuse the capacity.
@@ -251,7 +249,6 @@ struct Presentations {
     shown: u32,
     skipped: u32,
     busy: bool,
-    resumed: Option<Instant>,
 }
 
 impl Presentations {
@@ -275,7 +272,6 @@ pub(crate) struct StreamMeter {
     since: Instant,
     bytes: u64,
     received: u32,
-    last_picture: Option<Instant>,
     decoded: u32,
     display: Arc<Mutex<Presentations>>,
     picture: Option<(u16, u16, VideoCodec)>,
@@ -295,7 +291,6 @@ impl StreamMeter {
             since: now,
             bytes: 0,
             received: 0,
-            last_picture: None,
             decoded: 0,
             display: Arc::default(),
             picture: None,
@@ -314,15 +309,8 @@ impl StreamMeter {
         self.bytes += bytes as u64;
     }
 
-    pub(crate) fn received_picture(&mut self, arrived: Instant) {
+    pub(crate) fn received_picture(&mut self) {
         self.received += 1;
-        if self.last_picture.replace(arrived).is_some_and(|last| arrived.duration_since(last) > STREAM_PAUSE) {
-            // A replacement after the last ACK can leave busy set. A late
-            // callback for that same burst must not set it again either.
-            let mut stats = self.display.lock().unwrap_or_else(|e| e.into_inner());
-            stats.busy = false;
-            stats.resumed = Some(arrived);
-        }
     }
 
     pub(crate) fn presenting(
@@ -351,7 +339,7 @@ impl StreamMeter {
                 stats.complete(now, arrived, queued, cost);
             } else {
                 stats.skipped += 1;
-                stats.busy |= !recover && stats.resumed.is_none_or(|start| arrived >= start);
+                stats.busy |= !recover;
             }
         })
     }
@@ -532,12 +520,12 @@ mod tests {
         assert!(!meter.ping_due(t + ms(500)), "one ping a second");
         for _ in 0..60 {
             meter.arrived(25_000);
-            meter.received_picture(t);
+            meter.received_picture();
             meter.presenting(1920, 1080, VideoCodec::H264, t, None, || unreachable!())(true);
         }
-        meter.received_picture(t);
+        meter.received_picture();
         meter.presenting(1920, 1080, VideoCodec::H264, t, None, || unreachable!())(false);
-        meter.received_picture(t); // buffered
+        meter.received_picture(); // buffered
         assert!(meter.display_busy());
         assert!(!meter.display_busy());
         assert!(meter.trips.answered(t + ms(8)));
@@ -553,45 +541,6 @@ mod tests {
         let r = meter.reading(t + ms(2000)).unwrap();
         assert_eq!((r.bits_per_second, r.pictures_per_second), (0, 0.0));
         assert_eq!((r.received, r.decoded, r.skipped, r.display_p95), (0, 0, 0, None));
-    }
-
-    #[test]
-    fn a_skip_after_the_final_refinement_ack_does_not_follow_a_pause() {
-        let t = Instant::now();
-        let mut meter = StreamMeter::new(t);
-        meter.received_picture(t);
-        let pending = meter.presenting(16, 16, VideoCodec::H264, t, None, || unreachable!());
-        let last = t + ms(100);
-        meter.received_picture(last);
-        assert!(!meter.display_busy()); // ACK before replacing the pending picture
-        pending(false);
-        let late = meter.presenting(16, 16, VideoCodec::H264, last, None, || unreachable!());
-        let resumed = last + STREAM_PAUSE + ms(1);
-        meter.received_picture(resumed);
-        assert!(!meter.display_busy());
-        late(false);
-        assert!(!meter.display_busy());
-        assert_eq!(meter.reading(t + ms(1000)).unwrap().skipped, 2);
-    }
-
-    #[test]
-    fn out_of_order_callbacks_cannot_erase_current_display_pressure() {
-        let t = Instant::now();
-        let mut meter = StreamMeter::new(t);
-        meter.received_picture(t);
-        let old = meter.presenting(16, 16, VideoCodec::H264, t, None, || unreachable!());
-        let resumed = t + ms(1000);
-        meter.received_picture(resumed);
-        let blocked = meter.presenting(16, 16, VideoCodec::H264, resumed, None, || unreachable!());
-        // Pictures kept arriving while the presenting thread was blocked.
-        for i in 1..=8 {
-            meter.received_picture(resumed + ms(100 * i));
-            assert!(!meter.display_busy());
-        }
-        blocked(false);
-        old(false);
-        assert!(meter.display_busy());
-        assert!(!meter.display_busy());
     }
 
     #[test]

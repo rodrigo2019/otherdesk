@@ -340,19 +340,27 @@ defaults for frame rate and color, set those two controls to **Auto**.
   the pixels at the size sent, but fast motion can need a lot of bandwidth.
   Color, acceleration and codec controls stay hidden until you return to
   video. Choose a **Saved video profile** to switch back.
-- **Frame rate limit (fps)**: choose **Auto**, **30**, **60**, **90** or
-  **120**. Auto requests up to 60 fps for Automatic and Productivity, 120
-  for Smooth and Gaming, or 30 with Data saver. These are ceilings. Both
-  displays' refresh rates limit the target; an unknown rate counts as 60 Hz.
-  The stream starts at 60 fps or less. To go higher, the host's hardware
-  encoder and the viewer's hardware decoder must keep up during motion.
-  When they do, the rate rises within a fraction of a second.
-  The connection, screen contents and local display can lower the rate you
-  see. Check [connection stats](#connection-stats) for the actual rate.
+- **Frame rate (fps)**: choose **Auto**, **30**, **60**, **90** or
+  **120**. **Auto** adapts: it requests up to 60 fps for Automatic and
+  Productivity, 120 for Smooth and Gaming, or 30 with Data saver. The
+  stream starts at 60 fps or less and goes higher when the host's hardware
+  encoder and the viewer's hardware decoder keep up during motion; the
+  connection and the computers can lower it again.
+  A number is a fixed rate: the host sends that many pictures a second
+  from the start, sending the same picture again while the screen is
+  still, so motion starts at full speed and the rate never steps down.
+  Pictures that don't fit in time are skipped instead of queued, so a
+  computer or connection too slow for the rate shows fewer pictures, not
+  a delay. Repeating the picture keeps the host's video encoder and the
+  viewer's decoder working all the time, which uses more power on both.
+  Both displays' refresh rates still limit either choice; an unknown rate
+  counts as 60 Hz. Check [connection stats](#connection-stats) for the
+  actual rate.
 - **Color detail**: **4:4:4** uses two video streams to keep color at every
   pixel, useful for small colored text. **4:2:0** uses one stream and less
-  color detail. With **Auto**, Smooth and Gaming favor one stream;
-  Automatic and Productivity try full color first. Both computers must be
+  color detail. With **Auto**, Smooth and Gaming favor one stream, as
+  does a fixed **Frame rate (fps)**; otherwise Automatic and Productivity
+  try full color first. Both computers must be
   able to process two streams for 4:4:4.
 - **Hardware acceleration**: leave it on **Auto** to use video hardware
   where available. If video misbehaves, try **Off** to request software

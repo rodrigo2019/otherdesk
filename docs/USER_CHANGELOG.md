@@ -6,6 +6,18 @@ under **This computer**.
 
 ---
 
+## Version 0.6.0 - December 20, 2026
+
+### A frame rate that never changes
+
+You can now choose **30**, **60**, **90** or **120** as the **Frame rate (fps)** under **Advanced**, and the stream keeps that rate all the time, even while the screen is still. When something starts moving, it moves at full speed from the first frame. If a computer can't keep up, frames are skipped rather than delayed. This uses more power on both computers; leave it on **Auto** to save energy.
+
+### Auto feels like 0.5.0 again
+
+With **Auto**, the frame rate adapts the way it did in version 0.5.0, which felt smoother. The faster encoder choice and the fix for the stall every few seconds from 0.5.2 stay.
+
+---
+
 ## Version 0.5.2 - December 20, 2026
 
 ### Motion starts at full speed
