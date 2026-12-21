@@ -13,11 +13,13 @@ mod files;
 pub mod identity;
 mod internet;
 pub mod node;
+mod outbox;
 mod problem;
 mod quality;
 mod screen;
 pub mod secure;
 mod settings;
+mod slots;
 mod store;
 mod wake;
 
