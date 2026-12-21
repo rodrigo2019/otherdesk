@@ -5,8 +5,6 @@
 
 mod adaptive;
 mod audio;
-#[cfg(test)]
-mod cadence;
 #[cfg(all(test, windows))]
 mod loopback;
 #[cfg(all(test, windows))]
@@ -62,18 +60,6 @@ const IDLE_EVERY: Duration = Duration::from_secs(2);
 /// A still picture is encoded again this many times after it stops
 /// changing, finer each time, so it sharpens.
 const REFINE: u32 = 3;
-/// For this long after the picture last changed, a hardware encoder gets
-/// the still picture again every so often (some kilobytes each): GPU
-/// clocks drop within a fraction of a second of idling, and the first
-/// moving pictures after that take two to four times as long at both
-/// ends. Motion often resumes within seconds: scrolling, typing, a drag.
-const KEEP_AWAKE: Duration = Duration::from_secs(3);
-const AWAKE_EVERY: Duration = Duration::from_millis(100);
-
-/// The motion-start benchmark compares with the codecs left to sleep.
-fn keep_awake() -> bool {
-    !cfg!(test) || std::env::var_os("MOTION_START_SLEEP").is_none()
-}
 /// A network too slow to take a picture for this long ends the stream.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pictures sent and not yet answered with `Shown`, at most: more would
@@ -206,7 +192,7 @@ impl FromWatcher {
     }
 
     fn sent(&self, start: Instant, bytes: usize, frame: Submission, engine: Option<Engine>) {
-        self.credits().sent(start, frame, engine);
+        self.credits().sent(frame, engine);
         self.flow().sent(start, bytes, frame.motion, frame.cost);
     }
 
@@ -283,7 +269,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
     };
     let auto = if request.quality == StreamQuality::Max { request.adaptive.unwrap_or_default() } else { Adaptive::Off };
     let fps = policy::ceiling(&request, capture.refresh_hz()).0.min(60);
-    let flow = Mutex::new(Flow::new(auto, request.in_flight, fps));
+    let flow = Mutex::new(Flow::new(auto, request.in_flight, fps).keep_rate(policy::fixed(&request)));
     if write_message(&mut ch.writer, &ready).is_err() {
         inner.state().audio_links.remove(&(remote, serial));
         return;
@@ -477,8 +463,6 @@ fn stream(
     // A simultaneous resize invalidates even a pending backend retry.
     let mut encoder_size = None;
     let mut refine = 0;
-    // When the picture last changed, to keep the codecs awake a while after.
-    let mut last_change: Option<Instant> = None;
     // The encoder is sharpening a still picture.
     let mut sharpening = false;
     let mut told: Option<String> = None;
@@ -494,6 +478,11 @@ fn stream(
     let mut source_hz = capture.refresh_hz();
     let mut policy = policy::Policy::new(request, source_hz);
     from.flow().set_fps(policy.effective());
+    // At a fixed rate the still picture goes out again in every slot, so
+    // the encoder, link and viewer never slow down and motion starts at
+    // full rate. Only real work (not a repeat) restarts the refinement wait.
+    let fixed = policy::fixed(request);
+    let mut last_work = last_encoded;
     while !from.done.load(Ordering::SeqCst) {
         if last_sent.elapsed() >= IDLE_EVERY {
             out.put(&ScreenUpdate::Idle)?;
@@ -620,20 +609,37 @@ fn stream(
         trail.clear();
         trail.extend(from.pointer.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
         capture.pointer_put_at(&trail);
-        let timeout = if !refs.inputs.is_empty() || refine > 0 {
+        // A fixed rate waits for a new picture until the next slot, so it
+        // follows the source's own refresh; none by then is a repeat. A
+        // single look per slot would alias against a source at the same
+        // rate, seeing one picture twice and skipping the next.
+        let start = Instant::now();
+        let slot_end = pace.deadline() + gap;
+        let timeout = if fixed {
+            slot_end.saturating_duration_since(start)
+        } else if !refs.inputs.is_empty() || refine > 0 {
             gap.min(Duration::from_millis(33))
         } else {
             Duration::from_millis(100)
         };
-        let start = Instant::now();
-        let changed = if dirty && capture.size().is_some() { false } else { capture.next(timeout)? };
+        let held = dirty && capture.size().is_some();
+        let changed = if held { false } else { capture.next(timeout)? };
         let end = Instant::now();
-        pace.captured(start, end, changed, gap);
+        let timed_out = fixed && !changed && !held && end + Duration::from_micros(500) >= slot_end;
         if changed {
-            times.capture.add(end - start);
+            times.capture.add(start.elapsed());
             if let Some(interval) = capture.frame_interval() {
                 times.source.add(interval);
             }
+        }
+        // Even a pointer-only wake consumes this slot; the next deadline
+        // provides the anti-spin bound without another acquisition timeout.
+        // At a fixed rate it keeps waiting within the slot, and a repeat
+        // at its end makes the next slot due at once.
+        if !fixed || changed || held {
+            pace.advance(end, gap);
+        } else if timed_out {
+            pace.due(end);
         }
         // The monitor moves or changes size with its display mode: input
         // follows it.
@@ -666,17 +672,8 @@ fn stream(
         if changed {
             dirty = true;
             refine = from.flow().passes();
-            last_change = Some(Instant::now());
-        } else if refine == 0
-            && !dirty
-            && encoder.as_ref().is_some_and(|e| e.engine() == Engine::Hardware)
-            && from.flow().spare()
-            && last_change.is_some_and(|t| t.elapsed() < KEEP_AWAKE)
-            && last_encoded.elapsed() >= AWAKE_EVERY
-            && keep_awake()
-        {
-            refine = 1;
         }
+        let idle_slot = timed_out && encoder.as_ref().is_some_and(|e| e.format().codec != VideoCodec::Lossless);
         let Some((width, height)) = capture.size().filter(|_| told.is_none()) else {
             dirty = false;
             continue;
@@ -686,12 +683,13 @@ fn stream(
         }
         let mut key = from.keyframe.swap(false, Ordering::SeqCst);
         let recent_input = from.input_at.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed());
-        let since_change = if exact_rows.is_some_and(|r| r > 0) { Duration::MAX } else { last_encoded.elapsed() };
+        let since_change = if exact_rows.is_some_and(|r| r > 0) { Duration::MAX } else { last_work.elapsed() };
         let quiet = recent_input.unwrap_or(Duration::MAX).min(since_change);
         let (mut qp, limit) = {
             let flow = from.flow();
             (flow.motion_qp(), flow.limited_by())
         };
+        let mut repeat = false;
         let still = if dirty {
             dirty = false;
             false
@@ -701,6 +699,7 @@ fn stream(
                 && let Some((packet, next)) = scroll::refine(frame, row)
             {
                 last_encoded = pace.before_send(gap);
+                last_work = last_encoded;
                 from.sent(last_encoded, packet.len(), Submission::default(), None);
                 out.put(&ScreenUpdate::Scroll(packet))?;
                 times.send.add(last_encoded.elapsed());
@@ -714,6 +713,11 @@ fn stream(
             qp = from.flow().refine_qp(refine);
             refine -= 1;
             true
+        } else if !key && idle_slot {
+            // The same picture at the same quantizer: a few hundred bytes.
+            repeat = true;
+            qp = None;
+            sharpening
         } else if !key {
             continue;
         } else {
@@ -733,7 +737,7 @@ fn stream(
             if rollback {
                 policy.rollback(screens, enc, (w, h))
             } else {
-                !key && !still && policy.try_software(screens, enc, (w, h), limit, Instant::now())
+                !key && !still && !repeat && policy.try_software(screens, enc, (w, h), limit, Instant::now())
             }
         });
         if encoder.is_none() || switched {
@@ -790,6 +794,9 @@ fn stream(
             }
         }
         last_encoded = Instant::now();
+        if !repeat {
+            last_work = last_encoded;
+        }
         // Keep the private GPU copy during a texture -> software trial.
         // CPU readback then happens here, not inside next/AcquireNextFrame.
         // An already composed frame cannot prove how much readback cost.
@@ -810,6 +817,7 @@ fn stream(
             && let Some(frame) = frame
             && !key
             && !still
+            && !repeat
             && let Some(old) = &mut refs.previous
             && let Some((packet, moved)) = scroll::encode(old, frame, exact_rows.is_some())
         {
@@ -854,7 +862,7 @@ fn stream(
             times.conversion.add(cost);
         }
         let restarted = enc.take_restart();
-        let motion = !key && !still && limit != Some(otherdesk_proto::StreamLimit::Hidden);
+        let motion = !key && !still && !repeat && limit != Some(otherdesk_proto::StreamLimit::Hidden);
         let input = Submission { key, motion, cost: last_encoded.elapsed(), local, prepare, unmeasured_readback };
         refs.submitted(input, restarted, data.is_empty(), frame.filter(|_| use_scroll));
         if restarted || (texture.is_some() && !enc.accepts_texture()) {
@@ -872,7 +880,9 @@ fn stream(
             if request.tuning.is_some() {
                 times.report(from, out, &policy, enc.engine())?;
             }
-            let send = pace.before_send(gap);
+            // A repeat follows a slot without change: nothing to space from,
+            // and the next moving picture must not wait behind it.
+            let send = if repeat { Instant::now() } else { pace.before_send(gap) };
             from.sent(send, data.len(), input, Some(enc.engine()));
             send_video(out, w, h, input.key, enc.format(), data)?;
             policy.published();
@@ -1372,7 +1382,7 @@ fn watch(
                 meter.remote = Some(report);
             }
             ScreenUpdate::Video { .. } | ScreenUpdate::Scroll(_) => {
-                meter.received_picture(arrived);
+                meter.received_picture();
                 meter.queue.add(arrived.elapsed());
                 let mut feedback = None;
                 let decoded = match update {

@@ -9,6 +9,19 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Added
+
+- **Frame rate (fps)** set to 30, 60, 90 or 120 is a fixed rate. The host sends that many pictures a second from the first one, encoding the still picture again in every slot while nothing changes, so motion starts at full rate. Flow control never lowers a fixed rate: a picture without credit or link budget is skipped, never queued, and pressure can still lower detail in **Motion** quality. With **Color detail** at **Auto**, a fixed rate favors one video stream, since two cost twice in every slot. Only **Auto** adapts the rate. The setting was **Frame rate limit (fps)**.
+
+### Changed
+
+- Auto's frame rate adaptation is the one from 0.5.0 again: flow control, the frame rate policy, capture pacing and the viewer's display pressure as they were in 0.5.0, without keeping the encoder awake after the picture stops changing. The encoder choice and recovery from 0.5.2 and the internet bridge without Nagle's delay stay.
+- The `motion_start` benchmark plays each animation with the Smooth profile at Auto and at a fixed 120 fps; only the fixed rate has bars.
+
+### Removed
+
+- The `cadence` benchmark, which modeled the adaptation that 0.5.1 and 0.5.2 added.
+
 ## [0.5.2] - 2026-12-20
 
 ### Added

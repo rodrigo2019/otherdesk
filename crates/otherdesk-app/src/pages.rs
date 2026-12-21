@@ -941,10 +941,10 @@ fn advanced_stream(p: &Palette, stream: &StreamSettings) -> Vec<El> {
     );
     add(
         "fps",
-        "Frame rate limit (fps)",
+        "Frame rate (fps)",
         78.0,
         fps,
-        "90 and 120 fps need support on both computers and displays. A slow connection can lower the rate.",
+        "Auto adapts to the computers and the connection. A number is kept even on a still screen, so motion starts at full speed.",
     );
 
     if stream.quality != StreamQuality::Lossless {

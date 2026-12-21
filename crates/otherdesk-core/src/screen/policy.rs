@@ -1,13 +1,18 @@
 //! Negotiate within both displays' limits, then measure the engines actually
 //! opened for this stream. No CPU/GPU model lists or synthetic benchmarks.
 use super::{Encoder, Request, Screens, Submission, VideoCodec, VideoFormat, VideoOptions, video_for};
-use crate::quality::STREAM_PAUSE;
 use otherdesk_proto::{
     Acceleration, Adaptive, Chroma, Engine, Fallback, FrameFeedback, FrameRate, StreamLimit, StreamProfile,
     StreamQuality, StreamTuning,
 };
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+/// A frame rate chosen by number is kept from the first picture on, still
+/// screen or not; only Auto adapts it.
+pub(super) fn fixed(request: &Request) -> bool {
+    request.tuning.is_some_and(|t| t.fps != FrameRate::Auto)
+}
 
 pub(super) fn ceiling(request: &Request, source: Option<u32>) -> (u32, Option<StreamLimit>) {
     let tuning = request.tuning.unwrap_or_default();
@@ -32,23 +37,13 @@ pub(super) struct Feedback {
     pub samples: u32,
 }
 
-struct Observation {
-    engine: Engine,
-    frame: Submission,
-    peer: Feedback,
-    acked: Instant,
-    resumed: bool,
-}
-
 /// One entry per credit, including non-video packets. Invalidating older
 /// generations keeps the FIFO positions of their outstanding replies.
 #[derive(Default)]
 pub(super) struct Credits {
-    outstanding: VecDeque<Option<(Submission, Engine, Instant)>>,
+    outstanding: VecDeque<Option<(super::Submission, Engine)>>,
     peer: Feedback,
-    last_motion_ack: Option<Instant>,
-    ready: VecDeque<Observation>,
-    still: Option<(Engine, Duration, Feedback)>,
+    ready: VecDeque<(Engine, super::Submission, Feedback)>,
 }
 
 impl Credits {
@@ -56,53 +51,28 @@ impl Credits {
         self.peer.last.is_some_and(|v| v.scroll_base && !v.failed)
     }
 
-    pub fn sent(&mut self, at: Instant, frame: Submission, engine: Option<Engine>) {
-        self.outstanding.push_back(engine.map(|e| (frame, e, at)));
+    pub fn sent(&mut self, frame: super::Submission, engine: Option<Engine>) {
+        self.outstanding.push_back(engine.map(|e| (frame, e)));
     }
 
     pub fn restart(&mut self) {
         self.outstanding.make_contiguous().fill(None);
         self.ready.clear();
-        self.still = None;
         self.peer.last = None;
-        self.last_motion_ack = None;
     }
 
     pub fn ack(&mut self, decode: Duration, info: Option<FrameFeedback>) {
-        self.ack_at(Instant::now(), decode, info);
-    }
-
-    pub(super) fn ack_at(&mut self, now: Instant, decode: Duration, info: Option<FrameFeedback>) {
-        let Some(Some((frame, engine, sent))) = self.outstanding.pop_front() else { return };
+        let Some(Some((frame, engine))) = self.outstanding.pop_front() else { return };
         self.peer.ack(decode, info);
         if frame.motion || self.peer.last.is_some_and(|f| f.failed) {
-            // Carry the gap with its sample: observe may drain several ACKs
-            // at once. Neither a slow ACK nor encoder work is idle time.
-            let resumed = frame.motion
-                && self
-                    .last_motion_ack
-                    .replace(now)
-                    .is_some_and(|last| sent.saturating_duration_since(last).saturating_sub(frame.cost) > STREAM_PAUSE);
-            self.ready.push_back(Observation { engine, frame, peer: self.peer, acked: now, resumed });
-        } else {
-            // Still pictures train nothing; only the latest can raise the rate.
-            self.still = Some((engine, frame.cost, self.peer));
+            self.ready.push_back((engine, frame, self.peer));
         }
     }
 
     pub fn observe(&mut self, policy: &mut Policy, format: VideoFormat) -> Option<Fallback> {
-        if let Some((engine, cost, peer)) = self.still.take() {
-            policy.still(format, engine, cost, &peer);
-        }
-        while let Some(Observation { engine, frame, peer, acked, resumed }) = self.ready.pop_front() {
-            if resumed {
-                // Keep proven engine headroom, but don't join two short
-                // bursts into a sustained overload or a codec trial.
-                policy.slow = 0;
-                policy.trial = Trial::default();
-            }
+        while let Some((engine, frame, peer)) = self.ready.pop_front() {
             if frame.motion && peer.last.is_some_and(|v| v.format == format && !v.failed) {
-                policy.record(engine, frame, peer.decode, acked);
+                policy.record(engine, frame, peer.decode, Instant::now());
             }
             if let Some(why) = policy.observe(format, engine, frame.cost, &peer) {
                 return Some(why);
@@ -134,18 +104,7 @@ struct Trial {
 /// Keep a rolling window: Flow may already be pacing down and interrupting
 /// the run of consecutive slow samples used to compare formats.
 const WINDOW: usize = 12;
-/// Frames within budget that lift the rate above 60 fps, and how many of
-/// them one frame over budget takes back before that.
-const PROMOTE: u8 = 6;
-const MISS: u8 = 3;
-/// After motion lowered the rate, or last moved too slowly for a faster
-/// one, still pictures don't raise it again for this long.
-const STILL_TRUST: Duration = Duration::from_secs(10);
-
-/// For this long after motion resumes from a pause the encoder's clocks
-/// are still coming up, and its pictures take up to several times as long:
-/// no evidence that software would do better.
-const WAKING: Duration = Duration::from_millis(250);
+const LOCAL_PAUSE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct LocalCosts {
@@ -153,21 +112,12 @@ struct LocalCosts {
     total: [Duration; WINDOW],
     count: usize,
     last: Option<Instant>,
-    resumed: Option<Instant>,
 }
 
 impl LocalCosts {
     fn record(&mut self, now: Instant, work: Duration, total: Duration) {
-        self.record_after(WAKING, now, work, total);
-    }
-
-    fn record_after(&mut self, waking: Duration, now: Instant, work: Duration, total: Duration) {
-        if self.last.replace(now).is_some_and(|last| now.duration_since(last) > STREAM_PAUSE) {
+        if self.last.replace(now).is_some_and(|last| now.duration_since(last) > LOCAL_PAUSE) {
             self.count = 0;
-            self.resumed = Some(now);
-        }
-        if self.resumed.is_some_and(|t| now.duration_since(t) < waking) {
-            return;
         }
         self.samples[self.count % WINDOW] = work;
         self.total[self.count % WINDOW] = total;
@@ -199,6 +149,7 @@ pub(super) struct Policy {
     options: Vec<VideoOptions>,
     automatic: bool,
     compare_simple: bool,
+    fixed: bool,
     pub fps: u32,
     pub limit: Option<StreamLimit>,
     pub fallback: Option<Fallback>,
@@ -225,8 +176,6 @@ pub(super) struct Policy {
     rescue: Option<VideoOptions>,
     recovery: Option<(VideoOptions, Acceleration)>,
     lazy_software: bool,
-    // When motion last lowered the rate.
-    lowered: Option<Instant>,
 }
 
 impl Policy {
@@ -240,9 +189,10 @@ impl Policy {
             }
         }
         let (mut options, _) = video_for(request.quality, &codecs);
+        // Two streams cost twice in every slot of a fixed rate, repeats too.
         let simple = tuning.chroma == Chroma::Subsampled
             || (tuning.chroma == Chroma::Auto
-                && matches!(tuning.profile, StreamProfile::Gaming | StreamProfile::Smooth));
+                && (matches!(tuning.profile, StreamProfile::Gaming | StreamProfile::Smooth) || fixed(request)));
         if request.tuning.is_some() {
             options.retain(|v| codecs.contains(&v.format.codec));
             options.sort_by_key(|v| {
@@ -265,6 +215,7 @@ impl Policy {
             options,
             automatic,
             compare_simple: simple && tuning.preferred.is_none() && request.quality != StreamQuality::Lossless,
+            fixed: fixed(request),
             fps,
             limit,
             fallback,
@@ -293,7 +244,6 @@ impl Policy {
             rescue: None,
             recovery: None,
             lazy_software: false,
-            lowered: None,
         }
     }
 
@@ -591,7 +541,7 @@ impl Policy {
         self.ninety = 0;
         self.slow = 0;
         self.trial = Trial::default();
-        self.local = LocalCosts { last: self.local.last, ..LocalCosts::default() };
+        self.local = LocalCosts::default();
     }
 
     fn candidate(&self) -> Option<VideoOptions> {
@@ -647,10 +597,9 @@ impl Policy {
             return false;
         }
         if !matches!(limit, None | Some(StreamLimit::Encoder))
-            || self.local.last.is_none_or(|last| now.duration_since(last) > STREAM_PAUSE)
+            || self.local.last.is_none_or(|last| now.duration_since(last) > LOCAL_PAUSE)
         {
-            // Forget the costs, not when the last came: the next is after a pause.
-            self.local = LocalCosts { last: self.local.last, ..LocalCosts::default() };
+            self.local = LocalCosts::default();
             return false;
         }
         if self.local.count < WINDOW || encoder.engine() != Engine::Hardware {
@@ -747,23 +696,11 @@ impl Policy {
         let mixed = engine == Engine::Mixed || peer.decoder == Engine::Mixed;
         let budget = Duration::from_secs(1) / self.fps;
         let accelerated = engine == Engine::Hardware && peer.decoder == Engine::Hardware;
-        // Promote with the same jitter allowance Flow uses to slow down.
-        // A rare outlier costs some progress, not the whole count.
-        let fits = |budget: Duration| cost <= budget + (budget / 8).min(Duration::from_millis(2));
-        let promote = |count: u8, fast: bool, give_up: bool| {
-            if give_up {
-                0
-            } else if fast {
-                count.saturating_add(1)
-            } else if count < PROMOTE {
-                count.saturating_sub(MISS)
-            } else {
-                count
-            }
-        };
-        let fast = accelerated && fits(Duration::from_secs(1) / 90);
-        let (was_fast, was_ninety) = (self.fast >= PROMOTE, self.ninety >= PROMOTE);
-        self.ninety = promote(self.ninety, fast, !fast && (self.slow >= 7 || !accelerated));
+        if accelerated && cost <= Duration::from_secs(1) / 90 {
+            self.ninety = self.ninety.saturating_add(1);
+        } else if self.ninety < 12 || self.slow >= 7 || !accelerated {
+            self.ninety = 0;
+        }
         let trial = self.compare_simple && !format.full_chroma;
         let software = [engine, peer.decoder].contains(&Engine::Software);
         if cost > budget || (trial && (software || mixed) && self.tuning.acceleration == Acceleration::Auto) {
@@ -777,19 +714,12 @@ impl Policy {
             self.trial = Trial::default();
         }
         if self.automatic && format.full_chroma && (mixed || self.slow >= 8) {
-            self.lowered = Some(Instant::now());
             return Some(if mixed { Fallback::Mixed } else { Fallback::Throughput });
         }
-        // Sustained frames over the exact budget outweigh the allowance.
-        self.fast = promote(self.fast, accelerated && fits(budget), self.slow >= 8 || !accelerated);
-        // Lowered, or still moving too slowly for a faster rate (a few
-        // slow frames in a row, not the odd one as motion starts): still
-        // pictures prove nothing until motion has been away a while.
-        if (was_fast && self.fast < PROMOTE)
-            || (was_ninety && self.ninety < PROMOTE)
-            || (self.fast < PROMOTE && self.slow >= MISS)
-        {
-            self.lowered = Some(Instant::now());
+        if accelerated && cost <= budget {
+            self.fast = self.fast.saturating_add(1);
+        } else if self.fast < 12 || self.slow >= 8 || engine != Engine::Hardware || peer.decoder != Engine::Hardware {
+            self.fast = 0;
         }
         if self.slow >= 8 && trial && self.retries < self.retry_limit() {
             return Some(Fallback::Throughput);
@@ -797,38 +727,10 @@ impl Policy {
         None
     }
 
-    /// A still picture both ends handled in hardware within the budget
-    /// counts towards the faster rates, so motion starts at the fastest
-    /// rate the stream allows, never at 60 climbing up while the first
-    /// frames of an animation go by. Codecs run faster at a faster rate
-    /// (their clocks follow the load), so only motion can tell whether a
-    /// rate holds: eight slow moving frames in a row lower it again, and
-    /// then still pictures prove nothing for a while.
-    pub fn still(&mut self, format: VideoFormat, engine: Engine, encode: Duration, rx: &Feedback) {
-        let Some(peer) = rx.last.filter(|v| v.format == format && !v.failed) else { return };
-        if self.testing.is_some() || self.measured == rx.samples || encode.is_zero() || rx.decode.is_zero() {
-            return;
-        }
-        self.measured = rx.samples;
-        if engine != Engine::Hardware || peer.decoder != Engine::Hardware {
-            return;
-        }
-        if self.lowered.is_some_and(|t| t.elapsed() < STILL_TRUST) {
-            return;
-        }
-        let cost = encode.max(rx.decode);
-        if cost <= Duration::from_secs(1) / 90 {
-            self.ninety = self.ninety.saturating_add(1).min(PROMOTE);
-        }
-        if cost <= Duration::from_secs(1) / self.fps {
-            self.fast = self.fast.saturating_add(1).min(PROMOTE);
-        }
-    }
-
     pub fn effective(&self) -> u32 {
-        if self.fast >= PROMOTE {
+        if self.fixed || self.fast >= 12 {
             self.fps
-        } else if self.ninety >= PROMOTE {
+        } else if self.ninety >= 12 {
             self.fps.min(90)
         } else {
             self.fps.min(60)
@@ -1514,7 +1416,7 @@ mod tests {
                     ..Default::default()
                 };
                 policy.published();
-                credits.sent(Instant::now(), input, Some(enc.engine()));
+                credits.sent(input, Some(enc.engine()));
                 credits.ack(rx * ms, Some(FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() }));
                 if let Some(why) = credits.observe(&mut policy, format)
                     && policy.retry(format, why)
@@ -1775,7 +1677,7 @@ mod tests {
             refs.submitted(input, false, true, None);
             refs.submitted(input, false, false, None);
             for _ in 0..2 {
-                credits.sent(Instant::now(), refs.inputs.pop_front().unwrap(), Some(enc.engine()));
+                credits.sent(refs.inputs.pop_front().unwrap(), Some(enc.engine()));
                 credits.ack(ms, Some(FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() }));
             }
             assert_eq!(credits.observe(&mut policy, format), None);
@@ -1834,7 +1736,7 @@ mod tests {
     fn automatic_compares_simple_codecs_after_full_chroma_and_breaks_rate_ties_by_cost() {
         let mut request = request(StreamProfile::Automatic);
         request.codecs.push(VideoCodec::Av1);
-        request.tuning.as_mut().unwrap().fps = FrameRate::Fps120;
+        // Auto: a fixed rate would favor one stream from the start.
         let mut policy = Policy::new(&request, Some(120));
         let full = policy.options[0].format;
         assert!(full.full_chroma);
@@ -1843,7 +1745,7 @@ mod tests {
             (full, Engine::Mixed, 4),
             (VideoFormat::default(), Engine::Software, 7),
             (VideoFormat { codec: VideoCodec::Hevc, full_chroma: false }, Engine::Software, 5),
-            (VideoFormat { codec: VideoCodec::Av1, full_chroma: false }, Engine::Hardware, 14),
+            (VideoFormat { codec: VideoCodec::Av1, full_chroma: false }, Engine::Hardware, 20),
         ] {
             if !format.full_chroma {
                 assert_eq!(policy.open(&Engines::default(), 1920, 1080).unwrap().format(), format);
@@ -1860,140 +1762,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pause_breaks_slow_runs_even_when_both_bursts_are_observed_together() {
-        let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(180));
-        let mut credits = Credits::default();
-        let format = VideoFormat::default();
-        policy.opened = policy.options.iter().find(|v| v.format == format).copied();
-        let peer = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
-        let ms = Duration::from_millis(1);
-        let motion = Submission { motion: true, cost: ms, local: ms, ..Default::default() };
-        let mut sent = Instant::now();
-        for i in 0..19 {
-            let decode = if i < 12 { ms } else { 9 * ms };
-            credits.sent(sent, motion, Some(Engine::Hardware));
-            credits.ack_at(sent + decode, decode, Some(peer));
-            sent += 15 * ms;
-            if i != 18 {
-                assert_eq!(credits.observe(&mut policy, format), None);
-            }
-        }
-        assert_eq!(policy.effective(), 120);
-        for _ in 0..3 {
-            sent += 100 * ms;
-            credits.sent(sent, Submission::default(), Some(Engine::Hardware));
-            credits.ack_at(sent + ms, ms, None);
-        }
-        sent += 300 * ms; // >500 ms since motion, <500 ms since the final refinement
-        for i in 1..=8 {
-            credits.sent(sent, motion, Some(Engine::Hardware));
-            credits.ack_at(sent + 9 * ms, 9 * ms, None);
-            sent += 15 * ms;
-            if i < 8 {
-                assert_eq!(credits.observe(&mut policy, format), None);
-                assert_eq!(policy.effective(), 120);
-                // The encoder's own costs wait for its clocks to wake.
-                assert_eq!(policy.local.count, 0);
-            }
-        }
-        assert_eq!(credits.observe(&mut policy, format), Some(Fallback::Throughput));
-        assert_eq!(policy.effective(), 90);
-        assert_eq!(policy.trial.cost, 8 * 9 * ms);
-    }
-
-    #[test]
-    fn long_processing_is_not_idle_and_a_rejected_decoder_survives_a_pause() {
-        let format = VideoFormat::default();
-        let peer = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
-        let ms = Duration::from_millis(1);
-        for (encode, decode) in [(600 * ms, ms), (ms, 600 * ms)] {
-            let mut credits = Credits::default();
-            let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
-            let mut now = Instant::now();
-            for i in 1..=8 {
-                now += encode;
-                let motion = Submission { motion: true, cost: encode, ..Default::default() };
-                credits.sent(now, motion, Some(Engine::Hardware));
-                now += decode;
-                credits.ack_at(now, decode, Some(peer));
-                assert_eq!(credits.observe(&mut policy, format), (i == 8).then_some(Fallback::Throughput));
-            }
-            now += 2 * STREAM_PAUSE;
-            credits.sent(now, Submission::default(), Some(Engine::Hardware));
-            credits.ack_at(now + ms, ms, Some(FrameFeedback { failed: true, ..peer }));
-            assert_eq!(credits.observe(&mut policy, format), Some(Fallback::Decoder));
-        }
-    }
-
-    #[test]
-    fn encoder_costs_while_clocks_wake_after_a_pause_are_no_evidence() {
-        let ms = Duration::from_millis(1);
-        let waking = 250 * ms;
-        let mut costs = LocalCosts::default();
-        let mut now = Instant::now();
-        costs.record_after(waking, now, 5 * ms, 5 * ms);
-        now += STREAM_PAUSE * 2;
-        let start = now;
-        // Cold pictures as motion starts again, then warm ones.
-        while now < start + waking {
-            costs.record_after(waking, now, 40 * ms, 40 * ms);
-            now += 8 * ms;
-        }
-        assert_eq!(costs.count, 0);
-        for _ in 0..WINDOW {
-            costs.record_after(waking, now, 5 * ms, 5 * ms);
-            now += 8 * ms;
-        }
-        assert_eq!(costs.count, WINDOW);
-        assert_eq!(LocalCosts::mean(costs.samples), 5 * ms);
-        // A pause starts it over.
-        now += STREAM_PAUSE * 2;
-        costs.record_after(waking, now, 40 * ms, 40 * ms);
-        assert_eq!(costs.count, 0);
-    }
-
-    #[test]
-    fn still_pictures_in_hardware_start_motion_at_the_fastest_rate_until_motion_says_otherwise() {
-        let format = VideoFormat::default();
-        let peer = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
-        let ms = Duration::from_millis(1);
-        let mut credits = Credits::default();
-        let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
-        let still = |credits: &mut Credits, policy: &mut Policy, engine| {
-            for _ in 0..PROMOTE {
-                credits.sent(Instant::now(), Submission { cost: 3 * ms, ..Default::default() }, Some(engine));
-                credits.ack(2 * ms, Some(peer));
-                assert_eq!(credits.observe(policy, format), None);
-            }
-        };
-        still(&mut credits, &mut policy, Engine::Software);
-        assert_eq!(policy.effective(), 60, "software proves nothing");
-        still(&mut credits, &mut policy, Engine::Hardware);
-        assert_eq!(policy.effective(), 120);
-        // Motion that can't keep up lowers it, and stills don't undo that.
-        for _ in 0..8 {
-            let motion = Submission { motion: true, cost: 12 * ms, ..Default::default() };
-            credits.sent(Instant::now(), motion, Some(Engine::Hardware));
-            credits.ack(2 * ms, Some(peer));
-            credits.observe(&mut policy, format);
-        }
-        assert!(policy.effective() < 120);
-        let lowered = policy.effective();
-        still(&mut credits, &mut policy, Engine::Hardware);
-        assert_eq!(policy.effective(), lowered);
-        // Motion that never got faster counts as much as being lowered.
-        let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
-        for _ in 0..MISS {
-            let motion = Submission { motion: true, cost: 12 * ms, ..Default::default() };
-            credits.sent(Instant::now(), motion, Some(Engine::Hardware));
-            credits.ack(2 * ms, Some(peer));
-            credits.observe(&mut policy, format);
-        }
-        still(&mut credits, &mut policy, Engine::Hardware);
-        assert_eq!(policy.effective(), 60);
-    }
-
-    #[test]
     fn scroll_still_and_prior_generation_credits_do_not_train_the_codec() {
         let mut credits = Credits::default();
         let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
@@ -2005,23 +1773,53 @@ mod tests {
         refs.submitted(motion, false, true, None);
         let pending = refs.inputs.pop_front().unwrap();
         assert_eq!(pending, motion);
-        credits.sent(Instant::now(), motion, Some(Engine::Hardware));
+        credits.sent(motion, Some(Engine::Hardware));
         credits.restart();
-        credits.sent(Instant::now(), pending, Some(Engine::Hardware));
-        credits.sent(Instant::now(), motion, None);
+        credits.sent(pending, Some(Engine::Hardware));
+        credits.sent(motion, None);
         credits.ack(ms, Some(FrameFeedback { failed: true, ..peer }));
         credits.ack(3 * ms, Some(peer));
         credits.ack(99 * ms, None);
         for _ in 0..15 {
-            credits.sent(Instant::now(), Default::default(), Some(Engine::Hardware));
+            credits.sent(Default::default(), Some(Engine::Hardware));
             credits.ack(ms, None);
         }
         assert_eq!(credits.ready.len(), 1);
-        assert_eq!(credits.ready[0].frame.cost, 4 * ms);
-        assert_eq!(credits.ready[0].peer.decode, 3 * ms);
+        assert_eq!(credits.ready[0].1.cost, 4 * ms);
+        assert_eq!(credits.ready[0].2.decode, 3 * ms);
         assert!(!credits.can_scroll(), "a GPU decoder never advertised a CPU reference");
         assert_eq!(credits.observe(&mut policy, format), None);
         assert_eq!(policy.effective(), 60);
+    }
+
+    #[test]
+    fn a_rate_chosen_by_number_holds_from_the_first_picture() {
+        let numbered =
+            [(FrameRate::Fps30, 30), (FrameRate::Fps60, 60), (FrameRate::Fps90, 90), (FrameRate::Fps120, 120)];
+        for (fps, hz) in numbered {
+            let mut r = request(StreamProfile::Automatic);
+            r.tuning.as_mut().unwrap().fps = fps;
+            assert!(fixed(&r));
+            let mut policy = Policy::new(&r, Some(120));
+            assert_eq!(policy.effective(), hz);
+            policy.reset_samples();
+            assert_eq!(policy.effective(), hz);
+        }
+        // Auto starts at 60 and earns more on fast frames.
+        let auto = request(StreamProfile::Gaming);
+        assert!(!fixed(&auto));
+        assert_eq!(Policy::new(&auto, Some(120)).effective(), 60);
+        // One video stream first unless 4:4:4 is chosen.
+        let mut r = request(StreamProfile::Automatic);
+        assert!(Policy::new(&r, Some(120)).options[0].format.full_chroma);
+        r.tuning.as_mut().unwrap().fps = FrameRate::Fps120;
+        assert!(!Policy::new(&r, Some(120)).options[0].format.full_chroma);
+        r.tuning.as_mut().unwrap().chroma = Chroma::Full;
+        assert!(Policy::new(&r, Some(120)).options[0].format.full_chroma);
+        // The displays still limit a fixed rate.
+        let mut r = request(StreamProfile::Automatic);
+        r.tuning = Some(StreamTuning { fps: FrameRate::Fps120, refresh_hz: Some(60), ..Default::default() });
+        assert_eq!(Policy::new(&r, Some(120)).effective(), 60);
     }
 
     #[test]
@@ -2080,8 +1878,8 @@ mod tests {
         assert_eq!(ceiling(&r, None).0, 60);
         assert_eq!(ceiling(&r, Some(75)).0, 75);
         assert_eq!(ceiling(&r, Some(144)).0, 120);
-        r.tuning.as_mut().unwrap().fps = FrameRate::Fps90;
-        let mut policy = Policy::new(&r, Some(144));
+        // Auto on a 90 Hz host must earn 90; a fixed 90 is kept as chosen.
+        let mut policy = Policy::new(&r, Some(90));
         assert!(!policy.options[0].format.full_chroma);
         let format = VideoFormat::default();
         let mut rx = Feedback::default();
@@ -2094,32 +1892,10 @@ mod tests {
             }
             assert_eq!(policy.effective(), expected);
         }
+        r.tuning.as_mut().unwrap().fps = FrameRate::Fps90;
+        assert_eq!(Policy::new(&r, Some(144)).effective(), 90);
         r.tuning.as_mut().unwrap().refresh_hz = Some(50);
         assert_eq!(ceiling(&r, Some(144)).0, 50);
-    }
-
-    #[test]
-    fn jitter_and_a_rare_outlier_do_not_keep_the_stream_at_sixty() {
-        let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
-        let format = VideoFormat::default();
-        let peer = FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() };
-        let mut rx = Feedback::default();
-        let mut sample = |policy: &mut Policy, us| {
-            rx.ack(Duration::from_micros(us), Some(peer));
-            policy.observe(format, Engine::Hardware, Duration::from_millis(3), &rx)
-        };
-        // 9 ms is within Flow's allowance for a 8.3 ms budget.
-        for _ in 0..PROMOTE - 2 {
-            assert_eq!(sample(&mut policy, 9_000), None);
-        }
-        // One stall takes back a few, not the whole count.
-        assert_eq!(sample(&mut policy, 20_000), None);
-        for _ in 0..=MISS {
-            assert_eq!(sample(&mut policy, 4_000), None);
-        }
-        assert_eq!(policy.effective(), 60);
-        assert_eq!(sample(&mut policy, 4_000), None);
-        assert_eq!(policy.effective(), 120);
     }
 
     #[test]
