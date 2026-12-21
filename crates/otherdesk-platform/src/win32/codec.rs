@@ -10,8 +10,8 @@ mod events;
 mod gpu;
 mod probe;
 
-pub use gpu::GpuFrame;
 pub(crate) use gpu::video_device;
+pub use gpu::{GpuFrame, GpuMark};
 use probe::{Backend, Choice, Key, Metrics, Work};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;

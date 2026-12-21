@@ -13,6 +13,7 @@ mod policy;
 #[cfg(all(test, windows))]
 mod simulation;
 mod timing;
+mod trace;
 
 use adaptive::Flow;
 use otherdesk_platform::scroll;
@@ -1230,6 +1231,7 @@ fn present(
     arrived: Instant,
     meter: &mut StreamMeter,
     out: &Outbox,
+    traced: Option<(&'static trace::Trace, u64)>,
 ) {
     let (width, height) = match &frame {
         VideoFrame::Cpu(f) => (f.width as u16, f.height as u16),
@@ -1240,7 +1242,16 @@ fn present(
     let presented = meter.presenting(width, height, codec, arrived, Some(Arc::downgrade(viewer)), move || {
         let _ = recovery.send(Message::Keyframe);
     });
-    viewer.present_video(frame, presented);
+    let Some((trace, n)) = traced else { return viewer.present_video(frame, presented) };
+    viewer.present_video(
+        frame,
+        Box::new(move |ok| {
+            let now = Instant::now();
+            let after = now.saturating_duration_since(arrived).as_secs_f64() * 1000.;
+            trace.line(now, format_args!("drawn n={n} after={after:.1} ok={ok}"));
+            presented(ok)
+        }),
+    );
 }
 
 /// Shows `peer`'s screen in `viewer` until the connection ends or
@@ -1321,9 +1332,24 @@ fn watch(
         writer.shutdown();
     });
     let input = out.clone();
+    let trace = trace::get();
     viewer.set_input(Some(Arc::new(move |event| {
+        // Which button or key is nobody's business: only that one was.
+        match (trace, &event) {
+            (Some(t), InputEvent::MouseButton { pressed, .. }) => {
+                t.line(Instant::now(), format_args!("input button pressed={pressed}"));
+            }
+            (Some(t), InputEvent::Key { pressed, .. }) => {
+                t.line(Instant::now(), format_args!("input key pressed={pressed}"))
+            }
+            _ => {}
+        }
         let _ = input.send(Message::Input(event));
     })));
+    if let Some(t) = trace {
+        t.line(Instant::now(), format_args!("stream otherdesk {} {settings:?}", env!("CARGO_PKG_VERSION")));
+    }
+    let mut pictures = 0u64;
     let pick = out.clone();
     viewer.set_pick(Some(Arc::new(move |i| {
         let _ = pick.send(Message::ShowMonitor(u8::try_from(i).unwrap_or(0)));
@@ -1390,9 +1416,13 @@ fn watch(
     let mut reader = ch.reader;
     spawn("otherdesk-video-in", move || {
         loop {
+            let began = Instant::now();
             let update = read_update(&mut reader);
             let end = update.is_err();
-            if ready.send((Instant::now(), update)).is_err() || end {
+            let arrived = Instant::now();
+            // How long the network was waited on: none, and the update was
+            // here before this computer was ready for it.
+            if ready.send((arrived, arrived - began, update)).is_err() || end {
                 break;
             }
         }
@@ -1402,7 +1432,7 @@ fn watch(
         if meter.ping_due(Instant::now()) {
             let _ = out.send(Message::Ping);
         }
-        let (arrived, update) = updates.recv().map_err(std::io::Error::other)?;
+        let (arrived, read, update) = updates.recv().map_err(std::io::Error::other)?;
         let update = update?;
         meter.arrived(playback.take_bytes());
         meter.arrived(match &update {
@@ -1424,12 +1454,24 @@ fn watch(
                     failures = 0;
                     without_picture = 0;
                 }
+                if let Some(t) = trace {
+                    t.line(arrived, format_args!("report {report:?}"));
+                }
                 meter.remote = Some(report);
             }
             ScreenUpdate::Video { .. } | ScreenUpdate::Scroll(_) => {
                 meter.received_picture();
                 meter.queue.add(arrived.elapsed());
                 let mut feedback = None;
+                let n = pictures;
+                pictures += 1;
+                let (kind, bytes) = match &update {
+                    ScreenUpdate::Video { keyframe: true, data, .. } => ("key", data.len()),
+                    ScreenUpdate::Video { data, .. } => ("delta", data.len()),
+                    ScreenUpdate::Scroll(packet) => ("scroll", packet.len()),
+                    _ => unreachable!(),
+                };
+                let taken = Instant::now();
                 let decoded = match update {
                     ScreenUpdate::Video { width, height, format, data, keyframe } => {
                         if meter.format != Some(format) {
@@ -1501,6 +1543,27 @@ fn watch(
                 if !matches!(decoded, Ok(Some(_))) {
                     allow_scroll = false;
                 }
+                if let Some(t) = trace {
+                    let ms = |d: Duration| d.as_secs_f64() * 1000.;
+                    t.line(
+                        arrived,
+                        format_args!(
+                            "pic n={n} kind={kind} bytes={bytes} read={:.1} queued={:.1} call={:.1} got={}",
+                            ms(read),
+                            ms(taken.saturating_duration_since(arrived)),
+                            ms(taken.elapsed()),
+                            match &decoded {
+                                Ok(Some(_)) => "picture",
+                                Ok(None) => "nothing",
+                                Err(_) => "error",
+                            }
+                        ),
+                    );
+                    // Before the decoder has the next picture.
+                    if let Ok(Some(frame)) = &decoded {
+                        t.decoded(n, frame.decoding(), arrived);
+                    }
+                }
                 if allow_scroll
                     && decoder.as_ref().is_some_and(|(_, f)| f.codec == VideoCodec::H264)
                     && let Ok(Some(VideoFrame::Cpu(frame))) = &decoded
@@ -1534,7 +1597,7 @@ fn watch(
                             showing = true;
                         }
                         let format = decoder.as_ref().expect("decoded picture").1;
-                        present(viewer, frame, format.codec, arrived, &mut meter, &out);
+                        present(viewer, frame, format.codec, arrived, &mut meter, &out, trace.map(|t| (t, n)));
                     }
                     Ok(None) => {}
                     Err(_) => {
@@ -2383,7 +2446,7 @@ mod tests {
         let mut meter = StreamMeter::new(Instant::now());
         for busy in [false, true] {
             let frame = VideoFrame::Cpu(Frame::new(16, 16));
-            present(&viewer, frame, VideoCodec::H264, Instant::now(), &mut meter, &out);
+            present(&viewer, frame, VideoCodec::H264, Instant::now(), &mut meter, &out, None);
             assert_eq!(meter.display_busy(), busy);
         }
         drop(out);

@@ -85,6 +85,39 @@ pub enum VideoFrame {
     Gpu(crate::win32::codec::GpuFrame),
 }
 
+impl VideoFrame {
+    /// Marks where the picture's decoding ends: a graphics chip may still
+    /// be decoding it when the decoder hands it over. Take it before giving
+    /// the decoder the next picture.
+    pub fn decoding(&self) -> Decoding {
+        match self {
+            VideoFrame::Cpu(_) => Decoding::default(),
+            #[cfg(windows)]
+            VideoFrame::Gpu(f) => Decoding { mark: f.mark() },
+        }
+    }
+}
+
+/// See [`VideoFrame::decoding`].
+#[derive(Default)]
+pub struct Decoding {
+    #[cfg(windows)]
+    mark: Option<crate::win32::codec::GpuMark>,
+}
+
+impl Decoding {
+    /// Waits, until `until` at the latest, for the picture to be whole.
+    /// True once it is.
+    pub fn wait(&self, until: std::time::Instant) -> bool {
+        #[cfg(windows)]
+        if let Some(mark) = &self.mark {
+            return mark.wait(until);
+        }
+        let _ = until;
+        true
+    }
+}
+
 /// This computer's screen, as it changes.
 pub trait Capture: Send {
     /// Interval between distinct source pictures, excluding pointer updates.

@@ -288,6 +288,38 @@ A rejected candidate or an ordinary buffered input does not trigger this rule.
 Neither test measures a physical LAN, desktop capture, input injection or
 presentation. A source rate is not a displayed frame rate.
 
+### Tracing a watched stream
+
+The benchmarks above play a script on one computer. What two real computers
+do is written down by the one watching, when `OTHERDESK_STREAM_TRACE` names
+a file:
+
+```powershell
+$env:OTHERDESK_STREAM_TRACE = 'C:\test\stream-trace.txt'
+cargo run --release -p otherdesk-app
+```
+
+Every line starts with its moment, in ms from the first line:
+
+- `pic n=… kind=key|delta|scroll bytes=… read=… queued=… call=… got=…`:
+  a picture came. `read` is how long the network was waited on for it (none,
+  and it was here before this computer was ready for it), `queued` how long
+  it then waited for the one before, `call` how long the decoder's call took.
+- `decoded n=… after=…`: the graphics chip had decoded it, so long after it
+  came. A hardware decoder's call returns before the picture is decoded.
+- `drawn n=… after=…`: the window had drawn it, so long after it came.
+- `report …`: what the other computer says of its own side, about once a
+  second: the 95th percentiles of its capture, conversion, encoding and
+  sending, in microseconds.
+- `input button|key pressed=…`: a mouse button or key was sent. Which one
+  isn't written, and nothing of the pictures is.
+
+`python scripts/stream-trace.py stream-trace.txt` lists the pictures of the
+600 ms after each press: a picture that comes late was late on the other
+computer or the network; one that comes on time and is drawn late was late
+here. Tracing copies a 16×16 corner of every hardware-decoded picture to
+see when it is decoded.
+
 ## Building the setup
 
 Building the setup needs [Inno Setup](https://jrsoftware.org/isdl.php) 6.6 or

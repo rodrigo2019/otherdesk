@@ -9,6 +9,10 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Added
+
+- With `OTHERDESK_STREAM_TRACE` naming a file, the computer watching a screen writes a line for every picture (when it came, how long the network was waited on for it, its size, when the graphics chip had decoded it and when the window had drawn it), for every report the other computer sends about its own side and for every mouse button or key sent, without which one. `scripts/stream-trace.py` lists the pictures after each press, to tell a picture that came late from one shown late.
+
 ### Changed
 
 - A new ignored benchmark, `animation_on_a_link`, plays a window minimized and restored at a fixed 30, 60 and 90 fps after a still, sharpened screen, over localhost and through links of 1 Gbit/s, 300 Mbit/s and 100 Mbit/s, and reports the slots each animation loses. Its stand-in codec makes pictures of the sizes this computer's H.264 encoder makes, sharpening and repeats included. `MOTION_START_CODEC=encoder` uses this computer's encoder with a stand-in decoder, as a watcher on another computer would be, and the ignored `encoder_on_big_changes` test times the encoder at each motion quantizer and sizes repeats of a sharpened picture.
