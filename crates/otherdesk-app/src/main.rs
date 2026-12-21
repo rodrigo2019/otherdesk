@@ -486,6 +486,7 @@ fn sample(name: &str, byte: u8, ip: &str, status: Status) -> Computer {
         latency: (status == Status::Connected)
             .then_some(Latency { round_trip: Duration::from_micros(2_600), jitter: Duration::from_micros(400) }),
         streaming: None,
+        problem: None,
     }
 }
 
