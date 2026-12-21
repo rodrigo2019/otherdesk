@@ -623,7 +623,13 @@ fn stream(
             Duration::from_millis(100)
         };
         let held = dirty && capture.size().is_some();
-        let changed = if held { false } else { capture.next(timeout)? };
+        let changed = if held {
+            false
+        } else if fixed {
+            next_by(capture.as_mut(), slot_end, &from.wake)?
+        } else {
+            capture.next(timeout)?
+        };
         let end = Instant::now();
         let timed_out = fixed && !changed && !held && end + Duration::from_micros(500) >= slot_end;
         if changed {
@@ -634,12 +640,13 @@ fn stream(
         }
         // Even a pointer-only wake consumes this slot; the next deadline
         // provides the anti-spin bound without another acquisition timeout.
-        // At a fixed rate it keeps waiting within the slot, and a repeat
-        // at its end makes the next slot due at once.
-        if !fixed || changed || held {
+        // At a fixed rate the slots follow one another: the next starts
+        // where this one ends, after a new picture or a repeat, and none is
+        // skipped for a picture that came late in its slot.
+        if !fixed {
             pace.advance(end, gap);
-        } else if timed_out {
-            pace.due(end);
+        } else if changed || held || timed_out {
+            pace.due(fixed_next(slot_end, end, gap));
         }
         // The monitor moves or changes size with its display mode: input
         // follows it.
@@ -904,6 +911,41 @@ fn stream(
 /// Takes thumbnails of every monitor while the watcher asks for them,
 /// readying the ones that changed for [`stream`] to send, until the
 /// stream ends.
+/// Where a fixed rate's next slot starts, after one that should have ended
+/// at `slot_end` ended at `end`: on the grid, so a late wake is made up in
+/// the next slot, unless it is half a slot late or more.
+fn fixed_next(slot_end: Instant, end: Instant, gap: Duration) -> Instant {
+    if end.saturating_duration_since(slot_end) < gap / 2 { slot_end } else { end }
+}
+
+/// The longest a capture's own wait may overrun its timeout. DXGI waits in
+/// whole milliseconds on the system timer, which ticks every 15.6 ms unless
+/// a program raises its resolution, and Windows 11 ignores that for
+/// programs out of sight, as a host often is.
+const CAPTURE_TICK: Duration = Duration::from_micros(16_625);
+
+/// A new picture before `end`, waiting no later. The capture waits by
+/// itself only while its timer can't overrun `end`; for the rest it is
+/// asked every millisecond, between waits on the precise timer.
+fn next_by(capture: &mut dyn Capture, end: Instant, wake: &timing::Wake) -> otherdesk_platform::Result<bool> {
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left > CAPTURE_TICK {
+            if capture.next(left - CAPTURE_TICK)? {
+                return Ok(true);
+            }
+            continue;
+        }
+        if capture.next(Duration::ZERO)? {
+            return Ok(true);
+        }
+        if left.is_zero() {
+            return Ok(false);
+        }
+        wake.wait(left.min(Duration::from_millis(1)));
+    }
+}
+
 fn take_thumbnails(screens: &dyn Screens, from: &FromWatcher) {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut sent: Vec<u64> = Vec::new();
@@ -3056,5 +3098,43 @@ mod tests {
         write_message(&mut ch.writer, &watch).unwrap();
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::ScreenError(_)));
+    }
+
+    /// A still screen whose own wait, like DXGI's, counts whole
+    /// milliseconds and wakes only on a 15.6 ms system timer tick.
+    struct CoarseStill(Frame);
+
+    impl Capture for CoarseStill {
+        fn next(&mut self, timeout: Duration) -> otherdesk_platform::Result<bool> {
+            let tick = Duration::from_micros(15_625);
+            let ms = Duration::from_millis(timeout.as_millis() as u64);
+            std::thread::sleep(tick * ms.as_nanos().div_ceil(tick.as_nanos()) as u32);
+            Ok(false)
+        }
+        fn frame(&self) -> Option<&Frame> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn a_fixed_rate_keeps_its_slots_on_a_coarse_capture_timer() {
+        let wake = timing::Wake::default();
+        for fps in [30u32, 60, 120] {
+            let mut capture = CoarseStill(Frame::filled(8, 8, [0, 0, 0, 255]));
+            let gap = Duration::from_secs(1) / fps;
+            let begin = Instant::now();
+            let mut pace = timing::Pacer::new(begin);
+            let (mut slots, mut late) = (0, Duration::ZERO);
+            while begin.elapsed() < Duration::from_millis(500) {
+                let slot_end = pace.deadline() + gap;
+                assert!(!next_by(&mut capture, slot_end, &wake).unwrap());
+                let end = Instant::now();
+                late = late.max(end.saturating_duration_since(slot_end));
+                pace.due(fixed_next(slot_end, end, gap));
+                slots += 1;
+            }
+            let rate = f64::from(slots) / begin.elapsed().as_secs_f64();
+            assert!(rate > f64::from(fps) * 0.9, "{fps} fps: {rate:.1} slots a second, {late:?} late at most");
+        }
     }
 }

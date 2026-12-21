@@ -166,7 +166,11 @@ struct Scripted {
 
 impl Capture for Scripted {
     fn next(&mut self, timeout: Duration) -> PlatformResult<bool> {
-        let until = Instant::now() + timeout;
+        // A new picture wakes it at once; a timeout only on a tick of the
+        // system timer, in whole milliseconds, as with DXGI.
+        let tick = Duration::from_micros(15_625);
+        let ms = Duration::from_millis(timeout.as_millis() as u64);
+        let until = Instant::now() + tick * ms.as_nanos().div_ceil(tick.as_nanos()) as u32;
         loop {
             let now = Instant::now();
             let (id, _) = self.script.newest(now);
@@ -440,11 +444,14 @@ impl Decoder for SyntheticDecoder {
     }
 }
 
+/// The pictures shown, each when it first came, and when every picture
+/// was shown, repeats too.
 #[derive(Default)]
-struct Sink(Mutex<Vec<(usize, Instant)>>);
+struct Sink(Mutex<Vec<(usize, Instant)>>, Mutex<Vec<Instant>>);
 
 impl Sink {
     fn got(&self, id: usize, time: Instant) {
+        self.1.lock().unwrap().push(time);
         let mut shown = self.0.lock().unwrap();
         if shown.last().is_none_or(|s| s.0 != id) {
             shown.push((id, time));
@@ -738,6 +745,7 @@ fn motion_start() {
                 *script.start.lock().unwrap() = Instant::now();
                 std::thread::sleep(script.end().saturating_duration_since(Instant::now()) + Duration::from_millis(300));
                 let shown = local.sink.0.lock().unwrap().clone();
+                let every = local.sink.1.lock().unwrap().clone();
                 desktops.switch_to(0);
                 a.set_desktop(&desktops.id(1), None).unwrap();
 
@@ -775,10 +783,26 @@ fn motion_start() {
                     (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.
                 };
                 let got = [median(|b| b.fps), median(|b| b.start), median(|b| b.gap), median(|b| b.worst)];
+                // Pictures shown a second on the still screen, repeats
+                // too, leaving the first 200 ms after each motion.
+                let mut since = script.start() + Duration::from_millis(200);
+                let (mut count, mut span) = (0, Duration::ZERO);
+                for (b0, b1) in script.bursts() {
+                    count += every.iter().filter(|&&t| t >= since && t < b0).count();
+                    span += b0.saturating_duration_since(since);
+                    since = b1 + Duration::from_millis(200);
+                }
+                let still = count as f64 / span.as_secs_f64();
+                println!("  still screen: {still:.1} pictures shown a second");
                 if let Some(bar) = bar {
                     println!("  median   {:>7.1} {:>7.1} {:>8.1} {:>34.1}", got[0], got[1], got[2], got[3]);
                     if got[0] < bar[0] || got[1] < bar[1] || got[2] > bar[2] || got[3] > bar[3] {
                         missed.push(format!("{name}, {adaptive:?}, {rate}, window {window}: {got:?} against {bar:?}"));
+                    }
+                    // A fixed rate holds on a still screen as well as in
+                    // motion (an encoder too slow for 120 limits both).
+                    if still < bar[0] {
+                        missed.push(format!("{name}, {adaptive:?}, {rate}, window {window}: {still:.1} fps still"));
                     }
                 }
             }
@@ -920,6 +944,60 @@ fn encoder_at_each_rate() {
                 round + 1,
                 last[last.len() / 2],
                 last[last.len() * 9 / 10]
+            );
+        }
+    }
+}
+
+/// Slots a fixed rate gets from this computer's own screen capture, as
+/// 0.6.0 waited (in the capture, skipping a slot after a late picture)
+/// and as it waits now.
+#[test]
+#[ignore = "this computer's screen capture"]
+fn fixed_slots_on_this_screen() {
+    let screens = otherdesk_platform::system_screens().unwrap();
+    let mut capture = screens.capture(None).unwrap();
+    // As with a hardware encoder: the picture stays on the GPU.
+    capture.set_gpu(true);
+    let wake = timing::Wake::default();
+    for fps in [30u32, 60, 120] {
+        let gap = Duration::from_secs(1) / fps;
+        for precise in [false, true] {
+            let begin = Instant::now();
+            let mut pace = timing::Pacer::new(begin);
+            let (mut slots, mut pictures, mut late) = (0u32, 0u32, Duration::ZERO);
+            while begin.elapsed() < Duration::from_secs(2) {
+                // As the sender's own wait does, before each slot.
+                while Instant::now() < pace.deadline() {
+                    wake.wait(pace.deadline().saturating_duration_since(Instant::now()));
+                }
+                let slot_end = pace.deadline() + gap;
+                let changed = if precise {
+                    next_by(capture.as_mut(), slot_end, &wake).unwrap()
+                } else {
+                    capture.next(slot_end.saturating_duration_since(Instant::now())).unwrap()
+                };
+                let end = Instant::now();
+                pictures += u32::from(changed);
+                if !changed {
+                    late = late.max(end.saturating_duration_since(slot_end));
+                }
+                if precise {
+                    pace.due(fixed_next(slot_end, end, gap));
+                } else if changed {
+                    pace.advance(end, gap);
+                } else {
+                    pace.due(end);
+                }
+                slots += 1;
+            }
+            let secs = begin.elapsed().as_secs_f64();
+            println!(
+                "{fps} fps, {}: {:.1} slots a second ({:.1} new pictures), {:.1} ms late at most",
+                if precise { "now" } else { "0.6.0" },
+                f64::from(slots) / secs,
+                f64::from(pictures) / secs,
+                late.as_secs_f64() * 1000.
             );
         }
     }
