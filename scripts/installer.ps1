@@ -26,6 +26,10 @@ param(
 # for ARM64). The first run downloads WinFsp's
 # installer from its GitHub release into installer\deps and checks it
 # against the SHA-256 pinned below; the same one serves both.
+#
+# Next to each setup, <setup>.build.json says which commit it was built
+# from: scripts\release.ps1 publishes no other. Nothing is noted when there
+# are uncommitted changes, or with -SkipBuild for programs built elsewhere.
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -36,6 +40,7 @@ $winFspUrl = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2
 $winFspSha256 = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19"
 
 . (Join-Path $PSScriptRoot "clang.ps1")
+. (Join-Path $PSScriptRoot "build-record.ps1")
 
 function Invoke-Native([string]$Description, [scriptblock]$Command) {
     # Windows PowerShell turns a program's stderr (cargo's progress) into
@@ -108,7 +113,10 @@ $winFsp = if ($NoWinFsp) { $null } else { Get-WinFsp }
 
 foreach ($arch in $Architecture) {
     $triple = $targets[$arch].Triple
+    $programs = @("otherdesk-app.exe", "otherdesk.exe") | ForEach-Object { Join-Path $root "target\$triple\release\$_" }
+    $record = Join-Path $root "target\$triple\release\otherdesk-build.json"
     if (-not $SkipBuild) {
+        $commit = Get-CleanCommit $root
         if ($arch -eq "arm64") { Add-Clang }
         Push-Location $root
         try {
@@ -118,9 +126,11 @@ foreach ($arch in $Architecture) {
         } finally {
             Pop-Location
         }
+        # Changed while it built: whose it is, nobody knows.
+        if ((Get-CleanCommit $root) -ne $commit) { $commit = $null }
+        Write-BuildRecord $record $commit $programs
     }
-    foreach ($exe in @("otherdesk-app.exe", "otherdesk.exe")) {
-        $path = Join-Path $root "target\$triple\release\$exe"
+    foreach ($path in $programs) {
         if (-not (Test-Path -LiteralPath $path)) {
             throw "There is no $path. Run without -SkipBuild."
         }
@@ -140,5 +150,10 @@ foreach ($arch in $Architecture) {
     if (-not (Test-Path -LiteralPath $setup)) {
         throw "Inno Setup reported success but there is no $setup."
     }
-    Write-Host "Wrote $setup."
+    # The script and the licenses it packs are this checkout's too.
+    $commit = Get-RecordedCommit $record $programs
+    if ($commit -and $commit -ne (Get-CleanCommit $root)) { $commit = $null }
+    Write-BuildRecord "$setup.build.json" $commit @($setup)
+    $from = if ($commit) { "from $commit" } else { "from no single commit: it can't be released" }
+    Write-Host "Wrote $setup, $from."
 }

@@ -3,7 +3,9 @@
 //! paired computers can see and use it even locked, on the sign-in screen
 //! or on a UAC prompt. Elsewhere, there is none.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[cfg(not(windows))]
 use crate::PlatformError;
@@ -68,14 +70,50 @@ pub fn run_elevated(exe: &Path, args: &str) -> Result<u32> {
     }
 }
 
-/// Starts `exe` with `args` without waiting, as double-clicking it would:
-/// the OS asks the person first when it needs administrator.
-pub fn start(exe: &Path, args: &str) -> Result<()> {
+/// A program started here, which goes on by itself when this is dropped.
+pub struct Started {
     #[cfg(windows)]
-    return crate::win32::service::start(exe, args);
+    process: crate::win32::service::Started,
+}
+
+impl Started {
+    /// Waits up to `most` for it to end: its exit code, or `None` while it
+    /// still runs.
+    pub fn wait(&self, most: Duration) -> Option<u32> {
+        #[cfg(windows)]
+        return self.process.wait(most);
+        #[cfg(not(windows))]
+        {
+            let _ = most;
+            None
+        }
+    }
+}
+
+/// Starts the program in `held`, a file kept open so nobody changes it, as
+/// double-clicking it would: the OS asks the person first when it needs
+/// administrator.
+pub fn start(held: &File, args: &str) -> Result<Started> {
+    #[cfg(windows)]
+    return crate::win32::service::path_of(held)
+        .and_then(|exe| crate::win32::service::start(&exe, args))
+        .map(|process| Started { process });
     #[cfg(not(windows))]
     {
-        let _ = (exe, args);
+        let _ = (held, args);
+        Err(PlatformError::Unsupported)
+    }
+}
+
+/// Starts the program in `held`, a file kept open so nobody changes it,
+/// with this program's own rights and no window. It runs only once it is
+/// known to be that file, not another put in its place.
+pub fn start_held(held: &File, args: &str) -> Result<Started> {
+    #[cfg(windows)]
+    return crate::win32::service::start_held(held, args).map(|process| Started { process });
+    #[cfg(not(windows))]
+    {
+        let _ = (held, args);
         Err(PlatformError::Unsupported)
     }
 }
@@ -107,4 +145,22 @@ pub fn log_dir() -> Option<PathBuf> {
     return Some(crate::win32::service::log_dir());
     #[cfg(not(windows))]
     None
+}
+
+/// [`log_dir`], made sure that only administrators and SYSTEM can change
+/// what's in it. Needs administrator.
+pub fn protected_log_dir() -> Result<PathBuf> {
+    #[cfg(windows)]
+    return crate::win32::service::protected_log_dir();
+    #[cfg(not(windows))]
+    Err(PlatformError::Unsupported)
+}
+
+/// Where a setup that runs as SYSTEM is kept, which only administrators and
+/// SYSTEM can change. Needs administrator.
+pub fn protected_updates_dir() -> Result<PathBuf> {
+    #[cfg(windows)]
+    return crate::win32::service::protected_updates_dir();
+    #[cfg(not(windows))]
+    Err(PlatformError::Unsupported)
 }
