@@ -1,6 +1,9 @@
 //! Otherdesk without the window: a way to run a second copy on the same
 //! machine, or on a computer where you'd rather use a terminal.
 
+#[path = "../../otherdesk-app/src/home_lock.rs"]
+mod home_lock;
+
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::net::SocketAddr;
@@ -208,6 +211,13 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
         config.clipboard = None;
     }
     let home = config.home.clone();
+    // Two copies on one folder would overwrite each other's settings.
+    let _held = home_lock::hold(&home).map_err(|home_lock::InUse| {
+        anyhow::anyhow!(
+            "Otherdesk is already running with the data in {}.\nQuit it first (right-click its icon in the system tray), or set OTHERDESK_HOME to another folder to run a second copy beside it",
+            home.display()
+        )
+    })?;
 
     let node_slot: Arc<OnceLock<Node>> = Arc::new(OnceLock::new());
     let last: Arc<Mutex<Seen>> = Arc::default();

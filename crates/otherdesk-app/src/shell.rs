@@ -335,14 +335,48 @@ fn page(s: &Ui, p: &Palette, net: &Snapshot) -> El {
         .child(content)
 }
 
+/// Before the first look at the network, and when there is none because
+/// Otherdesk couldn't start.
 fn starting(s: &Ui, p: &Palette) -> El {
-    let mut c = col().key("starting").w_full().px(36.0).pt(26.0).gap(14.0);
+    let c = col().key("starting").w_full().px(36.0).pt(26.0).gap(14.0);
+    let Some(why) = &s.failed else {
+        return c.child(text("Starting…").font(ty::BODY).color(p.text2));
+    };
+    let mut c = c.max_w(640.0);
     if let Some(error) = &s.error {
         c = c.child(error_line(p, error));
-    } else {
-        c = c.child(text("Starting…").font(ty::BODY).color(p.text2));
     }
-    c
+    c.child(text("Otherdesk couldn't start").role("heading").font(ty::TITLE).color(p.text))
+        .child(
+            col()
+                .key("why")
+                .role("alert")
+                .w_full()
+                .gap(8.0)
+                .child(text(format!("{}.", sentence(why))).w_full().wrap().font(ty::BODY).color(p.text))
+                .child(
+                    text("Until it starts, this computer can't see the others, and they can't see it.")
+                        .w_full()
+                        .wrap()
+                        .font(ty::BODY)
+                        .color(p.text2),
+                ),
+        )
+        .child(
+            row()
+                .key("actions")
+                .mt(6.0)
+                .gap(8.0)
+                .child(button(p, "retry", "Try again", Kind::Primary, act(|s, _| s.retry())))
+                .child(button(p, "failed/logs", "Open logs", Kind::Secondary, act(pages::open_logs))),
+        )
+}
+
+/// `words` starting with a capital, without a full stop at the end.
+fn sentence(words: &str) -> String {
+    let words = words.trim().trim_end_matches('.');
+    let mut chars = words.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// "Pair with X?": the code to compare, large, and where each computer is
@@ -380,7 +414,7 @@ fn pairing_takeover(s: &Ui, p: &Palette, c: &Computer, code: PairingCode, here: 
             "Codes match",
             Kind::Primary,
             act(move |s, _| {
-                s.with_node(|n| {
+                s.with_node_apart(move |n| {
                     n.confirm(id);
                     Ok(())
                 })
@@ -393,7 +427,7 @@ fn pairing_takeover(s: &Ui, p: &Palette, c: &Computer, code: PairingCode, here: 
         "Cancel",
         Kind::Secondary,
         act(move |s, _| {
-            s.with_node(|n| {
+            s.with_node_apart(move |n| {
                 n.reject(id);
                 Ok(())
             })
