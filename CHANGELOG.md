@@ -11,7 +11,11 @@ What people using the app see of each version is in
 
 ### Changed
 
-- A new ignored benchmark, `animation_on_a_link`, plays a window minimized and restored at a fixed 30, 60 and 90 fps after a still, sharpened screen, over localhost and through links of 1 Gbit/s, 300 Mbit/s and 100 Mbit/s, and reports the slots each animation loses. Its stand-in codec makes pictures of the sizes this computer's H.264 encoder makes, sharpening and repeats included; with the real codecs it shows that an encoder taking longer than a slot on a big change loses slots at 30 fps even on localhost.
+- A new ignored benchmark, `animation_on_a_link`, plays a window minimized and restored at a fixed 30, 60 and 90 fps after a still, sharpened screen, over localhost and through links of 1 Gbit/s, 300 Mbit/s and 100 Mbit/s, and reports the slots each animation loses. Its stand-in codec makes pictures of the sizes this computer's H.264 encoder makes, sharpening and repeats included. `MOTION_START_CODEC=encoder` uses this computer's encoder with a stand-in decoder, as a watcher on another computer would be, and the ignored `encoder_on_big_changes` test times the encoder at each motion quantizer and sizes repeats of a sharpened picture.
+
+### Fixed
+
+- At a fixed frame rate, a still screen's repeats are encoded at the motion quantizer instead of the sharp one: about 175 bytes each instead of about 60 KB at 1920×1080 (14 Mbit/s at 30 fps, 40 Mbit/s at 90), with the picture as sharp as before. A keyframe asked for on a still screen is still sharp.
 
 ## [0.6.1] - 2026-12-20
 

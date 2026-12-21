@@ -721,15 +721,18 @@ fn stream(
             refine -= 1;
             true
         } else if !key && idle_slot {
-            // The same picture at the same quantizer: a few hundred bytes.
+            // The same picture at the motion quantizer: the sharp picture is
+            // the reference and nothing is left to code, a few hundred bytes.
+            // At the sharp quantizer the encoder codes its own noise again
+            // in every repeat (about 60 KB at 1920x1080), as sharp.
             repeat = true;
-            qp = None;
-            sharpening
+            false
         } else if !key {
             continue;
         } else {
-            // Asked for a keyframe of a picture that hasn't changed.
-            sharpening
+            // Asked for a keyframe of a picture that hasn't changed: as
+            // sharp as it was, though repeats went back to motion's.
+            sharpening || refine == 0
         };
         let (w, h) = video_size(width, height, Some(request.most));
         let refresh = capture.refresh_hz();
