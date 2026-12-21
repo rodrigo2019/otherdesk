@@ -13,6 +13,7 @@ mod files;
 pub mod identity;
 mod internet;
 pub mod node;
+mod problem;
 mod quality;
 mod screen;
 pub mod secure;
@@ -35,6 +36,7 @@ pub use otherdesk_proto::{
     Acceleration, Adaptive, Chroma, Engine, FrameRate, PROTOCOL_VERSION, StreamProfile, StreamQuality, UpdateReply,
     VideoCodec, VideoFormat,
 };
+pub use problem::Problem;
 pub use quality::{Latency, Quality, Streaming, megabits, millis};
 
 /// This build's Otherdesk version, which it tells the computers it meets.
@@ -61,6 +63,10 @@ pub enum Error {
     Platform(#[from] otherdesk_platform::PlatformError),
     #[error("handshake failed: {0}")]
     Handshake(&'static str),
+    #[error("a different computer answered")]
+    DifferentComputer,
+    #[error("cancelled")]
+    Cancelled,
     #[error("{} is damaged; delete it to start over", .0.display())]
     Corrupt(PathBuf),
     #[error("the other computer runs an incompatible Otherdesk (protocol {0})")]
