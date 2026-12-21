@@ -6,6 +6,14 @@ under **This computer**.
 
 ---
 
+## Version 0.6.1 - December 20, 2026
+
+### A fixed frame rate stays fixed
+
+When you choose **30**, **60**, **90** or **120** as the **Frame rate (fps)** under **Advanced**, the stream now keeps that rate. Before, it could drop to about 25 at 30 fps, or swing between 40 and 60 at 60 fps, while the screen was still or only a little of it changed. Update the computer you connect to as well: that is where the rate is kept.
+
+---
+
 ## Version 0.6.0 - December 20, 2026
 
 ### A frame rate that never changes

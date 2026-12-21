@@ -9,6 +9,8 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
 ### Fixed
 
 - A fixed **Frame rate (fps)** now holds its rate. The host waited for a new picture in the screen capture until the end of each slot, but DXGI's wait counts whole milliseconds on the system timer, which ticks every 15.6 ms unless a program raises it (and Windows 11 ignores that for programs out of sight), so with that tick a still screen got about 21 pictures a second at 30 fps. It now lets the capture wait only while a tick can't overrun the slot and looks every millisecond for the rest. A picture that came in the second half of a slot also skipped the next slot, as Auto does; at a fixed rate the next slot now starts where this one ends, and a late wake is made up in the next one. On this computer's own screen, 60 fps went from about 33 slots a second to 60 and 120 from about 64 to 120.
@@ -161,7 +163,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.0...v0.5.1
