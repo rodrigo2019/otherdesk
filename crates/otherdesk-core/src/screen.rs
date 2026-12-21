@@ -1213,7 +1213,17 @@ impl Outbox {
     }
 
     fn send(&self, message: Message) -> Result<(), mpsc::SendError<()>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(message, Instant::now(), &self.ready)
+        let now = Instant::now();
+        if let Some(t) = trace::get() {
+            match &message {
+                Message::Thumbnails(size) => t.line(now, format_args!("ask thumbnails={size:?}")),
+                Message::ShowMonitor(i) => t.line(now, format_args!("ask monitor={i}")),
+                Message::Visible(visible) => t.line(now, format_args!("ask visible={visible}")),
+                Message::Keyframe => t.line(now, "ask keyframe"),
+                _ => {}
+            }
+        }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(message, now, &self.ready)
     }
 
     /// Peak input wait up to dequeue, since the previous reading.
@@ -1333,9 +1343,20 @@ fn watch(
     });
     let input = out.clone();
     let trace = trace::get();
+    let moved = Mutex::new(None::<Instant>);
     viewer.set_input(Some(Arc::new(move |event| {
         // Which button or key is nobody's business: only that one was.
         match (trace, &event) {
+            // The pointer moves a hundred times a second: a line for every
+            // tenth of a second it does.
+            (Some(t), InputEvent::MouseTo { .. } | InputEvent::MouseMove { .. }) => {
+                let now = Instant::now();
+                let mut last = moved.lock().unwrap_or_else(|e| e.into_inner());
+                if last.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(100)) {
+                    *last = Some(now);
+                    t.line(now, "input move");
+                }
+            }
             (Some(t), InputEvent::MouseButton { pressed, .. }) => {
                 t.line(Instant::now(), format_args!("input button pressed={pressed}"));
             }
@@ -1434,6 +1455,22 @@ fn watch(
         }
         let (arrived, read, update) = updates.recv().map_err(std::io::Error::other)?;
         let update = update?;
+        if let Some(t) = trace {
+            // What else comes on the pictures' own connection, ahead of them.
+            let read = read.as_secs_f64() * 1000.;
+            match &update {
+                ScreenUpdate::Thumbnail { monitor, png } => {
+                    t.line(arrived, format_args!("thumbnail monitor={monitor} bytes={} read={read:.1}", png.len()));
+                }
+                ScreenUpdate::Pointer(shape) => t.line(arrived, format_args!("pointer own={}", shape.is_some())),
+                ScreenUpdate::Monitors { showing, monitors } => {
+                    t.line(arrived, format_args!("monitors showing={showing} of={}", monitors.len()));
+                }
+                ScreenUpdate::Status(status) => t.line(arrived, format_args!("status {status:?}")),
+                ScreenUpdate::Idle => t.line(arrived, "idle"),
+                _ => {}
+            }
+        }
         meter.arrived(playback.take_bytes());
         meter.arrived(match &update {
             ScreenUpdate::Video { data, .. } => data.len(),
