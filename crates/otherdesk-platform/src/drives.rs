@@ -48,12 +48,13 @@ pub fn system_drive_mounter() -> Option<Arc<dyn DriveMounter>> {
     }
 }
 
-/// This computer's drive letters, `C` and so on, without drives that show
-/// other computers (which would loop back through them).
-pub fn local_drives() -> Vec<char> {
+/// This computer's drive letters, `C` and so on, drives that show other
+/// computers included ([`shows_other_computer`] tells). Asks no drive, so it
+/// never waits for one.
+pub fn drive_letters() -> Vec<char> {
     #[cfg(windows)]
     {
-        crate::win32::winfsp::local_drives()
+        crate::win32::winfsp::drive_letters()
     }
     #[cfg(not(windows))]
     {
@@ -100,7 +101,22 @@ pub fn shown_computers_folder() -> Option<PathBuf> {
     }
 }
 
-/// Whether the folder at `path` shows another computer's files.
+/// What tells the file or folder at `path` apart from every other, whatever
+/// it is called there: the disk, and a number on it. Of a link, its own.
+pub fn file_id(path: &Path) -> Option<(u32, u64)> {
+    #[cfg(windows)]
+    {
+        crate::win32::winfsp::file_id(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether the drive or folder at `path` shows another computer's files.
+/// Asks the drive, which may take a while when it is on a network.
 pub fn shows_other_computer(path: &Path) -> bool {
     #[cfg(windows)]
     {
