@@ -39,9 +39,10 @@
 #define MyArt SourcePath + "\art"
 ; The service's name (crates\otherdesk-platform\src\win32\service.rs).
 #define MyService "Otherdesk"
+#define MyAppGuid "{D6F102F8-410D-4585-A327-D218022FA4A8}"
 
 [Setup]
-AppId={{D6F102F8-410D-4585-A327-D218022FA4A8}
+AppId={{#MyAppGuid}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher=Otherdesk
@@ -74,6 +75,9 @@ SolidCompression=yes
 ; finish page starts it again.
 CloseApplications=force
 RestartApplications=no
+; One setup at a time, whoever started it: the person, the app or, for a
+; paired computer, the service.
+SetupMutex=OtherdeskSetup,Global\OtherdeskSetup
 ; The folder with otherdesk.exe goes on PATH: `otherdesk wake NAME` in any
 ; new terminal.
 ChangesEnvironment=yes
@@ -183,12 +187,28 @@ Filename: "{app}\{#MyCliExe}"; Parameters: "service uninstall"; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Otherdesk"""; Flags: runhidden; RunOnceId: "FirewallApp"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Otherdesk (command line)"""; Flags: runhidden; RunOnceId: "FirewallCli"
 
+; The setups the service downloaded to update itself.
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\updates"
+
 ; Each person's identity and paired computers (%APPDATA%\Otherdesk) stay:
 ; installing again finds them.
 
 [Code]
 const
   EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  ServiceKey = 'SYSTEM\CurrentControlSet\Services\{#MyService}';
+  AppKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppGuid}_is1';
+
+var
+  // How setup found this computer, before changing anything.
+  AppWasInstalled, ServiceWasInstalled: Boolean;
+  // The Otherdesk folder the service used.
+  ServiceHome: String;
+  // Setup stopped the service, and hasn't started it again.
+  ServiceStopped: Boolean;
+  // Setup went all the way.
+  Finished: Boolean;
 
 function WinFspMissing(): Boolean;
 var
@@ -205,19 +225,70 @@ end;
 
 function ServiceInstalled(): Boolean;
 begin
-  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#MyService}');
+  Result := RegKeyExists(HKLM, ServiceKey);
+end;
+
+// The folder in the service's command line, which ends in --home "<folder>"
+// (try_install in crates\otherdesk-platform\src\win32\service.rs).
+function HomeOfService(): String;
+var
+  Command: String;
+  P: Integer;
+begin
+  Result := '';
+  if not RegQueryStringValue(HKLM, ServiceKey, 'ImagePath', Command) then
+    exit;
+  P := Pos('--home "', Command);
+  if P = 0 then
+    exit;
+  Delete(Command, 1, P + Length('--home "') - 1);
+  P := Pos('"', Command);
+  if P > 0 then
+    Result := Copy(Command, 1, P - 1);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  AppWasInstalled := RegKeyExists(HKLM, AppKey);
+  ServiceWasInstalled := ServiceInstalled();
+  ServiceHome := HomeOfService();
+  Result := True;
 end;
 
 // An update replaces otherdesk.exe, which the service and its screen host
 // run: stop them first (net stop waits until it has). The service starts
-// again once the new files are in.
+// again once the new files are in, or when setup gives up
+// (DeinitializeSetup).
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
   if ServiceInstalled() then
+  begin
+    ServiceStopped := True;
     Exec(ExpandConstant('{sys}\net.exe'), 'stop {#MyService}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
   Result := '';
+end;
+
+// Always called as setup ends, however it ends. When it failed or was
+// cancelled, what it stopped starts again: the service, or the computer
+// couldn't be reached from away; and the app, if it quit for this update.
+procedure DeinitializeSetup();
+var
+  Code: Integer;
+  App: String;
+begin
+  if ServiceStopped then
+    Exec(ExpandConstant('{sys}\net.exe'), 'start {#MyService}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  // {app} isn't known yet when setup gives up early.
+  App := ExpandConstant('{autopf}\{#MyAppName}\{#MyAppExe}');
+  if not Finished and RelaunchAfterUpdate() and FileExists(App) then
+  try
+    ExecAsOriginalUser(App, '', '', SW_SHOWNORMAL, ewNoWait, Code);
+  except
+    Log('Otherdesk could not be started again: ' + GetExceptionMessage);
+  end;
 end;
 
 procedure SetStatus(const Message: String);
@@ -249,24 +320,30 @@ begin
     SuppressibleMsgBox(FmtMessage(CustomMessage('WinFspFailed'), [Why(Started, Code)]), mbError, MB_OK, IDOK);
 end;
 
-// `otherdesk service install` from Program Files: the service uses the
-// Otherdesk folder of whoever runs setup (their identity and paired
-// computers), the one the app they start afterwards uses. The service
-// itself runs setup when a paired computer asks it to update, as SYSTEM:
-// it passes /HOME, the folder it already uses (crates\otherdesk-update).
+// `otherdesk service install` from Program Files. The service uses one
+// person's Otherdesk folder (their identity and paired computers): the one
+// given (/HOME, which the service passes when it runs setup itself, as
+// SYSTEM); else the one it already uses, since whoever runs setup may have
+// needed another account's password to; else, the first time, the folder of
+// whoever runs setup.
 procedure InstallService();
 var
   Code: Integer;
   Started: Boolean;
-  Params: String;
+  Params, Home: String;
 begin
   SetStatus('StartingService');
   Params := 'service install';
-  if ExpandConstant('{param:HOME|}') <> '' then
-    Params := Params + ' --home "' + ExpandConstant('{param:HOME|}') + '"';
+  Home := ExpandConstant('{param:HOME|}');
+  if Home = '' then
+    Home := ServiceHome;
+  if Home <> '' then
+    Params := Params + ' --home "' + Home + '"';
   Started := Exec(ExpandConstant('{app}\{#MyCliExe}'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
   if not Started or (Code <> 0) then
-    SuppressibleMsgBox(FmtMessage(CustomMessage('ServiceFailed'), [Why(Started, Code)]), mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(FmtMessage(CustomMessage('ServiceFailed'), [Why(Started, Code)]), mbError, MB_OK, IDOK)
+  else
+    ServiceStopped := False;
 end;
 
 procedure RemoveService();
@@ -275,6 +352,21 @@ var
 begin
   SetStatus('RemovingService');
   Exec(ExpandConstant('{app}\{#MyCliExe}'), 'service uninstall', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  ServiceStopped := False;
+end;
+
+// Whether the service is to be there once setup is done. A quiet update
+// asks nothing, and the box ticked the last time says nothing about what
+// was done from the app since: it leaves the service as it found it. The
+// box counts when someone saw it, on a first install, and when the command
+// line names the boxes.
+function WantService(): Boolean;
+begin
+  if WizardSilent() and AppWasInstalled and (ExpandConstant('{param:TASKS|}') = '')
+    and (ExpandConstant('{param:MERGETASKS|}') = '') then
+    Result := ServiceWasInstalled
+  else
+    Result := WizardIsTaskSelected('service');
 end;
 
 function PathHas(const Path, Dir: String): Boolean;
@@ -320,12 +412,14 @@ begin
     if WizardIsTaskSelected('winfsp') then
       InstallWinFsp();
 #endif
-    if WizardIsTaskSelected('service') then
+    if WantService() then
       InstallService()
     else if ServiceInstalled() then
       // Unticked on an update: it goes.
       RemoveService();
-  end;
+  end
+  else if CurStep = ssDone then
+    Finished := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
