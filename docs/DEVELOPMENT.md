@@ -79,6 +79,34 @@ variables:
   still second before it, when the first picture arrived, every gap over
   2.5 refreshes and the first eight encodes.
 
+### Animation on a link
+
+The ignored `animation_on_a_link` test plays, the same way, a 1280×800
+window minimized and restored in a quarter of a second, after a still
+second in which the host sharpens the screen, six times. It runs at a
+fixed 30, 60 and 90 fps over localhost and through a link of 1 Gbit/s,
+300 Mbit/s and 100 Mbit/s with 1 to 3 ms of delay each way: a proxy that
+queues the bytes at that speed. The proxy listens on 127.0.0.2 at the
+host's own port, because the watcher opens the screen's connection at the
+port the host says it listens on.
+
+```powershell
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture --test-threads=1 motion_start::animation_on_a_link
+```
+
+For each animation it reports the pictures of it shown against the slots
+of the rate, when the first came, the longest time between two in slots
+(1 when none was lost), and when the last picture was shown; it also
+reports the bytes through the link and the still screen's rate. The
+stand-in codec makes pictures of the sizes this computer's H.264 encoder
+made at 1920×1080: 400 KB for each picture of the window, 600, 110 and
+70 KB for the three sharpenings of a still screen, then 55 KB for every
+repeat. It fails when an animation loses a slot at a rate the link
+carries with a fifth to spare. `MOTION_START_CODEC=real` uses this
+computer's codecs, without a bar; `MOTION_START_TRACE=1` traces as above.
+`ANIMATION_FPS=30,90` and `ANIMATION_LINKS=localhost,100` pick rates and
+links (by Mbit/s).
+
 The ignored `fixed_slots_on_this_screen` test counts the slots a fixed
 30, 60 and 120 fps get from this computer's own screen capture, waiting
 as 0.6.0 did and as the sender waits now.
