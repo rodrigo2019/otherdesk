@@ -326,6 +326,22 @@ here. Then it lists the stretches in which pictures kept coming late, with
 what else went on in each. Tracing copies a 16×16 corner of every hardware-decoded picture to
 see when it is decoded.
 
+## Checks
+
+Every pull request into `dev` or `main` runs
+[`.github/workflows/checks.yml`](../.github/workflows/checks.yml) on GitHub's
+Windows x64 computers: formatting, clippy with warnings as errors, and the
+tests. The same here:
+
+```powershell
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --no-fail-fast
+```
+
+Tests marked `#[ignore]` need a graphics card, a screen, WinFsp or time, and
+run only by hand.
+
 ## Building the setup
 
 Building the setup needs [Inno Setup](https://jrsoftware.org/isdl.php) 6.6 or

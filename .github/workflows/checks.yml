@@ -1,0 +1,54 @@
+# What a change must pass before it goes into dev or main. Releases are not
+# made here: scripts/release.ps1 makes them on a developer's computer.
+name: Checks
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Smaller builds: nobody debugs the runner's.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # Counts slots of a few milliseconds in real time, which a shared runner
+  # can't promise: it has a step of its own that doesn't fail the checks.
+  TIMING_TEST: a_fixed_rate_keeps_its_slots_on_a_coarse_capture_timer
+
+jobs:
+  windows:
+    name: Windows (clippy, format, tests)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the version rust-toolchain.toml pins.
+      - name: Rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --workspace --no-fail-fast -- --skip $env:TIMING_TEST
+      - name: Timing test (does not fail the checks)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo test --locked -p otherdesk-core --lib -- $env:TIMING_TEST
