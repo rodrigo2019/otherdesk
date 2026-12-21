@@ -6,6 +6,14 @@ under **This computer**.
 
 ---
 
+## Version 0.6.2 - December 21, 2026
+
+### A still screen at a fixed frame rate uses far less network
+
+When you choose **30**, **60**, **90** or **120** as the **Frame rate (fps)** under **Advanced** and the screen is still, the stream now sends almost nothing, with the picture as sharp as before. On a full HD screen that can be about 14 Mbit/s less at 30 fps and about 40 less at 90. Update the computer you connect to as well: that is where the pictures are made.
+
+---
+
 ## Version 0.6.1 - December 20, 2026
 
 ### A fixed frame rate stays fixed
