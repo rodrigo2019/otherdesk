@@ -972,8 +972,10 @@ struct MemoryScreensState {
     viewers: Vec<Arc<MemoryViewer>>,
     injected: Vec<InputEvent>,
     encoders: Vec<VideoOptions>,
-    /// The watchers' screens captures were asked to suit.
+    /// The watchers' screens captures were asked to suit, and did: one at
+    /// a time, as a monitor has one display mode.
     matched: Vec<(u32, u32)>,
+    mode_held: bool,
     /// Sound playing on this "computer", not captured yet.
     sound: VecDeque<f32>,
     /// Sound captures open now.
@@ -999,12 +1001,13 @@ impl MemoryScreens {
         self.lock().encoders.clone()
     }
 
-    /// Input replayed on this "screen" so far.
-    /// The watchers' screens captures were asked to suit, oldest first.
+    /// The watchers' screens captures were asked to suit, oldest first,
+    /// but for the times another capture already suited one.
     pub fn matched(&self) -> Vec<(u32, u32)> {
         self.lock().matched.clone()
     }
 
+    /// Input replayed on this "screen" so far.
     pub fn injected(&self) -> Vec<InputEvent> {
         self.lock().injected.clone()
     }
@@ -1036,7 +1039,7 @@ impl MemoryScreens {
 
 impl Screens for MemoryScreens {
     fn capture(&self, _monitor: Option<usize>) -> Result<Box<dyn Capture>> {
-        Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None }))
+        Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None, holds_mode: false }))
     }
 
     fn encoder(&self, _width: u32, _height: u32, options: &VideoOptions) -> Result<Box<dyn Encoder>> {
@@ -1144,6 +1147,15 @@ struct MemoryCapture {
     screens: MemoryScreens,
     seen: u64,
     frame: Option<Frame>,
+    holds_mode: bool,
+}
+
+impl Drop for MemoryCapture {
+    fn drop(&mut self) {
+        if self.holds_mode {
+            self.screens.lock().mode_held = false;
+        }
+    }
 }
 
 impl Capture for MemoryCapture {
@@ -1164,7 +1176,13 @@ impl Capture for MemoryCapture {
     }
 
     fn match_screen(&mut self, screen: (u32, u32)) {
-        self.screens.lock().matched.push(screen);
+        let mut st = self.screens.lock();
+        if !st.mode_held {
+            st.mode_held = true;
+            st.matched.push(screen);
+            drop(st);
+            self.holds_mode = true;
+        }
     }
 }
 
