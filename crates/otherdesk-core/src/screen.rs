@@ -25,9 +25,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use otherdesk_platform::{
-    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, Monitor, PlatformError, PointerShape, Rate,
-    SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture, SoundDecoder, SoundEncoder, SoundPlayer, VideoCodec,
-    VideoFormat, VideoFrame, VideoOptions, Viewer, video_size,
+    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, InputInjector, Monitor, PlatformError,
+    PointerShape, Rate, SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture, SoundDecoder, SoundEncoder,
+    SoundPlayer, VideoCodec, VideoFormat, VideoFrame, VideoOptions, Viewer, video_size,
 };
 use otherdesk_proto::{
     Acceleration, Adaptive, Engine, Fallback, FrameFeedback, Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate,
@@ -80,6 +80,14 @@ const MONITOR_WAIT: Duration = Duration::from_secs(1);
 const THUMBNAIL_EVERY: Duration = Duration::from_millis(350);
 /// The biggest thumbnail a watcher may ask for, and accept.
 const THUMBNAIL_MOST: (u32, u32) = (640, 400);
+/// How often the host looks whether the watcher may still see its screen.
+/// Refused twice in a row ends the stream: once could be a file read just
+/// as it was being replaced.
+const ACCESS_EVERY: Duration = Duration::from_millis(250);
+/// How long a stream cut off has to let go of the keys it holds by itself.
+const LET_GO: Duration = Duration::from_millis(500);
+/// How long a window's next stream waits for the one before to end.
+const END_WAIT: Duration = Duration::from_secs(2);
 /// How often the host looks whether its sound is still shared.
 const SOUND_CHECK_EVERY: Duration = Duration::from_millis(500);
 /// Wait after the sound couldn't be captured before trying again.
@@ -185,6 +193,12 @@ struct FromWatcher {
     thumbnails_ready: Mutex<Vec<(u8, Vec<u8>)>>,
     /// The watcher wants this computer's sound.
     sound: AtomicBool,
+    /// Replays the watcher's input, until it may send no more. What it
+    /// still held down is let go of as this goes.
+    injector: Mutex<Option<Box<dyn InputInjector>>>,
+    /// The streams that were here before this one are gone, and with them
+    /// the display mode they may have held.
+    rematch: AtomicBool,
 }
 
 impl FromWatcher {
@@ -208,6 +222,19 @@ impl FromWatcher {
     fn flow(&self) -> std::sync::MutexGuard<'_, Flow> {
         self.flow.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn injector(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn InputInjector>>> {
+        self.injector.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// No more pictures, sound or input: each thread of the stream ends at
+    /// its next step.
+    fn end(&self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+        self.switched.notify_all();
+    }
+
     /// Waits, a while at most, until the monitor the watcher asked for
     /// shows (or can't).
     fn wait_for_monitor(&self) {
@@ -288,8 +315,9 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
         ..Default::default()
     });
     *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
-    let mut injector = screens.injector().ok();
+    let injector = screens.injector().ok();
     let shortcuts = injector.as_ref().map(|i| i.shortcuts()).unwrap_or_default();
+    *from.injector() = injector;
     // Started the first time the watcher asks; ends with the stream.
     let mut thumbnailer = false;
     let thumbnail_screens = screens.clone();
@@ -298,10 +326,19 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
     let _ = reader.tcp().set_write_timeout(Some(WRITE_TIMEOUT));
     let out = Arc::new(ToWatcher(Mutex::new(ch.writer)));
     {
+        let (inner, from, socket) = (inner.clone(), from.clone(), reader.tcp().try_clone().ok());
+        let match_screen = request.match_screen;
+        spawn("otherdesk-screen-access", move || guard(&inner, remote, serial, &from, socket, match_screen));
+    }
+    {
         let (from, out) = (from.clone(), out.clone());
         spawn("otherdesk-screen-in", move || {
             let mut area = None;
             while let Ok(msg) = read_message(&mut reader) {
+                // Ended here, whatever the watcher still sends.
+                if from.done.load(Ordering::SeqCst) {
+                    break;
+                }
                 match msg {
                     Message::Keyframe => {
                         // Avoid using a potentially buffered frame as a reference.
@@ -356,7 +393,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                             trail.push_back((x, y));
                             *from.moved_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                         }
-                        if let Some(injector) = &mut injector {
+                        if let Some(injector) = from.injector().as_mut().filter(|_| !from.done.load(Ordering::SeqCst)) {
                             let now = *from.area.lock().unwrap_or_else(|e| e.into_inner());
                             if area != Some(now) {
                                 injector.set_area(now);
@@ -375,9 +412,8 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                     _ => {}
                 }
             }
-            drop(injector);
-            from.done.store(true, Ordering::SeqCst);
-            from.wake.notify_one();
+            drop(from.injector().take());
+            from.end();
         });
     }
     if out.put(&ScreenUpdate::Shortcuts(shortcuts)).is_ok() {
@@ -388,12 +424,59 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
         }
         let _ = stream(&*screens, capture, &out, &from, &request);
     }
-    from.done.store(true, Ordering::SeqCst);
+    from.end();
     out.0.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
 
     inner.state().audio_links.remove(&(remote, serial));
     inner.state().watchers.retain(|(s, _)| *s != serial);
     inner.changed();
+}
+
+/// Ends a live stream once `remote` may no longer see this screen: it was
+/// unpaired, or the screen is no longer shared. Also tells it when the
+/// streams that were here before it are gone.
+fn guard(
+    inner: &Inner,
+    remote: DeviceId,
+    serial: u64,
+    from: &FromWatcher,
+    socket: Option<TcpStream>,
+    match_screen: bool,
+) {
+    let before = || inner.state().watchers.iter().any(|(s, _)| *s < serial);
+    let mut overlaps = match_screen && before();
+    let mut refused = 0;
+    while refused < 2 {
+        std::thread::sleep(ACCESS_EVERY);
+        if from.done.load(Ordering::SeqCst) {
+            break;
+        }
+        if overlaps && !before() {
+            overlaps = false;
+            from.rematch.store(true, Ordering::SeqCst);
+            from.wake.notify_one();
+        }
+        // The person's Otherdesk, another process, changes the files. One
+        // that can't be read leaves what was known.
+        if inner.screen_host {
+            inner.reload();
+        }
+        let allowed = inner.state().paired.contains(&remote) && inner.settings().share_screen;
+        refused = if allowed { 0 } else { refused + 1 };
+    }
+    from.end();
+    // Not through the writer: it may be in the middle of a picture.
+    if let Some(socket) = socket {
+        let _ = socket.shutdown(Shutdown::Both);
+    }
+    // The thread replaying input is best placed to let go of what is held:
+    // it is on the desktop Windows shows. But closing the connection
+    // doesn't always wake it.
+    let ended = Instant::now();
+    while ended.elapsed() < LET_GO && from.injector().is_some() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(from.injector().take());
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -530,6 +613,9 @@ fn stream(
                 exact_rows = None;
             }
             from.monitor_switched();
+        }
+        if from.rematch.swap(false, Ordering::SeqCst) {
+            capture.match_screen(request.most);
         }
         if pace.wait(from) {
             continue;
@@ -1281,8 +1367,8 @@ fn present(
 }
 
 /// Shows `peer`'s screen in `viewer` until the connection ends or
-/// `stopping` is set; `closer` gets the connection so another thread can
-/// end it sooner. (Shutting a socket down from another thread doesn't
+/// `stream` is told to stop; its `closer` gets the connection so another
+/// thread can end it sooner. (Shutting a socket down from another thread doesn't
 /// always work on Windows, but the other side sends something every
 /// [`IDLE_EVERY`] at least, so `stopping` is seen soon after anyway.)
 fn watch(
@@ -1290,11 +1376,14 @@ fn watch(
     peer: DeviceId,
     name: &str,
     viewer: &Arc<dyn Viewer>,
-    closer: &Mutex<Option<TcpStream>>,
-    stopping: &AtomicBool,
-    hearing: &Arc<Hearing>,
+    stream: &Stream,
 ) -> crate::Result<()> {
+    let Stream { closer, stopping, hearing, turn, .. } = stream;
     let screens = inner.screens.clone().ok_or(PlatformError::Unsupported)?;
+    // The window stops sending input, offering monitors and sound, however
+    // this ends; and before it starts, if the stream before didn't.
+    let window = Window { viewer: viewer.as_ref(), hearing, turn };
+    window.clear();
     let online = inner.internet().is_some();
     let (connected, known, over_internet) = {
         let st = inner.state();
@@ -1357,6 +1446,7 @@ fn watch(
         }
         writer.shutdown();
     });
+    let Some(taking) = window.take().filter(|_| !stopping.load(Ordering::SeqCst)) else { return Ok(()) };
     let input = out.clone();
     let trace = trace::get();
     let moved = Mutex::new(None::<Instant>);
@@ -1410,34 +1500,18 @@ fn watch(
         choice.wanted.store(on, Ordering::SeqCst);
         choice.ask();
     })));
-    // The window stops sending input, offering monitors and sound, however
-    // this ends.
-    struct TakeInput<'a>(&'a dyn Viewer, &'a Hearing);
-    impl Drop for TakeInput<'_> {
-        fn drop(&mut self) {
-            self.0.set_input(None);
-            self.0.set_pick(None);
-            self.0.set_thumbnails(None);
-            self.0.set_sound(None);
-            self.0.monitors(&[], 0);
-            self.0.shortcuts(&[]);
-            self.0.sound(None);
-            self.0.signal(None);
-            self.1.asking().1 = None;
-        }
-    }
-    let _input = TakeInput(viewer.as_ref(), hearing);
+    drop(taking);
     // What the stream carries, measured as it comes and forgotten when it
     // ends.
-    struct Measured<'a>(&'a Inner, DeviceId);
+    struct Measured<'a>(&'a Inner, DeviceId, &'a Turn);
     impl Drop for Measured<'_> {
         fn drop(&mut self) {
-            if self.0.state().streams.remove(&self.1).is_some() {
+            if self.2.now().is_some() && self.0.state().streams.remove(&self.1).is_some() {
                 self.0.changed();
             }
         }
     }
-    let _measured = Measured(inner, peer);
+    let _measured = Measured(inner, peer, turn);
     let mut meter = StreamMeter::new(Instant::now());
     let mut known_encoder = None;
 
@@ -1471,6 +1545,9 @@ fn watch(
         }
         let (arrived, read, update) = updates.recv().map_err(std::io::Error::other)?;
         let update = update?;
+        if stopping.load(Ordering::SeqCst) {
+            break;
+        }
         if let Some(t) = trace {
             // What else comes on the pictures' own connection, ahead of them.
             let read = read.as_secs_f64() * 1000.;
@@ -1591,6 +1668,10 @@ fn watch(
                         .ok_or(PlatformError::Unsupported),
                     _ => unreachable!(),
                 };
+                // The window may be the next stream's by now.
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
                 // A decoder that buffers output has no unambiguous base for
                 // a copy. Recover with an ordinary keyframe if a copy arrives.
                 if !matches!(decoded, Ok(Some(_))) {
@@ -1714,6 +1795,71 @@ fn watch(
         }
     }
     Ok(())
+}
+
+/// Whose a window is: a stream that starts takes it from the one before,
+/// which may be slow to see that it should end and must not undo what the
+/// new one set up by then.
+struct Turn {
+    window: Arc<Mutex<Turns>>,
+    mine: u64,
+}
+
+#[derive(Default)]
+struct Turns {
+    /// The latest stream started for the window.
+    latest: u64,
+    /// A stream gave the window somewhere to send input.
+    filled: bool,
+}
+
+impl Turn {
+    fn next(window: &Arc<Mutex<Turns>>) -> Self {
+        let mut turns = window.lock().unwrap_or_else(|e| e.into_inner());
+        turns.latest += 1;
+        Turn { window: window.clone(), mine: turns.latest }
+    }
+
+    /// The window, while it is still this stream's: no other can take it
+    /// until this is dropped.
+    fn now(&self) -> Option<std::sync::MutexGuard<'_, Turns>> {
+        Some(self.window.lock().unwrap_or_else(|e| e.into_inner())).filter(|t| t.latest == self.mine)
+    }
+}
+
+/// What a stream sets up in its window, and clears as it ends.
+struct Window<'a> {
+    viewer: &'a dyn Viewer,
+    hearing: &'a Hearing,
+    turn: &'a Turn,
+}
+
+impl Window<'_> {
+    fn take(&self) -> Option<std::sync::MutexGuard<'_, Turns>> {
+        let mut turns = self.turn.now()?;
+        turns.filled = true;
+        Some(turns)
+    }
+
+    fn clear(&self) {
+        self.hearing.asking().1 = None;
+        let Some(mut turns) = self.turn.now().filter(|t| t.filled) else { return };
+        turns.filled = false;
+        self.viewer.set_input(None);
+        self.viewer.set_pick(None);
+        self.viewer.set_thumbnails(None);
+        self.viewer.set_sound(None);
+        self.viewer.monitors(&[], 0);
+        self.viewer.shortcuts(&[]);
+        self.viewer.sound(None);
+        self.viewer.signal(None);
+    }
+}
+
+impl Drop for Window<'_> {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 /// What a viewer shows of the stream into it: the quality of the
@@ -1855,6 +2001,10 @@ struct View {
     computer: DeviceId,
     viewer: Arc<dyn Viewer>,
     stream: Option<Stream>,
+    turns: Arc<Mutex<Turns>>,
+    /// The stream before, told to end then: the next one waits for it, so
+    /// the window and the other computer's display mode are free.
+    ending: Option<(Arc<OnceLock<Option<u16>>>, Instant)>,
     /// When the desktop stopped showing.
     left_at: Option<Instant>,
     retry_at: Option<Instant>,
@@ -1869,6 +2019,7 @@ struct View {
     waking: Option<(Instant, Instant)>,
 }
 
+#[derive(Clone)]
 struct Stream {
     /// What it asked the other computer for.
     settings: StreamSettings,
@@ -1879,6 +2030,7 @@ struct Stream {
     /// Set on completion, with the incompatible protocol if one answered.
     finished: Arc<OnceLock<Option<u16>>>,
     hearing: Arc<Hearing>,
+    turn: Arc<Turn>,
 }
 
 impl Stream {
@@ -1891,6 +2043,19 @@ impl Stream {
 }
 
 impl View {
+    fn end_stream(&mut self) {
+        if let Some(s) = self.stream.take() {
+            s.stop();
+            self.ending = Some((s.finished, Instant::now()));
+        }
+    }
+
+    /// Whether the stream before still has to end, for so long at most.
+    fn ending(&mut self) -> bool {
+        self.ending = self.ending.take().filter(|(done, told)| done.get().is_none() && told.elapsed() < END_WAIT);
+        self.ending.is_some()
+    }
+
     fn status(&mut self, text: String) {
         if self.told != text {
             self.viewer.status(&text);
@@ -1966,6 +2131,8 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
                             computer: *computer,
                             viewer,
                             stream: None,
+                            turns: Arc::default(),
+                            ending: None,
                             left_at: None,
                             retry_at: None,
                             incompatible: None,
@@ -2009,17 +2176,15 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
                 view.told.clear();
             }
             // Asked for another quality: start again, right away.
-            if let Some(s) = view.stream.as_ref().filter(|s| s.settings.restarts_for(&stream_settings)) {
-                s.stop();
-                view.stream = None;
+            if view.stream.as_ref().is_some_and(|s| s.settings.restarts_for(&stream_settings)) {
+                view.end_stream();
                 view.retry_at = None;
             }
             // Over the internet, and connected on the local network now:
             // start again there, right away.
             let closer = matches!(route, Some(Route::Lan(_)));
-            if let Some(s) = view.stream.as_ref().filter(|s| closer && s.route == Some(Route::Internet)) {
-                s.stop();
-                view.stream = None;
+            if view.stream.as_ref().is_some_and(|s| closer && s.route == Some(Route::Internet)) {
+                view.end_stream();
                 view.retry_at = None;
             }
             if view.pinned != Some(stream_settings.overlay) {
@@ -2061,12 +2226,10 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
                     None => format!("{name} isn't connected"),
                 });
             }
+            let ending = view.ending();
             match (&view.stream, (connected || known) && (visible || lingering)) {
-                (Some(s), false) => {
-                    s.stop();
-                    view.stream = None;
-                }
-                (None, true) if visible && view.retry_at.is_none_or(|t| now >= t) => {
+                (Some(_), false) => view.end_stream(),
+                (None, true) if visible && !ending && view.retry_at.is_none_or(|t| now >= t) => {
                     // Not connected, it's a quiet try at its screen host:
                     // what the window says stays.
                     if connected {
@@ -2078,7 +2241,8 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
             }
         }
         drop(node);
-        let _ = desktops.wait_change(CHECK_EVERY);
+        let soon = views.values().any(|v| v.ending.is_some());
+        let _ = desktops.wait_change(if soon { Duration::from_millis(20) } else { CHECK_EVERY });
     }
     for view in views.values() {
         if let Some(s) = &view.stream {
@@ -2108,26 +2272,26 @@ fn start_stream(inner: &Arc<Inner>, view: &mut View, name: &str, quietly: bool) 
         stopping: Arc::default(),
         finished: Arc::default(),
         hearing: Arc::new(Hearing::new(settings.sound)),
+        turn: Arc::new(Turn::next(&view.turns)),
     };
-    let (closer, stopping, finished) = (stream.closer.clone(), stream.stopping.clone(), stream.finished.clone());
-    let hearing = stream.hearing.clone();
+    let this = stream.clone();
     let (inner, viewer, peer, name) = (inner.clone(), view.viewer.clone(), view.computer, name.to_owned());
     // A failure waits a little before the next try.
     view.retry_at = Some(Instant::now() + RETRY_AFTER);
     spawn("otherdesk-screen", move || {
-        let result = watch(&inner, peer, &name, &viewer, &closer, &stopping, &hearing);
+        let result = watch(&inner, peer, &name, &viewer, &this);
         drop(inner);
         let version = match result {
             Err(crate::Error::Version(v)) => Some(v),
             result => {
-                if !stopping.load(Ordering::SeqCst) && !(quietly && result.is_err()) {
+                if !this.stopping.load(Ordering::SeqCst) && !(quietly && result.is_err()) {
                     let why = result.err().map_or_else(|| "the connection ended".to_owned(), |e| e.to_string());
                     viewer.status(&format!("Can't show {name}'s screen: {why}"));
                 }
                 None
             }
         };
-        let _ = finished.set(version);
+        let _ = this.finished.set(version);
     });
     stream
 }
@@ -2825,6 +2989,7 @@ mod tests {
             generation: u8,
             delayed: Option<Vec<u8>>,
             polls: u8,
+            since: Instant,
             submitted: u8,
             produced: bool,
         }
@@ -2867,6 +3032,7 @@ mod tests {
                 }
                 if self.path == Path::Poll {
                     self.polls = 0;
+                    self.since = Instant::now();
                     assert!(self.delayed.replace(packet).is_none());
                     return Ok(Vec::new());
                 }
@@ -2883,7 +3049,9 @@ mod tests {
                     return Ok(Vec::new());
                 }
                 self.polls += 1;
-                if self.polls <= 8 {
+                // Eight polls take 16 ms. On a busy computer they can take
+                // longer than a stream waits for any encoder.
+                if self.polls <= 8 && self.since.elapsed() < Duration::from_millis(40) {
                     return Ok(Vec::new());
                 }
                 self.produced = true;
@@ -2917,6 +3085,7 @@ mod tests {
                     generation: calls.len() as u8,
                     delayed: None,
                     polls: 0,
+                    since: Instant::now(),
                     submitted: 0,
                     produced: false,
                 }))
@@ -3431,6 +3600,243 @@ mod tests {
         fn frame(&self) -> Option<&Frame> {
             Some(&self.0)
         }
+    }
+
+    /// `home`'s screen host, as the Otherdesk service runs it beside the
+    /// person's Otherdesk.
+    fn screen_host(home: &std::path::Path, screens: &MemoryScreens) -> Node {
+        Node::start_screen_host(NodeConfig {
+            name: "host".into(),
+            home: home.to_owned(),
+            port: Some(0),
+            discovery: false,
+            local_only: true,
+            clipboard: None,
+            screens: Some(Arc::new(screens.clone())),
+            desktops: None,
+            mounter: None,
+            updater: None,
+        })
+        .unwrap()
+    }
+
+    /// Asks `host` for its screen as `me`, on a connection that only the
+    /// test, or `host`, ends.
+    fn dial_screen(host: &Node, me: &Node, screen: (u16, u16)) -> Channel {
+        let tcp = TcpStream::connect(crate::node::tests::addr(host)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut ch = secure::connect(tcp, &me.0.me).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { trusted: true, .. }));
+        let watch = Message::Watch {
+            width: screen.0,
+            height: screen.1,
+            quality: StreamQuality::Max,
+            in_flight: 2,
+            codecs: vec![VideoCodec::H264],
+            match_screen: true,
+            sound: Some(true),
+            places: false,
+            adaptive: Some(Adaptive::Detail),
+            tuning: Some(StreamTuning::default()),
+        };
+        write_message(&mut ch.writer, &watch).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::ScreenReady(_)));
+        ch
+    }
+
+    #[test]
+    fn a_live_stream_and_its_input_end_once_access_is_taken_back() {
+        for from_service in [false, true] {
+            for unpair in [false, true] {
+                let what = format!("from_service={from_service} unpair={unpair}");
+                let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+                let (screens_app, screens_host) = (MemoryScreens::new(), MemoryScreens::new());
+                let app = node_with_screens(ha.path(), "host", &screens_app, &MemoryDesktops::new(&["Main"]));
+                let watcher = crate::node::tests::node(hb.path(), "watcher");
+                pair(&app, &watcher);
+                let service = from_service.then(|| screen_host(ha.path(), &screens_host));
+                let (host, screens) = if let Some(s) = &service { (s, &screens_host) } else { (&app, &screens_app) };
+                screens.set_screen(Frame::filled(8, 8, [1, 2, 3, 255]));
+
+                // It keeps its connection open and goes on sending input,
+                // whatever it hears.
+                let mut ch = dial_screen(host, &watcher, (1920, 1080));
+                let key = |pressed| InputEvent::Key { usage: 0xE1, pressed };
+                write_message(&mut ch.writer, &Message::Input(key(true))).unwrap();
+                wait_for("input before", || screens.injected() == [key(true)]);
+                // Not cut off while nothing changes.
+                std::thread::sleep(Duration::from_millis(700));
+                assert_eq!(host.snapshot().watched_by.len(), 1, "{what}");
+
+                if unpair {
+                    app.unpair(watcher.id()).unwrap();
+                } else {
+                    app.set_settings(Settings { share_screen: false, ..app.settings() }).unwrap();
+                }
+                let changed = Instant::now();
+                let mut x = 0;
+                let mut push = |ch: &mut Channel| {
+                    x += 1;
+                    let _ = write_message(&mut ch.writer, &Message::Input(InputEvent::MouseTo { x, y: 0 }));
+                };
+                while !host.snapshot().watched_by.is_empty() || screens.injected().last() != Some(&key(false)) {
+                    assert!(changed.elapsed() < Duration::from_secs(3), "{what}: still streaming");
+                    push(&mut ch);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let replayed = screens.injected().len();
+                for _ in 0..30 {
+                    push(&mut ch);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(screens.injected().len(), replayed, "{what}: input after the end");
+                if let Some(s) = service {
+                    s.shutdown();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_screen_host_stops_sound_live_and_outlasts_files_it_cannot_read() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let screens = MemoryScreens::new();
+        let app = node_with_screens(ha.path(), "host", &MemoryScreens::new(), &MemoryDesktops::new(&["Main"]));
+        let watcher = crate::node::tests::node(hb.path(), "watcher");
+        pair(&app, &watcher);
+        let host = screen_host(ha.path(), &screens);
+        screens.set_screen(Frame::filled(8, 8, [1, 2, 3, 255]));
+        let mut ch = dial_screen(&host, &watcher, (1920, 1080));
+        wait_for("its sound captured", || screens.capturing_sound());
+
+        app.set_settings(Settings { share_sound: false, ..app.settings() }).unwrap();
+        let changed = Instant::now();
+        wait_for("its sound to stop", || !screens.capturing_sound());
+        assert!(changed.elapsed() < Duration::from_secs(3), "{:?}", changed.elapsed());
+        app.set_settings(Settings { share_sound: true, ..app.settings() }).unwrap();
+        wait_for("its sound again", || screens.capturing_sound());
+
+        // Half written, say: what was known before stands.
+        let files = ["paired.json", "settings.json"].map(|f| ha.path().join(f));
+        let kept = files.each_ref().map(|f| std::fs::read(f).unwrap());
+        for f in &files {
+            std::fs::write(f, b"{").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        for (f, bytes) in files.iter().zip(kept) {
+            std::fs::write(f, bytes).unwrap();
+        }
+        let key = InputEvent::Key { usage: 4, pressed: true };
+        write_message(&mut ch.writer, &Message::Input(key.clone())).unwrap();
+        wait_for("input still replayed", || screens.injected() == [key.clone()]);
+        assert_eq!(host.snapshot().watched_by.len(), 1);
+        assert!(screens.capturing_sound());
+        host.shutdown();
+    }
+
+    #[test]
+    fn a_stream_gets_the_display_mode_once_the_one_before_lets_go_of_it() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let screens = MemoryScreens::new();
+        let host = node_with_screens(ha.path(), "host", &screens, &MemoryDesktops::new(&["Main"]));
+        let watcher = crate::node::tests::node(hb.path(), "watcher");
+        pair(&host, &watcher);
+        screens.set_screen(Frame::filled(8, 8, [1, 2, 3, 255]));
+        let before = dial_screen(&host, &watcher, (1920, 1080));
+        wait_for("the first to choose the mode", || screens.matched() == [(1920, 1080)]);
+        let _after = dial_screen(&host, &watcher, (1920, 1200));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(screens.matched(), [(1920, 1080)], "two held the mode at once");
+        before.writer.shutdown();
+        wait_for("the second to choose the mode", || screens.matched() == [(1920, 1080), (1920, 1200)]);
+    }
+
+    #[test]
+    fn a_restarted_stream_keeps_its_window_when_the_one_before_ends_late() {
+        /// Its first decoder can be held for a while in the middle of a
+        /// picture, as a stream slow to see that it should end.
+        #[derive(Clone)]
+        struct Slow(MemoryScreens, Arc<Hold>);
+        #[derive(Default)]
+        struct Hold {
+            made: AtomicBool,
+            next: Mutex<Option<Duration>>,
+            held: AtomicBool,
+            over: AtomicBool,
+        }
+        struct Held(Box<dyn Decoder>, Arc<Hold>);
+        impl Decoder for Held {
+            fn decode(&mut self, data: &[u8], w: u32, h: u32) -> otherdesk_platform::Result<Option<Frame>> {
+                let hold = self.1.next.lock().unwrap().take();
+                if let Some(time) = hold {
+                    self.1.held.store(true, Ordering::SeqCst);
+                    std::thread::sleep(time);
+                    self.1.over.store(true, Ordering::SeqCst);
+                }
+                self.0.decode(data, w, h)
+            }
+        }
+        impl Screens for Slow {
+            fn capture(&self, monitor: Option<usize>) -> otherdesk_platform::Result<Box<dyn Capture>> {
+                self.0.capture(monitor)
+            }
+            fn encoder(&self, w: u32, h: u32, o: &VideoOptions) -> otherdesk_platform::Result<Box<dyn Encoder>> {
+                self.0.encoder(w, h, o)
+            }
+            fn decoder(&self, format: VideoFormat) -> otherdesk_platform::Result<Box<dyn Decoder>> {
+                let decoder = self.0.decoder(format)?;
+                Ok(if self.1.made.swap(true, Ordering::SeqCst) {
+                    decoder
+                } else {
+                    Box::new(Held(decoder, self.1.clone()))
+                })
+            }
+            fn viewer(&self, title: &str, d: Option<&DesktopId>) -> otherdesk_platform::Result<Arc<dyn Viewer>> {
+                self.0.viewer(title, d)
+            }
+            fn injector(&self) -> otherdesk_platform::Result<Box<dyn InputInjector>> {
+                self.0.injector()
+            }
+        }
+        // Within the time the next stream waits, and beyond it.
+        let check = |time: Duration| {
+            let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (slow, screens_b) = (Slow(MemoryScreens::new(), Arc::default()), MemoryScreens::new());
+            let desks = MemoryDesktops::new(&["Main", "Laptop"]);
+            let a = node_with_screens(ha.path(), "desk-a", &slow, &desks);
+            let b = node_with_screens(hb.path(), "desk-b", &screens_b, &MemoryDesktops::new(&["Main"]));
+            pair(&a, &b);
+            screens_b.set_screen(Frame::filled(8, 8, [1, 0, 0, 255]));
+            let laptop = desks.id(1);
+            a.set_desktop(&laptop, Some(b.id())).unwrap();
+            desks.switch_to(1);
+            wait_for("a picture", || viewer_on(&slow.0, &laptop).is_some_and(|v| v.frame().is_some()));
+            let viewer = viewer_on(&slow.0, &laptop).unwrap();
+
+            *slow.1.next.lock().unwrap() = Some(time);
+            screens_b.set_screen(Frame::filled(8, 8, [2, 0, 0, 255]));
+            wait_for("the first stream held", || slow.1.held.load(Ordering::SeqCst));
+            let stream = StreamSettings { in_flight: 1, ..a.settings().stream };
+            a.set_settings(Settings { stream, ..a.settings() }).unwrap();
+            let last = Frame::filled(8, 8, [3, 0, 0, 255]);
+            screens_b.set_screen(last.clone());
+            wait_for("the first stream over", || slow.1.over.load(Ordering::SeqCst));
+            wait_for("the second stream's picture", || viewer.frame() == Some(last.clone()));
+            // What the first one had left to do is long done.
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(viewer.frame(), Some(last), "{time:?}: an old picture");
+            assert!(viewer.sound_shown().is_some(), "{time:?}: no sound button");
+            assert!(viewer.ask_thumbnails(None), "{time:?}: no monitors to pick");
+            let key = InputEvent::Key { usage: 4, pressed: true };
+            assert!(viewer.input(key.clone()), "{time:?}: the window sends no input");
+            wait_for("the input there", || screens_b.injected().contains(&key));
+        };
+        std::thread::scope(|scope| {
+            for time in [Duration::from_millis(900), END_WAIT + Duration::from_millis(900)] {
+                scope.spawn(move || check(time));
+            }
+        });
     }
 
     #[test]
