@@ -71,8 +71,7 @@ impl Pacer {
         self.next
     }
 
-    /// A fixed rate waited out a whole slot without a new picture and
-    /// repeats the last one now: the next slot starts here.
+    /// A fixed rate's slot ends at `now`: the next one starts there.
     pub fn due(&mut self, now: Instant) {
         self.next = now;
         self.drain = None;
