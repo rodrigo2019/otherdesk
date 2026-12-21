@@ -26,7 +26,9 @@ pub(crate) struct Discovery {
 
 impl Discovery {
     pub fn start(me: &Identity, port: u16, mut on_found: impl FnMut(Found) + Send + 'static) -> Result<Self> {
-        let daemon = ServiceDaemon::new()?;
+        // Stopped again if a step below fails.
+        let discovery = Discovery { daemon: ServiceDaemon::new()? };
+        let daemon = &discovery.daemon;
         let id_hex = me.id.to_hex();
         // Instance names must be unique on the network; the name alone isn't.
         let instance = format!("{} {}", me.name, &id_hex[..8]);
@@ -68,7 +70,7 @@ impl Discovery {
                 }
             }
         })?;
-        Ok(Discovery { daemon })
+        Ok(discovery)
     }
 }
 
