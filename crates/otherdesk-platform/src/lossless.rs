@@ -202,6 +202,9 @@ impl LosslessDecoder {
 
 impl Decoder for LosslessDecoder {
     fn decode(&mut self, data: &[u8], width: u32, height: u32) -> Result<Option<Frame>> {
+        if !Frame::plausible(width, height) {
+            return Err(bad("no screen is that size"));
+        }
         let grid = Grid::new(width, height);
         let take = |data: &mut &[u8], n: usize| -> Result<Vec<u8>> {
             let (head, rest) = data.split_at_checked(n).ok_or_else(|| bad("cut short"))?;
@@ -235,6 +238,9 @@ impl Decoder for LosslessDecoder {
             return Err(bad("parts don't match the squares"));
         }
 
+        if keyframe && changed.len() != grid.count() {
+            return Err(bad("a whole picture with squares missing"));
+        }
         if keyframe && self.frame.as_ref().is_none_or(|f| (f.width, f.height) != (width, height)) {
             self.frame = Some(Frame::filled(width, height, [0, 0, 0, 255]));
         }
@@ -327,6 +333,26 @@ mod tests {
         let change = enc.encode(&noisy(w, h, 2), false).unwrap();
         assert!(LosslessDecoder::new().decode(&change, w, h).is_err());
         assert!(LosslessDecoder::new().decode(&change[..3], w, h).is_err());
+    }
+
+    #[test]
+    fn sizes_and_whole_pictures_are_checked_before_making_room() {
+        // One that says nothing of the squares it should have.
+        let empty = |across: u16, down: u16| {
+            let mut data = vec![KEYFRAME];
+            data.extend(across.to_be_bytes());
+            data.extend(down.to_be_bytes());
+            data.extend(vec![0; (usize::from(across) * usize::from(down)).div_ceil(8)]);
+            data.push(0);
+            data
+        };
+        assert!(LosslessDecoder::new().decode(&empty(2, 1), 128, 64).is_err());
+        for (w, h) in [(65_535, 65_535), (65_535, 16), (0, 64), (64, 0)] {
+            let grid = Grid::new(w, h);
+            let mut dec = LosslessDecoder::new();
+            assert!(dec.decode(&empty(grid.across as u16, grid.down as u16), w, h).is_err(), "{w}x{h}");
+            assert!(dec.frame.is_none(), "{w}x{h}");
+        }
     }
 
     #[test]

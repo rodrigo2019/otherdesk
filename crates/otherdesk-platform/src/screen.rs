@@ -21,7 +21,20 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+/// The longest side, and the most pixels, of a picture another computer may
+/// send: more than an 8K screen (7680×4320), held either way.
+const MOST_SIDE: u32 = 16_384;
+const MOST_PIXELS: u64 = 8192 * 8192;
+
 impl Frame {
+    /// Whether a screen could be this size, before making room for a
+    /// picture that says it is.
+    pub fn plausible(width: u32, height: u32) -> bool {
+        (1..=MOST_SIDE).contains(&width)
+            && (1..=MOST_SIDE).contains(&height)
+            && u64::from(width) * u64::from(height) <= MOST_PIXELS
+    }
+
     pub fn new(width: u32, height: u32) -> Self {
         Frame { width, height, bgra: vec![0; width as usize * height as usize * 4] }
     }
@@ -982,6 +995,7 @@ struct MemoryScreensState {
     capturing: usize,
     /// Sound its speakers played, from other computers.
     heard: Vec<f32>,
+    no_speakers: bool,
 }
 
 impl MemoryScreens {
@@ -1025,6 +1039,11 @@ impl MemoryScreens {
     /// Whether its sound is being captured now.
     pub fn capturing_sound(&self) -> bool {
         self.lock().capturing > 0
+    }
+
+    /// Plugs its speakers in, or pulls them out for the next to use them.
+    pub fn plug_speakers(&self, there: bool) {
+        self.lock().no_speakers = !there;
     }
 
     /// The sound its speakers played so far, from other computers.
@@ -1082,6 +1101,9 @@ impl Screens for MemoryScreens {
     }
 
     fn speakers(&self) -> Result<Box<dyn SoundPlayer>> {
+        if self.lock().no_speakers {
+            return Err(PlatformError::Os("no sound output".into()));
+        }
         Ok(Box::new(MemorySpeakers(self.clone())))
     }
 }
