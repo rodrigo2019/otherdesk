@@ -11,7 +11,7 @@ What people using the app see of each version is in
 
 ### Added
 
-- With `OTHERDESK_STREAM_TRACE` naming a file, the computer watching a screen writes a line for every picture (when it came, how long the network was waited on for it, its size, when the graphics chip had decoded it and when the window had drawn it), for every report the other computer sends about its own side and for every mouse button or key sent, without which one. `scripts/stream-trace.py` lists the pictures after each press, to tell a picture that came late from one shown late.
+- With `OTHERDESK_STREAM_TRACE` naming a file, the computer watching a screen writes a line for every picture (when it came, how long the network was waited on for it, its size, when the graphics chip had decoded it and when the window had drawn it), for every report the other computer sends about its own side, for the thumbnails and pointer shapes that come with the pictures, for what it asks of the other computer, and for every mouse button or key sent (without which one) and every tenth of a second the pointer moves. `scripts/stream-trace.py` lists the pictures after each press, to tell a picture that came late from one shown late, and the stretches in which pictures kept coming late, with what else went on in each.
 
 ### Changed
 

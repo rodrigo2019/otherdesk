@@ -7,7 +7,9 @@ pictures grow after small ones), the pictures of the time after it: when
 each came, how much later than the one before, its size, and how long
 after coming it was decoded and drawn. A picture that comes late was late
 on the other computer or the network; one that comes on time and is drawn
-late was late here.
+late was late here. Then the stretches in which pictures kept coming late,
+with what else went on in each: thumbnails of the monitors coming, the
+pointer moving, what this computer asked for.
 """
 
 import re
@@ -15,7 +17,7 @@ import sys
 
 
 def parse(path):
-    pics, inputs, reports, fps = {}, [], [], None
+    pics, inputs, reports, fps, others = {}, [], [], None, []
     for line in open(path, encoding="utf-8", errors="replace"):
         head, _, rest = line.strip().partition(" ")
         try:
@@ -28,8 +30,7 @@ def parse(path):
             m = re.search(r"fps: Fps(\d+)", rest)
             fps = int(m.group(1)) if m else None
             # A new stream numbers its pictures from 0 again.
-            pics = {k: v for k, v in pics.items() if False}
-            inputs, reports = [], []
+            pics, inputs, reports, others = {}, [], [], []
         elif what == "pic":
             pics[int(fields["n"])] = {
                 "t": t,
@@ -44,7 +45,30 @@ def parse(path):
             inputs.append((t, rest.split()[0]))
         elif what == "report":
             reports.append((t, rest))
-    return [pics[n] for n in sorted(pics)], inputs, reports, fps
+        if what in ("thumbnail", "ask", "pointer", "monitors", "status", "idle") or (what, rest) == ("input", "move"):
+            others.append((t, "move" if what == "input" else what, rest))
+    return [pics[n] for n in sorted(pics)], inputs, reports, fps, others
+
+
+def stretches(pics, slot):
+    """Runs of pictures that came over 1.5 slots after the one before, no
+    more than a second apart: (first, last, the waits)."""
+    out = []
+    for a, b in zip(pics, pics[1:]):
+        wait = b["t"] - a["t"]
+        if wait <= 1.5 * slot:
+            continue
+        if out and b["t"] - out[-1][1] <= 1000:
+            out[-1][1] = b["t"]
+            out[-1][2].append((b["t"], wait))
+        else:
+            out.append([a["t"], b["t"], [(b["t"], wait)]])
+    return [s for s in out if len(s[2]) >= 4]
+
+
+def median(xs):
+    xs = sorted(xs)
+    return xs[len(xs) // 2] if xs else float("nan")
 
 
 def starts(pics, inputs):
@@ -69,7 +93,7 @@ def starts(pics, inputs):
 def main():
     path = sys.argv[1]
     span = float(sys.argv[2]) if len(sys.argv) > 2 else 600.0
-    pics, inputs, reports, fps = parse(path)
+    pics, inputs, reports, fps, others = parse(path)
     slot = 1000.0 / fps if fps else None
     print(f"{len(pics)} pictures, {len(inputs)} presses, fixed fps: {fps}")
     worst = []
@@ -109,6 +133,25 @@ def main():
         for still, c, d, n in worst:
             s = "?" if still is None else f"{still / 1000:.1f}"
             print(f"{s:>8} {n:>9} {c / slot:8.1f}x {d / slot:9.1f}x")
+    if not slot:
+        return
+    print("\n== stretches of pictures coming late (over 1.5 slots, four or more within a second of each other)")
+    print(f"{'from s':>8} {'to s':>8} {'late':>5} {'wait ms':>8} {'every ms':>9} {'KB':>6}  meanwhile")
+    for first, last, waits in stretches(pics, slot):
+        every = median(b[0] - a[0] for a, b in zip(waits, waits[1:]))
+        size = median(p["bytes"] for p in pics if first <= p["t"] <= last) / 1024
+        seen = {}
+        for t, what, rest in others:
+            if first - 500 <= t <= last:
+                key = f"{what} {rest}" if what == "ask" else what
+                seen[key] = seen.get(key, 0) + 1
+        meanwhile = ", ".join(f"{n} x {k}" for k, n in sorted(seen.items())) or "nothing else"
+        print(
+            f"{first / 1000:8.1f} {last / 1000:8.1f} {len(waits):5} {median(w for _, w in waits):8.0f} "
+            f"{every:9.0f} {size:6.1f}  {meanwhile}"
+        )
+    quiet = [t for t, what, _ in others if what == "thumbnail"]
+    print(f"thumbnails came {len(quiet)} times in all")
 
 
 if __name__ == "__main__":

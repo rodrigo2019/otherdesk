@@ -4,11 +4,14 @@
 //! appends a line for each picture: when it came and how long the network
 //! was waited on for it, its size, how long the decoder's call took, when
 //! the graphics chip had decoded it and when the window had drawn it; and
-//! a line for each report the other computer sends about its own side, and
-//! for each mouse button or key sent to it. That tells a picture that came
-//! late (the other computer or the network) from one shown late (this
-//! one). Times are in ms from the first line, each line's the moment of
-//! what it tells; nothing of the pictures or of what was typed is written.
+//! a line for each report the other computer sends about its own side, for
+//! whatever else comes with the pictures (thumbnails of its monitors, its
+//! pointer's shape), for what this computer asks of it, and for each mouse
+//! button or key sent to it and each tenth of a second the pointer moves.
+//! That tells a picture that came late (the other computer or the network)
+//! from one shown late (this one). Times are in ms from the first line,
+//! each line's the moment of what it tells; nothing of the pictures or of
+//! what was typed is written.
 //! docs/DEVELOPMENT.md says how to read it.
 
 use std::fmt::Display;

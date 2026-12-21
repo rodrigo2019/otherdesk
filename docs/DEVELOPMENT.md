@@ -312,12 +312,18 @@ Every line starts with its moment, in ms from the first line:
   second: the 95th percentiles of its capture, conversion, encoding and
   sending, in microseconds.
 - `input button|key pressed=…`: a mouse button or key was sent. Which one
-  isn't written, and nothing of the pictures is.
+  isn't written, and nothing of the pictures is. `input move`: the pointer
+  moved, once for every tenth of a second it does.
+- `thumbnail monitor=… bytes=…`, `pointer own=…`, `monitors …`, `status …`,
+  `idle`: what else came on the pictures' connection.
+- `ask thumbnails=…|monitor=…|visible=…|keyframe`: what this computer asked
+  of the other.
 
 `python scripts/stream-trace.py stream-trace.txt` lists the pictures of the
 600 ms after each press: a picture that comes late was late on the other
 computer or the network; one that comes on time and is drawn late was late
-here. Tracing copies a 16×16 corner of every hardware-decoded picture to
+here. Then it lists the stretches in which pictures kept coming late, with
+what else went on in each. Tracing copies a 16×16 corner of every hardware-decoded picture to
 see when it is decoded.
 
 ## Building the setup
