@@ -2,7 +2,7 @@
 //! pair and manage the computers it works with.
 //!
 //! Closing the window keeps Otherdesk running in the tray; "Quit" in the tray
-//! menu ends it.
+//! menu ends it. Opening it again shows the window of the one running.
 //!
 //! ```sh
 //! cargo run -p otherdesk-app                                                   # tray + window
@@ -11,38 +11,51 @@
 //! cargo run -p otherdesk-app -- --snap target/ui.png --scene pairing --scale 2 # render headless
 //! ```
 
-#![forbid(unsafe_code)]
+// Allowed in one function of `log`.
+#![deny(unsafe_code)]
 // No console window next to the app in release builds; debug builds keep it
 // for logs and the headless tooling.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod diagnostics;
+mod engine;
+mod home_lock;
 mod icons;
+mod launch;
+mod log;
 mod pages;
 mod shell;
 mod theme;
+mod tray;
+#[cfg(test)]
+mod ui_tests;
 mod whats_new;
 mod widgets;
 
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use otherdesk_core::{
     Acceleration, Adaptive, Chroma, ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState,
-    Engine, Event, FrameRate, InternetStatus, Latency, Link, Me, N0_SERVERS, Node, NodeConfig, PairingCode,
+    Engine as VideoEngine, Error, FrameRate, InternetStatus, Latency, Link, Me, N0_SERVERS, Node, PairingCode,
     PeerVersion, RemoteUpdate, Settings, Snapshot, Status, StreamProfile, StreamQuality, Streaming, UpdateReply,
-    Updater, VideoCodec, VideoFormat, Wake,
+    VideoCodec, VideoFormat, Wake,
 };
 use otherdesk_update::{Download, Release, State as UpdateState, Updates};
-use rune::{
-    App, AppHandle, AppSpec, Key, KeyEvent, Pixels, TextEdit, Titlebar, Tray, TrayError, TrayEvent, TrayIcon, TrayItem,
-    TraySpec, Tx, WindowBackdrop, WindowOptions,
-};
+use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Pixels, TextEdit, Titlebar, Tx, WindowBackdrop, WindowOptions};
 
+use engine::Engine;
+use launch::Launch;
 use shell::{Page, TITLEBAR_HEIGHT};
 
 struct Ui {
-    node: Option<Node>,
+    /// Otherdesk behind the window; `None` in sample scenes and until the
+    /// window is ready.
+    engine: Option<Engine>,
     net: Option<Snapshot>,
+    /// Why Otherdesk couldn't start.
+    failed: Option<String>,
     error: Option<String>,
     /// The logo in the window's own titlebar, decoded once.
     logo: Pixels,
@@ -63,9 +76,6 @@ struct Ui {
     focused: bool,
     /// The Otherdesk service, where there can be one; `None` until looked at.
     service: Option<Service>,
-    /// For work done away from the window, like waiting for Windows to ask
-    /// about the service.
-    handle: Option<AppHandle<Ui>>,
     /// Checking GitHub for a newer Otherdesk; `None` in sample scenes.
     updates: Option<Updates>,
     /// What the checks last found.
@@ -75,6 +85,8 @@ struct Ui {
     whats_new: bool,
     /// This version's release notes, read once from the built-in file.
     notes: Option<whats_new::Release>,
+    /// "Copy diagnostics" was just pressed.
+    copied: bool,
     /// A sample scene (`--scene`, `--snap`): nothing it does is saved.
     sample: bool,
 }
@@ -103,8 +115,9 @@ impl Service {
 impl Ui {
     fn new() -> Self {
         Ui {
-            node: None,
+            engine: None,
             net: None,
+            failed: None,
             error: None,
             logo: logo(),
             page: Page::Overview,
@@ -114,19 +127,20 @@ impl Ui {
             relay: TextEdit::new(""),
             focused: true,
             service: None,
-            handle: None,
             updates: None,
             update: UpdateState::default(),
             whats_new: false,
             notes: whats_new::notes_for(whats_new::VERSION),
-            sample: std::env::args().any(|a| a == "--scene" || a == "--snap"),
+            copied: false,
+            sample: Launch::read(std::env::args_os().skip(1)).sample,
         }
     }
 
     /// "Restart to update": starts the downloaded setup and quits, so it can
     /// replace this app. Windows asks first; setup starts Otherdesk again.
     fn restart_to_update(&mut self) {
-        let (Some(updates), Some(handle)) = (self.updates.clone(), self.handle.clone()) else { return };
+        let (Some(updates), Some(engine)) = (self.updates.clone(), &self.engine) else { return };
+        let handle = engine.handle();
         self.error = None;
         std::thread::spawn(move || match updates.start_setup() {
             Ok(()) => handle.quit(),
@@ -140,13 +154,14 @@ impl Ui {
     /// Installs (or updates) the service, or removes it, with `otherdesk.exe`
     /// next to this app, as administrator: Windows asks first.
     fn set_service(&mut self, install: bool) {
-        let Some(handle) = self.handle.clone() else { return };
+        let Some(handle) = self.engine.as_ref().map(Engine::handle) else { return };
         self.service = Some(Service::Busy);
         self.error = None;
         std::thread::spawn(move || {
             let result = change_service(install);
+            let service = Service::now();
             handle.update(move |s: &mut Ui, _| {
-                s.service = Service::now();
+                s.service = service;
                 if let Err(e) = result {
                     s.error = Some(e);
                 }
@@ -154,27 +169,35 @@ impl Ui {
         });
     }
 
-    fn refresh(&mut self) {
-        if let Some(node) = &self.node {
-            self.net = Some(node.snapshot());
+    /// Tries to start Otherdesk again.
+    fn retry(&mut self) {
+        if let Some(engine) = &self.engine {
+            self.failed = None;
+            engine.start();
         }
     }
 
-    /// Asks paired computer `id` to update itself, away from the window:
-    /// its row says how that goes.
+    /// Asks paired computer `id` to update itself: its row says how that
+    /// goes, so what comes of it isn't an error of the window's.
     fn update_remote(&mut self, id: DeviceId) {
-        let Some(node) = self.node.clone() else { return };
-        std::thread::spawn(move || {
-            // Its row shows the answer, or why it couldn't be asked.
-            let _ = node.update_remote(id);
+        self.with_node_apart(move |n| {
+            let _ = n.update_remote(id);
+            Ok(())
         });
     }
 
-    fn with_node(&mut self, f: impl FnOnce(&Node) -> Result<(), otherdesk_core::Error>) {
-        if let Some(node) = &self.node
-            && let Err(e) = f(node)
-        {
-            self.error = Some(e.to_string());
+    /// Changes something in Otherdesk, off the window's thread and after
+    /// the changes asked before. The window follows once it's done.
+    fn with_node(&mut self, f: impl FnOnce(&Node) -> Result<(), Error> + Send + 'static) {
+        if let Some(engine) = &self.engine {
+            engine.ask(f);
+        }
+    }
+
+    /// The same for what can take long, or mustn't wait for what does.
+    fn with_node_apart(&mut self, f: impl FnOnce(&Node) -> Result<(), Error> + Send + 'static) {
+        if let Some(engine) = &self.engine {
+            engine.ask_apart(f);
         }
     }
 
@@ -244,14 +267,101 @@ fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    let launch = Launch::read(std::env::args_os().skip(1));
+    let home = otherdesk_core::default_home();
+    if launch.sample {
+        if !cfg!(debug_assertions) {
+            eprintln!("otherdesk: only a debug build draws sample states (cargo run -p otherdesk-app)");
+            std::process::exit(2);
+        }
+        if launch.headless {
+            launch::give_up_drawing();
+        }
+    } else {
+        // Opened again: the one running shows its window.
+        if !rune::single_instance(&launch::instance_id(&home)) {
+            return;
+        }
+        log::start(&home);
+    }
+
     // The window and the taskbar show the icon `build.rs` puts in the .exe.
     #[cfg(windows)]
     rune::set_app_icon_resource(APP_ICON_ID);
 
-    let app = App::new(AppSpec::<Ui> {
+    let app = App::new(spec())
+        // Windows 11 draws Mica behind the sidebar and the titlebar; elsewhere the
+        // window paints its own background.
+        .window_options(WindowOptions { transparent: true, ..Default::default() })
+        .window_backdrop(WindowBackdrop::Mica)
+        .on_focus(|s, focused, _| s.focused = focused)
+        // Our own titlebar in place of Windows': the view draws it, Rune adds the
+        // caption buttons and keeps snap layouts, resizing and the window menu.
+        .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
+        .keep_running();
+
+    let handle = app.handle();
+    let again = app.handle();
+    // Started after the first frame so the window shows at once. Rune skips
+    // `on_ready` in headless runs, so those touch neither the network nor the tray.
+    // A sample scene opened in a real window stays a sample: no network to
+    // overwrite it and no second tray icon next to a running Otherdesk.
+    let app = app
+        .on_open_args(move |_, opened, _| {
+            // Windows starting its programs again isn't someone asking for it.
+            if !Launch::read(opened.args()).tray_only {
+                again.open();
+            }
+        })
+        // Once per window: one closed and opened again is another.
+        .on_ready(move |_| {
+            if launch.sample || ENGINE.get().is_some() {
+                return;
+            }
+            // Before the node starts: on a first launch it creates the identity
+            // that tells a first install from an update.
+            if whats_new::decide(&home) {
+                handle.update(|s: &mut Ui, _| s.whats_new = true);
+            }
+            match tray::show(handle.clone()) {
+                Ok(()) if launch.tray_only => handle.close(),
+                Ok(()) => {}
+                Err(err) => log::note(&format!("no tray icon: {err}")),
+            }
+            let updates = start_updates(handle.clone(), &home);
+            let engine = ENGINE.get_or_init(|| Engine::new(handle.clone(), home.clone(), updates));
+            let mine = engine.clone();
+            handle.update(move |s: &mut Ui, _| s.engine = Some(mine));
+            engine.start();
+        });
+
+    // Rune ends the process once the app has quit: nothing after `run` runs.
+    rune::fast_exit(quit);
+    app.run();
+}
+
+/// Otherdesk behind the window, for [`quit`].
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+/// The last thing before the process ends, with the window and the tray
+/// icon gone.
+fn quit() {
+    if let Some(engine) = ENGINE.get() {
+        engine.stop(QUITTING);
+    }
+    // Someone who opened it while it quit gets a new one now.
+    rune::release_instance();
+}
+
+/// How long quitting waits for connections to end.
+const QUITTING: Duration = Duration::from_secs(3);
+
+fn spec() -> AppSpec<Ui> {
+    AppSpec {
         on_key: Some(on_key),
         scenes: &[
             ("empty", scene_empty),
+            ("couldnt-start", scene_couldnt_start),
             ("computers", scene_computers),
             ("pairing", scene_pairing),
             ("screen", scene_screen),
@@ -273,118 +383,14 @@ fn main() {
         families: theme::ty::FAMILIES,
         min_size: Some((640.0, 480.0)),
         ..AppSpec::new("Otherdesk", (940.0, 660.0), Ui::new, shell::view)
-    })
-    // Windows 11 draws Mica behind the sidebar and the titlebar; elsewhere the
-    // window paints its own background.
-    .window_options(WindowOptions { transparent: true, ..Default::default() })
-    .window_backdrop(WindowBackdrop::Mica)
-    .on_focus(|s, focused, _| s.focused = focused)
-    // Our own titlebar in place of Windows': the view draws it, Rune adds the
-    // caption buttons and keeps snap layouts, resizing and the window menu.
-    .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
-    .keep_running();
-
-    // The tray must outlive `app.run()`: dropping it removes the icon.
-    let tray: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
-    // Started after the first frame so the window shows at once. Rune skips
-    // `on_ready` in headless runs, so those touch neither the network nor the tray.
-    // A sample scene opened in a real window stays a sample: no network to
-    // overwrite it and no second tray icon next to a running Otherdesk.
-    let sample = std::env::args().any(|a| a == "--scene");
-    // Started with Windows: only the tray icon, until it's clicked or a
-    // computer asks to pair.
-    let tray_only = std::env::args().any(|a| a == "--tray");
-    let handle = app.handle();
-    let slot = tray.clone();
-    let app = app.on_ready(move |_| {
-        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if sample || slot.is_some() {
-            return;
-        }
-        // Before the node starts: on a first launch it creates the identity
-        // that tells a first install from an update.
-        if whats_new::decide(&otherdesk_core::default_home()) {
-            handle.update(|s: &mut Ui, _| s.whats_new = true);
-        }
-        match make_tray(handle.clone()) {
-            Ok(t) => {
-                *slot = Some(t);
-                if tray_only {
-                    handle.close();
-                }
-            }
-            Err(err) => eprintln!("otherdesk: no tray icon: {err}"),
-        }
-        let updates = start_updates(handle.clone());
-        start_node(handle.clone(), updates);
-    });
-
-    app.run();
-    drop(tray.lock().unwrap_or_else(|e| e.into_inner()).take());
-}
-
-fn start_node(handle: AppHandle<Ui>, updates: Updates) {
-    let me = handle.clone();
-    handle.update(move |s: &mut Ui, _| {
-        s.handle = Some(me);
-        s.service = Service::now();
-    });
-    let events = handle.clone();
-    let notify = move |event: Event| {
-        if let Event::PairingRequested { .. } = event {
-            events.open();
-        }
-        events.update(|s: &mut Ui, _| s.refresh());
-    };
-    let config = NodeConfig { updater: Some(updater(handle.clone(), updates)), ..NodeConfig::default() };
-    match Node::start(config, notify) {
-        Ok(node) => handle.update(move |s: &mut Ui, _| {
-            // The relay in use shows where it is typed.
-            if let Some(relay) = node.settings().internet.filter(|server| server != N0_SERVERS) {
-                s.relay = TextEdit::new(relay_as_typed(&relay));
-            }
-            s.node = Some(node);
-            s.refresh();
-        }),
-        Err(e) => {
-            let message = format!("Otherdesk couldn't start: {e}");
-            handle.update(move |s: &mut Ui, _| s.error = Some(message));
-        }
     }
 }
 
-/// What a paired computer asking for the newest Otherdesk gets: the newer
-/// one downloaded and its setup started at once, as "Restart to update"
-/// does (Windows asks the person here first). Where the Otherdesk service
-/// runs, it is asked instead, and updates with nobody here.
-fn updater(handle: AppHandle<Ui>, updates: Updates) -> Updater {
-    // The handle is used from the connection's thread; a mutex makes it shareable.
-    let handle = Mutex::new(handle);
-    Arc::new(move |who: &str| {
-        let handle = handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let current = otherdesk_core::VERSION.to_owned();
-        let asked = updates.update_now(move |started| match started {
-            Ok(()) => handle.quit(),
-            Err(e) => {
-                let message = format!("Couldn't update Otherdesk: {e}.");
-                handle.update(move |s: &mut Ui, _| s.error = Some(message));
-            }
-        });
-        let reply = match asked {
-            Ok(Some(release)) => UpdateReply::Started { from: current, to: release.version },
-            Ok(None) => UpdateReply::UpToDate { version: current },
-            Err(e) => UpdateReply::Refused(e.to_string()),
-        };
-        eprintln!("otherdesk: {who} asked for the newest Otherdesk: {reply:?}");
-        reply
-    })
-}
-
 /// Asks GitHub for a newer Otherdesk now and then, in the background.
-fn start_updates(handle: AppHandle<Ui>) -> Updates {
+fn start_updates(handle: AppHandle<Ui>, home: &Path) -> Updates {
     // The handle is used from the checking thread; a mutex makes it shareable.
     let notify = Mutex::new(handle.clone());
-    let updates = Updates::start(&otherdesk_core::default_home(), move |state| {
+    let updates = Updates::start(home, move |state| {
         notify.lock().unwrap_or_else(|e| e.into_inner()).update(move |s: &mut Ui, _| s.update = state);
     });
     let kept = updates.clone();
@@ -395,65 +401,32 @@ fn start_updates(handle: AppHandle<Ui>) -> Updates {
     updates
 }
 
-fn make_tray(handle: AppHandle<Ui>) -> Result<Tray, TrayError> {
-    let spec = TraySpec::new("io.github.otherdesk", "Otherdesk", tray_icon()?).tooltip("Otherdesk").menu(vec![
-        TrayItem::action("open", "Open Otherdesk"),
-        TrayItem::Separator,
-        TrayItem::action("quit", "Quit"),
-    ]);
-    Tray::new(spec, move |event| match event {
-        TrayEvent::Activate { token: Some(token) } => handle.activate(token),
-        TrayEvent::Activate { token: None } => handle.open(),
-        TrayEvent::Menu(id) if id == "open" => handle.open(),
-        TrayEvent::Menu(id) if id == "quit" => handle.quit(),
-        _ => {}
-    })
-}
-
-/// The logo at every size a tray asks for: 16 to 32 px for Windows at 100 to
-/// 200 % scaling, 22 and 44 px for the macOS menu bar. Drawn by
-/// `assets/brand/generate.py`.
-const TRAY_PNGS: [&[u8]; 6] = [
-    include_bytes!("../../../assets/brand/png/otherdesk-16.png"),
-    include_bytes!("../../../assets/brand/png/otherdesk-20.png"),
-    include_bytes!("../../../assets/brand/png/otherdesk-22.png"),
-    include_bytes!("../../../assets/brand/png/otherdesk-24.png"),
-    include_bytes!("../../../assets/brand/png/otherdesk-32.png"),
-    include_bytes!("../../../assets/brand/png/otherdesk-44.png"),
-];
-
 /// The logo for the titlebar: the 64 px drawing, sharp up to 3× scaling.
 fn logo() -> Pixels {
     const PNG: &[u8] = include_bytes!("../../../assets/brand/png/otherdesk-64.png");
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(PNG));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let decoded = decoder.read_info().ok().and_then(|mut reader| {
-        let mut buf = vec![0; reader.output_buffer_size()?];
-        let info = reader.next_frame(&mut buf).ok()?;
-        buf.truncate(info.buffer_size());
-        let rgba = match info.color_type {
-            png::ColorType::Rgba => buf,
-            png::ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
-            _ => return None,
-        };
-        Some(Pixels::from_rgba(info.width, info.height, rgba))
-    });
     // The file is built in, so this only fails if it's replaced by a broken one.
-    decoded.unwrap_or_default()
+    decode_png(PNG).map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba)).unwrap_or_default()
+}
+
+/// A PNG's width, height and RGBA pixels.
+fn decode_png(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+        _ => return None,
+    };
+    Some((info.width, info.height, rgba))
 }
 
 /// The id `build.rs` gives the .exe's icon resource.
 #[cfg(windows)]
 const APP_ICON_ID: u16 = 1;
-
-fn tray_icon() -> Result<TrayIcon, TrayError> {
-    let mut icon = TrayIcon::from_png(TRAY_PNGS[0])?;
-    for png in &TRAY_PNGS[1..] {
-        icon = icon.with_representation(TrayIcon::from_png(png)?);
-    }
-    // A template icon lets macOS tint it for light and dark menu bars.
-    Ok(icon.template(true))
-}
 
 // Sample states for `--scene`, so the window can be checked without a network.
 
@@ -503,6 +476,10 @@ fn scene_empty(s: &mut Ui) {
     });
 }
 
+fn scene_couldnt_start(s: &mut Ui) {
+    s.failed = Some("another copy of Otherdesk is already running on this computer. It may be `otherdesk run` in a terminal. Quit it, then try again".into());
+}
+
 fn scene_computers(s: &mut Ui) {
     s.net = Some(Snapshot {
         // OFFICE is on another network.
@@ -521,8 +498,8 @@ fn scene_computers(s: &mut Ui) {
                     picture: Some((2560, 1440, VideoCodec::Hevc)),
                     format: Some(VideoFormat { codec: VideoCodec::Hevc, full_chroma: true }),
                     target_fps: Some(60),
-                    encoder: Engine::Hardware,
-                    decoder: Engine::Hardware,
+                    encoder: VideoEngine::Hardware,
+                    decoder: VideoEngine::Hardware,
                     ..Streaming::default()
                 }),
                 ..sample("LAPTOP", 0x51, "192.168.100.31", Status::Connected)
@@ -643,7 +620,7 @@ fn scene_screen_details(s: &mut Ui) {
     let sample = net.computers[0].streaming.as_mut().unwrap();
     let ms = |n| Some(Duration::from_millis(n));
     *sample = Streaming {
-        decoder: Engine::Mixed,
+        decoder: VideoEngine::Mixed,
         skipped: 2,
         pictures_per_second: 58.0,
         fallback: Some("preferred codec unavailable"),
