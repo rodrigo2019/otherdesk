@@ -44,7 +44,9 @@ the real pipeline on one computer: two paired nodes on localhost, the real
 sender loop, transport, flow control, frame rate policy and viewer. A
 scripted 1920×1080, 120 Hz screen stays still for a second and then moves
 for 1.5 s, six times, either scrolling text or dragging a window of text
-sideways. Every picture carries its number in its top rows, so the viewer
+sideways. Its capture wakes for a new picture at once and on a timeout
+only at a tick of a 15.6 ms timer, as DXGI does on Windows' default
+timer. Every picture carries its number in its top rows, so the viewer
 can tell which picture it shows and since when. By default the codecs are
 stand-ins with the timing of a hardware codec: warm, with clocks that slow
 down after stillness, and one too slow for 120 fps. Each plays with the Smooth
@@ -60,7 +62,10 @@ It reports, for each animation, frames shown per second over all of it
 (`fps`) and over its first 300 ms (`start`), the longest gap between two
 pictures, the share of pictures held for more than one and a half
 refreshes, and the delay from a picture appearing to the viewer having
-it: mean, 95th percentile and worst. Settings, as environment variables:
+it: mean, 95th percentile and worst. It also reports how many pictures a
+second the viewer shows while the screen is still, repeats included,
+which at a fixed rate has the same bar as `fps`. Settings, as environment
+variables:
 
 - `MOTION_START_CODEC=real` uses this computer's H.264 encoder and
   decoder. Their timing follows the computer's state (other work, heat,
@@ -73,6 +78,10 @@ it: mean, 95th percentile and worst. Settings, as environment variables:
 - `MOTION_START_TRACE=1` adds, for each animation, the encodes during the
   still second before it, when the first picture arrived, every gap over
   2.5 refreshes and the first eight encodes.
+
+The ignored `fixed_slots_on_this_screen` test counts the slots a fixed
+30, 60 and 120 fps get from this computer's own screen capture, waiting
+as 0.6.0 did and as the sender waits now.
 
 The ignored `encoder_after_stillness` test times this computer's encoder
 alone over the first pictures after a still second, and
