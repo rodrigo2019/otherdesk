@@ -355,6 +355,59 @@ impl Encoder for Timed<Box<dyn Encoder>> {
     }
 }
 
+/// This computer's encoder, its pictures marked with their number for the
+/// stand-in decoder: the encoder alone, without a decoder on the same chip.
+struct Marked(Box<dyn Encoder>, VecDeque<usize>);
+
+impl Marked {
+    fn mark(&mut self, data: Vec<u8>) -> Vec<u8> {
+        if data.is_empty() {
+            return data;
+        }
+        let id = self.1.pop_front().unwrap_or(0) as u32;
+        let mut marked = id.to_le_bytes().to_vec();
+        marked.extend(data);
+        marked
+    }
+}
+
+impl Encoder for Marked {
+    fn take_restart(&mut self) -> bool {
+        let restarted = self.0.take_restart();
+        if restarted {
+            self.1.clear();
+        }
+        restarted
+    }
+    fn accepts_texture(&self) -> bool {
+        false
+    }
+    fn engine(&self) -> Engine {
+        self.0.engine()
+    }
+    fn conversion_time(&self) -> Option<Duration> {
+        self.0.conversion_time()
+    }
+    fn encode(&mut self, frame: &Frame, keyframe: bool) -> PlatformResult<Vec<u8>> {
+        self.1.push_back(read_stamp(frame));
+        let data = self.0.encode(frame, keyframe)?;
+        Ok(self.mark(data))
+    }
+    fn pending(&mut self) -> PlatformResult<Vec<u8>> {
+        let data = self.0.pending()?;
+        Ok(self.mark(data))
+    }
+    fn sharpen(&mut self, still: bool) {
+        self.0.sharpen(still);
+    }
+    fn set_qp(&mut self, qp: u8) -> bool {
+        self.0.set_qp(qp)
+    }
+    fn format(&self) -> VideoFormat {
+        self.0.format()
+    }
+}
+
 impl Decoder for Timed<Box<dyn Decoder>> {
     fn set_fps(&mut self, fps: u32) {
         self.0.set_fps(fps);
@@ -499,7 +552,8 @@ struct SyntheticEncoder(Synthetic, Clock, SharpState);
 struct SharpState {
     qp: Option<u8>,
     still: bool,
-    last: Option<(usize, Option<u8>)>,
+    last: Option<usize>,
+    /// Encodes of this picture at a sharp quantizer.
     times: usize,
 }
 
@@ -508,16 +562,25 @@ impl SyntheticEncoder {
         Self(synthetic, Clock::new(), SharpState::default())
     }
 
-    /// The size in KB of the same picture again at a sharper quantizer than
-    /// motion's: each refinement, then every repeat at it.
+    /// The size in KB of the same picture again: at a sharper quantizer than
+    /// motion's each refinement, then every repeat at it; at motion's, the
+    /// 175 bytes this computer's encoder makes, which leaves the picture as
+    /// sharp as it was for the next refinement.
     fn sharper(&mut self, id: usize) -> Option<f64> {
         let sharp = self.0.sharp?;
         let s = &mut self.2;
         let qp = if s.still { Some(4) } else { s.qp };
-        let again = s.last.is_some_and(|(last, _)| last == id);
-        s.times = if again && s.last.is_some_and(|(_, was)| was == qp) { s.times + 1 } else { 1 };
-        s.last = Some((id, qp));
-        (again && qp.is_some_and(|q| q < 10)).then(|| sharp.passes.get(s.times - 1).copied().unwrap_or(sharp.repeat))
+        let again = s.last == Some(id);
+        s.last = Some(id);
+        if !again {
+            s.times = 0;
+            None
+        } else if qp.is_some_and(|q| q < 10) {
+            s.times += 1;
+            Some(sharp.passes.get(s.times - 1).copied().unwrap_or(sharp.repeat))
+        } else {
+            Some(175. / 1024.)
+        }
     }
 }
 
@@ -620,6 +683,8 @@ struct Local {
     encodes: Arc<Calls>,
     decodes: Arc<Calls>,
     synthetic: Option<Synthetic>,
+    /// This computer's encoder with the stand-in decoder.
+    real_encoder: bool,
 }
 
 impl Screens for Local {
@@ -629,6 +694,7 @@ impl Screens for Local {
     fn encoder(&self, w: u32, h: u32, options: &VideoOptions) -> PlatformResult<Box<dyn Encoder>> {
         println!("  encoder {w}x{h} {:?}", options.format);
         let encoder: Box<dyn Encoder> = match self.synthetic {
+            Some(_) if self.real_encoder => Box::new(Marked(self.codecs.encoder(w, h, options)?, VecDeque::new())),
             Some(s) if options.format.codec == VideoCodec::H264 && !options.format.full_chroma => {
                 Box::new(SyntheticEncoder::new(s))
             }
@@ -663,6 +729,7 @@ impl Local {
             encodes: Arc::default(),
             decodes: Arc::default(),
             synthetic,
+            real_encoder: false,
         })
     }
 }
@@ -1094,8 +1161,9 @@ fn animation_on_a_link() {
         burst: 1.,
         sharp: Some(Sharp { passes: [600., 110., 70.], repeat: 55. }),
     };
-    let real = std::env::var("MOTION_START_CODEC").as_deref() == Ok("real");
-    let synthetic = (!real).then_some(stand_in);
+    let codec = std::env::var("MOTION_START_CODEC").unwrap_or_default();
+    let real = codec == "real" || codec == "encoder";
+    let synthetic = (codec != "real").then_some(stand_in);
     // (name, Mbit/s and delay each way)
     let links: [(&str, Option<(f64, Duration)>); 4] = [
         ("localhost", None),
@@ -1122,7 +1190,8 @@ fn animation_on_a_link() {
             let bar = !real && link.is_none_or(|(mbps, _)| needs <= mbps * 0.8);
             println!("== {name}, fixed {fps} fps{}", if bar { "" } else { " (no bar)" });
             let script = Arc::new(Script::new(page.clone(), Content::Minimize, ANIMATION));
-            let local = Local::new(script.clone(), synthetic);
+            let mut local = Local::new(script.clone(), synthetic);
+            Arc::get_mut(&mut local).expect("not shared yet").real_encoder = codec == "encoder";
             let (shown, every) = play(&local, link, |stream| {
                 stream.set_profile(otherdesk_proto::StreamProfile::Smooth);
                 stream.fps = match fps {
@@ -1373,5 +1442,109 @@ fn fixed_slots_on_this_screen() {
                 late.as_secs_f64() * 1000.
             );
         }
+    }
+}
+
+/// How this computer's encoder takes a window minimizing at each motion
+/// quantizer (time until the picture comes out, and size), and what a
+/// still picture costs again after sharpening at the sharp quantizer or
+/// at the motion one, with how close each stays to the picture.
+///
+/// cargo test --release -p otherdesk-core --lib -- --ignored --nocapture --test-threads=1 motion_start::encoder_on_big_changes
+#[test]
+#[ignore = "this computer's H.264 encoder"]
+fn encoder_on_big_changes() {
+    let screens = otherdesk_platform::system_screens().unwrap();
+    let format = VideoFormat { codec: VideoCodec::H264, full_chroma: false };
+    let options = VideoOptions { format, rate: otherdesk_platform::Rate::Quality { qp: 18 }, still_qp: 4 };
+    let script = Script::new(page(), Content::Minimize, Duration::from_millis(250));
+    let ms = |d: Duration| d.as_secs_f64() * 1000.;
+    // Until the picture comes out, as the sender waits for it.
+    let out = |enc: &mut Box<dyn Encoder>, frame: &Frame, key: bool| {
+        let start = Instant::now();
+        let mut data = enc.encode(frame, key).unwrap();
+        while data.is_empty() && start.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_micros(500));
+            data = enc.pending().unwrap();
+        }
+        (start.elapsed(), data)
+    };
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        (v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1])
+    };
+    let per = script.per();
+    for (rate, step) in [(30usize, 4usize), (120, 1)] {
+        for qp in [18u8, 21, 24, 27] {
+            let mut enc = screens.encoder(WIDTH, HEIGHT, &options).unwrap();
+            out(&mut enc, &script.picture(0), true);
+            enc.set_qp(qp);
+            let (mut took, mut kb) = (Vec::new(), Vec::new());
+            for _ in 0..3 {
+                for id in (1..=2 * per).step_by(step) {
+                    let start = Instant::now();
+                    let (time, data) = out(&mut enc, &script.picture(id), false);
+                    took.push(ms(time));
+                    kb.push(data.len() as f64 / 1024.);
+                    let slot = Duration::from_secs(1) / rate as u32;
+                    std::thread::sleep(slot.saturating_sub(start.elapsed()));
+                }
+            }
+            let (t50, t95, tmax) = median(took);
+            let (k50, k95, _) = median(kb);
+            println!(
+                "{rate} fps steps, QP {qp}: ms p50 {t50:.1} p95 {t95:.1} max {tmax:.1}; KB p50 {k50:.0} p95 {k95:.0}"
+            );
+        }
+    }
+    let source = script.picture(0);
+    let error = |frame: &Frame| {
+        let n = frame.bgra.len().min(source.bgra.len());
+        let sum: f64 = frame.bgra[..n]
+            .iter()
+            .zip(&source.bgra[..n])
+            .enumerate()
+            .filter(|(i, _)| i % 4 != 3)
+            .map(|(_, (a, b))| (f64::from(*a) - f64::from(*b)).powi(2))
+            .sum();
+        10. * (255f64.powi(2) / (sum / (n as f64 * 0.75))).log10()
+    };
+    for motion in [false, true] {
+        let mut enc = screens.encoder(WIDTH, HEIGHT, &options).unwrap();
+        let mut dec = screens.decoder(format).unwrap();
+        let mut shown = None;
+        let mut show = |data: &[u8], shown: &mut Option<Frame>| {
+            if let Some(f) = dec.decode(data, WIDTH, HEIGHT).unwrap() {
+                *shown = Some(f);
+            }
+        };
+        show(&out(&mut enc, &source, true).1, &mut shown);
+        enc.sharpen(true);
+        enc.set_qp(4);
+        let mut sharp = Vec::new();
+        for _ in 0..REFINE {
+            let data = out(&mut enc, &source, false).1;
+            sharp.push(data.len() / 1024);
+            show(&data, &mut shown);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        let sharpened = error(shown.as_ref().unwrap());
+        if motion {
+            enc.sharpen(false);
+            enc.set_qp(18);
+        }
+        let mut again = Vec::new();
+        for _ in 0..30 {
+            let data = out(&mut enc, &source, false).1;
+            again.push(data.len());
+            show(&data, &mut shown);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        println!(
+            "repeats at QP {}: sharpenings {sharp:?} KB, PSNR {sharpened:.1} dB; repeats {:?}.. bytes, PSNR after 30 {:.1} dB",
+            if motion { 18 } else { 4 },
+            &again[..6],
+            error(shown.as_ref().unwrap())
+        );
     }
 }

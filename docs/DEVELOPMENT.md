@@ -100,12 +100,25 @@ of the rate, when the first came, the longest time between two in slots
 reports the bytes through the link and the still screen's rate. The
 stand-in codec makes pictures of the sizes this computer's H.264 encoder
 made at 1920×1080: 400 KB for each picture of the window, 600, 110 and
-70 KB for the three sharpenings of a still screen, then 55 KB for every
-repeat. It fails when an animation loses a slot at a rate the link
-carries with a fifth to spare. `MOTION_START_CODEC=real` uses this
-computer's codecs, without a bar; `MOTION_START_TRACE=1` traces as above.
+70 KB for the three sharpenings of a still screen, and 175 bytes for a
+repeat at the motion quantizer (55 KB at the sharp one). It fails when an
+animation loses a slot at a rate the link carries with a fifth to spare.
+`MOTION_START_CODEC=real` uses this computer's codecs, without a bar;
+`MOTION_START_CODEC=encoder` its encoder with the stand-in decoder, as a
+watcher on another computer would be: with both on one graphics chip each
+slows the other, and 30 fps lost slots on localhost that it doesn't lose
+with the encoder alone. `MOTION_START_TRACE=1` traces as above.
 `ANIMATION_FPS=30,90` and `ANIMATION_LINKS=localhost,100` pick rates and
 links (by Mbit/s).
+
+The ignored `encoder_on_big_changes` test times this computer's encoder on
+the window minimizing at the motion quantizers 18 to 27, in the steps of
+30 and of 120 fps, and sizes the repeats of a sharpened picture at the
+sharp quantizer and at motion's, with how close each stays to it (PSNR).
+
+```powershell
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture --test-threads=1 motion_start::encoder_on_big_changes
+```
 
 The ignored `fixed_slots_on_this_screen` test counts the slots a fixed
 30, 60 and 120 fps get from this computer's own screen capture, waiting
