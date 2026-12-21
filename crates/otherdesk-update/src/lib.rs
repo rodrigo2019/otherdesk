@@ -13,16 +13,19 @@
 //!    setup can't be checked, offers "Download" in the browser instead.
 //! 3. "Not now" puts a version away until a newer one comes out.
 //! 4. "Restart to update" hashes setup again (it sat in a folder the person
-//!    can write to), starts it quietly with `/RELAUNCH=1`, and the app
-//!    quits. Windows asks the person to let setup make changes; setup
-//!    starts Otherdesk again once it's done.
+//!    can write to) and starts it quietly with `/RELAUNCH=1`. Windows asks
+//!    the person to let setup make changes; once they have, the app quits,
+//!    and setup starts Otherdesk again when it's done. A setup that is gone
+//!    or changed is downloaded again.
 //! 5. A paired computer can ask for an update now ([`Updates::update_now`]):
 //!    the same download, then setup at once. Where the Otherdesk service
 //!    runs, its screen host takes the request instead and updates with
 //!    nobody there to answer Windows ([`unattended`]).
+//! 6. One update is installed at a time ([`turn`]).
 
 mod download;
 mod release;
+mod turn;
 pub mod unattended;
 mod version;
 
@@ -55,8 +58,12 @@ pub enum Error {
     Mismatch(&'static str),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    #[error("the downloaded setup is gone, so it is being downloaded again")]
+    Gone,
     #[error("setup wasn't allowed to make changes")]
     NotAllowed,
+    #[error("another update is already being installed")]
+    Busy,
     #[error("setup couldn't be started: {0}")]
     Start(String),
     #[error("this copy of Otherdesk wasn't installed by its setup, so it doesn't update itself")]
@@ -227,17 +234,27 @@ impl Updates {
         self.publish();
     }
 
-    /// "Restart to update": starts the downloaded setup. On `Ok` the app
-    /// quits so setup can replace it.
+    /// "Restart to update": starts the downloaded setup, and returns once
+    /// the person let it make changes. On `Ok` the app quits so setup can
+    /// replace it.
     pub fn start_setup(&self) -> Result<(), Error> {
+        let turn = turn::UPDATE.take().ok_or(Error::Busy)?;
+        self.start_downloaded()?;
+        turn.keep();
+        Ok(())
+    }
+
+    /// [`Updates::start_setup`], for whoever has the turn to update.
+    fn start_downloaded(&self) -> Result<(), Error> {
         let Download::Ready { path, sha256 } = self.lock().download.clone() else {
             return Err(Error::Start("there is no downloaded update".into()));
         };
         let started = start_setup(&path, &sha256);
-        if let Err(Error::Mismatch(_)) = &started {
-            // Fetch it again on the next check.
+        if let Err(Error::Mismatch(_) | Error::Gone | Error::Io(_)) = &started {
+            // Changed, deleted or put in quarantine: downloaded again now.
             self.lock().download = Download::Idle;
             self.publish();
+            self.check_now();
         }
         started
     }
@@ -247,6 +264,8 @@ impl Updates {
     /// one is then downloaded (unless it already is) and its setup started,
     /// in the background; `done` hears how starting it went, and on `Ok`
     /// the app quits so setup can replace it, as for "Restart to update".
+    /// While another update is being installed that one is the answer, and
+    /// `done` hears nothing.
     pub fn update_now(&self, done: impl FnOnce(Result<(), Error>) + Send + 'static) -> Result<Option<Release>, Error> {
         if !self.lock().automatic {
             return Err(Error::NotInstalled);
@@ -254,6 +273,7 @@ impl Updates {
         let Some(release) = latest()?.filter(|r| is_newer(&r.version, CURRENT)) else { return Ok(None) };
         let (setup, sha256) = release.verifiable_setup().ok_or_else(|| Error::Unverifiable(release.version.clone()))?;
         let (setup, sha256) = (setup.clone(), sha256.to_owned());
+        let Some(turn) = turn::UPDATE.take() else { return Ok(Some(release)) };
         let updates = self.clone();
         let newer = release.clone();
         std::thread::Builder::new()
@@ -270,8 +290,11 @@ impl Updates {
                     // Asked for: not put away any more.
                     state.dismissed = None;
                 }
-                let fetched = updates.fetch(&setup, &sha256);
-                done(fetched.and_then(|()| updates.start_setup()));
+                let started = updates.fetch(&setup, &sha256).and_then(|()| updates.start_downloaded());
+                if started.is_ok() {
+                    turn.keep();
+                }
+                done(started);
             })
             .map_err(Error::Io)?;
         Ok(Some(release))
@@ -280,7 +303,8 @@ impl Updates {
     /// Downloads `setup` (unless it already is), the state following along.
     fn fetch(&self, setup: &Setup, sha256: &str) -> Result<(), Error> {
         let _one_at_a_time = self.downloading.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(&self.lock().download, Download::Ready { sha256: ready, .. } if ready == sha256) {
+        let known = self.lock().download.clone();
+        if still_ready(&known, sha256) {
             return Ok(());
         }
         self.lock().download = Download::Downloading { received: 0, total: setup.size };
@@ -363,6 +387,11 @@ impl Updates {
     }
 }
 
+/// Whether the setup with this hash is downloaded, and still there.
+fn still_ready(download: &Download, sha256: &str) -> bool {
+    matches!(download, Download::Ready { path, sha256: ready } if ready == sha256 && file_matches(path, sha256))
+}
+
 fn read_dismissed(path: &Path) -> Option<String> {
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     json.get("dismissed")?.as_str().map(str::to_owned)
@@ -417,6 +446,40 @@ mod tests {
         std::fs::write(&file, r#"{"dismissed":"0.2.0"}"#).unwrap();
         assert_eq!(read_dismissed(&file).as_deref(), Some("0.2.0"));
         assert_eq!(read_dismissed(&dir.path().join("none.json")), None);
+    }
+
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn a_setup_no_longer_there_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Otherdesk-0.2.0-x64-setup.exe");
+        std::fs::write(&path, b"abc").unwrap();
+        let ready = Download::Ready { path: path.clone(), sha256: ABC.into() };
+        assert!(still_ready(&ready, ABC));
+        assert!(!still_ready(&ready, &"0".repeat(64)));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!still_ready(&ready, ABC));
+        assert!(!still_ready(&Download::Idle, ABC));
+    }
+
+    #[test]
+    fn a_setup_deleted_after_its_download_is_fetched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Otherdesk-0.2.0-x64-setup.exe");
+        let (wake, woken) = mpsc::channel();
+        let updates = Updates {
+            state: Arc::new(Mutex::new(state("0.2.0", Download::Ready { path, sha256: ABC.into() }))),
+            downloading: Arc::default(),
+            wake,
+            dismissed_file: dir.path().join(DISMISSED_FILE),
+            on_change: Arc::new(|_| {}),
+        };
+        assert!(matches!(updates.start_setup(), Err(Error::Gone)));
+        assert_eq!(updates.state().download, Download::Idle);
+        woken.try_recv().expect("asked to download it again");
+        // The turn was given back: trying again says why it can't.
+        assert!(matches!(updates.start_setup(), Err(Error::Start(_))));
     }
 
     #[test]

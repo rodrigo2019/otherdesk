@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    # Use the setups already in dist\installer instead of building them.
+    # Use the setups already in dist\installer instead of building them. They
+    # must have been built from this same commit.
     [switch]$SkipBuild
 )
 
@@ -8,7 +9,7 @@ param(
 #
 #     .\scripts\release.ps1
 #
-# From a clean checkout of main at the version's commit. It checks the
+# From a clean checkout of origin/main at the version's commit. It checks the
 # release notes and the updater, builds both setups (scripts\installer.ps1),
 # tags the commit v<version> and pushes the tag if it isn't there yet, and
 # publishes the release with Otherdesk-<version>-x64-setup.exe,
@@ -23,6 +24,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "clang.ps1")
+. (Join-Path $PSScriptRoot "build-record.ps1")
 
 function Invoke-Native([string]$Description, [scriptblock]$Command) {
     # Windows PowerShell turns a program's stderr (cargo's progress) into
@@ -70,6 +72,7 @@ try {
     if ($tagged -and $tagged.Trim() -ne $head) {
         throw "$tag is already on $($tagged.Trim()), not on this commit ($head)."
     }
+    Assert-ReleaseCommit $root $tag
     # "release not found" comes on stderr, which "Stop" would end on.
     $ErrorActionPreference = "Continue"
     gh release view $tag *> $null
@@ -94,6 +97,7 @@ try {
     $files = @()
     foreach ($arch in @("x64", "arm64")) {
         $setup = Get-Item -LiteralPath (Join-Path $root "dist\installer\Otherdesk-$version-$arch-setup.exe")
+        Assert-BuiltFrom $setup.FullName $head
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup.FullName).Hash.ToLowerInvariant()
         $sha = "$($setup.FullName).sha256"
         [IO.File]::WriteAllText($sha, "$hash  $($setup.Name)`n")
