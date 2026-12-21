@@ -12,6 +12,23 @@ pub(super) enum Wake {
     Portable(Mutex<bool>, Condvar),
 }
 
+/// The time, and waiting for it to pass: simulated in tests.
+pub(super) trait Clock {
+    fn now(&self) -> Instant;
+    /// Waits for `time`, or less if there is something to look at sooner.
+    fn pause(&self, time: Duration);
+}
+
+impl Clock for Wake {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&self, time: Duration) {
+        self.wait(time);
+    }
+}
+
 impl Default for Wake {
     fn default() -> Self {
         #[cfg(windows)]
@@ -213,6 +230,25 @@ mod tests {
             assert!(!wake.wait(Duration::from_millis(2)));
             assert!(start.elapsed() >= Duration::from_millis(1));
         }
+    }
+
+    /// The best of many waits, so a busy computer doesn't matter: a timer
+    /// that follows the system's 15.6 ms tick never comes close.
+    #[cfg(windows)]
+    #[test]
+    fn the_precise_timer_does_not_wait_for_a_system_tick() {
+        let wake = Wake::default();
+        assert!(matches!(wake, Wake::Precise(_)));
+        let ms = Duration::from_millis(1);
+        let best = (0..100)
+            .map(|_| {
+                let start = Instant::now();
+                wake.pause(ms);
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(best >= ms / 2 && best < 4 * ms, "{best:?} for 1 ms");
     }
 
     #[test]

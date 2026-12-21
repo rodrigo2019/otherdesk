@@ -451,6 +451,11 @@ fn stream(
     let gpu = request.tuning.is_some_and(|t| t.acceleration == Acceleration::Auto)
         && request.quality != StreamQuality::Lossless;
     let direct = |e: &dyn Encoder| gpu && e.accepts_texture() && !e.format().full_chroma;
+    // How many more times a picture that stops changing goes out. Lossless
+    // is exact the first time, and makes nothing of the same picture again.
+    let passes = |e: Option<&dyn Encoder>| {
+        if e.is_some_and(|e| e.format().codec == VideoCodec::Lossless) { 0 } else { from.flow().passes() }
+    };
     let mut times = timing::SenderTimes::default();
     let mut pace = timing::Pacer::new(Instant::now());
     let mut last_encoded = Instant::now() - Duration::from_secs(1);
@@ -679,7 +684,7 @@ fn stream(
         }
         if changed {
             dirty = true;
-            refine = from.flow().passes();
+            refine = passes(encoder.as_deref());
         }
         let idle_slot = timed_out && encoder.as_ref().is_some_and(|e| e.format().codec != VideoCodec::Lossless);
         let Some((width, height)) = capture.size().filter(|_| told.is_none()) else {
@@ -777,7 +782,7 @@ fn stream(
         if key {
             // Even on a static screen a new decoder may need more than
             // the first packet before it can display its first picture.
-            refine = from.flow().passes();
+            refine = passes(encoder.as_deref());
         }
         let enc = encoder.as_mut().expect("just made");
         if still != sharpening {
@@ -818,6 +823,8 @@ fn stream(
         let prepare = last_encoded.elapsed();
         // Only a native-size frame with a known video reference works.
         // A buffering codec (or a receiver that lost sync) stays on video.
+        // A repeat of exact rows can only be another copy, a few bytes:
+        // video would put the lossy picture from before the scroll back.
         let use_scroll = qp.is_some()
             && enc.format().codec == VideoCodec::H264
             && (width, height) == (w, h)
@@ -828,7 +835,7 @@ fn stream(
             && let Some(frame) = frame
             && !key
             && !still
-            && !repeat
+            && (!repeat || exact_rows.is_some())
             && let Some(old) = &mut refs.previous
             && let Some((packet, moved)) = scroll::encode(old, frame, exact_rows.is_some())
         {
@@ -837,13 +844,18 @@ fn stream(
             } else if moved {
                 exact_rows = Some(0);
             }
-            old.bgra.copy_from_slice(&frame.bgra);
-            let input = Submission { motion: true, cost: last_encoded.elapsed(), ..Default::default() };
-            let send = pace.before_send(gap);
+            if !repeat {
+                old.bgra.copy_from_slice(&frame.bgra);
+            }
+            let input = Submission { motion: !repeat, cost: last_encoded.elapsed(), ..Default::default() };
+            let send = if repeat { Instant::now() } else { pace.before_send(gap) };
             from.sent(send, packet.len(), input, None);
             out.put(&ScreenUpdate::Scroll(packet))?;
             times.send.add(send.elapsed());
             last_sent = Instant::now();
+            continue;
+        }
+        if repeat && exact_rows.is_some() {
             continue;
         }
         exact_rows = None;
@@ -871,6 +883,10 @@ fn stream(
         times.encode.add(local);
         if let Some(cost) = conversion.or_else(|| enc.conversion_time()) {
             times.conversion.add(cost);
+        }
+        if data.is_empty() && enc.format().codec == VideoCodec::Lossless {
+            // Nothing changed, rather than a picture held back.
+            continue;
         }
         let restarted = enc.take_restart();
         let motion = !key && !still && !repeat && limit != Some(otherdesk_proto::StreamLimit::Hidden);
@@ -931,9 +947,9 @@ const CAPTURE_TICK: Duration = Duration::from_micros(16_625);
 /// A new picture before `end`, waiting no later. The capture waits by
 /// itself only while its timer can't overrun `end`; for the rest it is
 /// asked every millisecond, between waits on the precise timer.
-fn next_by(capture: &mut dyn Capture, end: Instant, wake: &timing::Wake) -> otherdesk_platform::Result<bool> {
+fn next_by(capture: &mut dyn Capture, end: Instant, clock: &impl timing::Clock) -> otherdesk_platform::Result<bool> {
     loop {
-        let left = end.saturating_duration_since(Instant::now());
+        let left = end.saturating_duration_since(clock.now());
         if left > CAPTURE_TICK {
             if capture.next(left - CAPTURE_TICK)? {
                 return Ok(true);
@@ -946,7 +962,7 @@ fn next_by(capture: &mut dyn Capture, end: Instant, wake: &timing::Wake) -> othe
         if left.is_zero() {
             return Ok(false);
         }
-        wake.wait(left.min(Duration::from_millis(1)));
+        clock.pause(left.min(Duration::from_millis(1)));
     }
 }
 
@@ -3203,15 +3219,215 @@ mod tests {
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::ScreenError(_)));
     }
 
+    /// Runs [`stream`] on its own, without nodes, for a watcher that answers
+    /// each picture as soon as it comes. The updates come out of the
+    /// receiver; dropping it ends the stream.
+    fn streamed(
+        screens: Arc<dyn Screens>,
+        request: Request,
+        feedback: FrameFeedback,
+    ) -> (Arc<FromWatcher>, mpsc::Receiver<ScreenUpdate>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let id = |name: &str| crate::identity::Identity::load_or_create(&home.path().join(name), name.into()).unwrap();
+        let (host, watcher) = (id("host"), id("watcher"));
+        let accept = std::thread::spawn(move || secure::accept(server, &host).unwrap());
+        let mut watching = secure::connect(client, &watcher).unwrap();
+        let host = accept.join().unwrap();
+
+        let fps = policy::ceiling(&request, None).0;
+        let flow = Flow::new(request.adaptive.unwrap(), request.in_flight, fps).keep_rate(policy::fixed(&request));
+        let from =
+            Arc::new(FromWatcher { keyframe: AtomicBool::new(true), flow: Mutex::new(flow), ..Default::default() });
+        let (updates, received) = mpsc::channel();
+        let answers = from.clone();
+        std::thread::spawn(move || {
+            while let Ok(update) = read_update(&mut watching.reader) {
+                if matches!(update, ScreenUpdate::Video { .. } | ScreenUpdate::Scroll(_)) {
+                    answers.credits().ack(Duration::from_micros(500), Some(feedback));
+                    answers.flow().ack(Instant::now(), Duration::from_micros(500), false);
+                    answers.wake.notify_one();
+                }
+                if updates.send(update).is_err() {
+                    break;
+                }
+            }
+            answers.done.store(true, Ordering::SeqCst);
+        });
+        let sender = from.clone();
+        std::thread::spawn(move || {
+            let capture = screens.capture(None).unwrap();
+            let _ = stream(&*screens, capture, &ToWatcher(Mutex::new(host.writer)), &sender, &request);
+        });
+        (from, received)
+    }
+
+    /// A screen in memory sent as Lossless really makes it, or as "video"
+    /// that is only marked as such.
+    struct CodedScreens(MemoryScreens);
+
+    impl Screens for CodedScreens {
+        fn capture(&self, monitor: Option<usize>) -> otherdesk_platform::Result<Box<dyn Capture>> {
+            self.0.capture(monitor)
+        }
+        fn encoder(&self, w: u32, h: u32, options: &VideoOptions) -> otherdesk_platform::Result<Box<dyn Encoder>> {
+            struct Lossy(VideoFormat);
+            impl Encoder for Lossy {
+                fn encode(&mut self, _: &Frame, _: bool) -> otherdesk_platform::Result<Vec<u8>> {
+                    Ok(vec![1; 200])
+                }
+                fn set_qp(&mut self, _: u8) -> bool {
+                    true
+                }
+                fn format(&self) -> VideoFormat {
+                    self.0
+                }
+            }
+            let _ = self.0.encoder(w, h, options)?;
+            Ok(match options.format.codec {
+                VideoCodec::Lossless => Box::new(otherdesk_platform::LosslessEncoder::new(w, h)),
+                _ => Box::new(Lossy(options.format)),
+            })
+        }
+        fn decoder(&self, format: VideoFormat) -> otherdesk_platform::Result<Box<dyn Decoder>> {
+            self.0.decoder(format)
+        }
+        fn viewer(&self, title: &str, desktop: Option<&DesktopId>) -> otherdesk_platform::Result<Arc<dyn Viewer>> {
+            self.0.viewer(title, desktop)
+        }
+        fn injector(&self) -> otherdesk_platform::Result<Box<dyn otherdesk_platform::InputInjector>> {
+            self.0.injector()
+        }
+    }
+
+    fn request(quality: StreamQuality, fps: otherdesk_proto::FrameRate) -> Request {
+        Request {
+            most: (1920, 1080),
+            quality,
+            in_flight: 2,
+            codecs: vec![VideoCodec::Lossless, VideoCodec::H264],
+            match_screen: false,
+            sound: None,
+            places: false,
+            adaptive: Some(if quality == StreamQuality::Max { Adaptive::Detail } else { Adaptive::Off }),
+            tuning: Some(StreamTuning { fps, ..Default::default() }),
+        }
+    }
+
+    #[test]
+    fn lossless_stays_lossless_however_often_the_screen_changes_and_rests() {
+        use otherdesk_proto::FrameRate;
+        for fps in [FrameRate::Auto, FrameRate::Fps60] {
+            let screens = MemoryScreens::new();
+            let mut frame = Frame::filled(64, 64, [0, 0, 0, 255]);
+            screens.set_screen(frame.clone());
+            let (_from, updates) = streamed(
+                Arc::new(CodedScreens(screens.clone())),
+                request(StreamQuality::Lossless, fps),
+                FrameFeedback::default(),
+            );
+            let mut decoder = otherdesk_platform::LosslessDecoder::new();
+            for change in 0..24u8 {
+                loop {
+                    match updates.recv_timeout(Duration::from_secs(3)).expect("a picture of the change") {
+                        ScreenUpdate::Video { width, height, format, data, .. } => {
+                            assert_eq!(format.codec, VideoCodec::Lossless, "after {change} changes");
+                            let shown = decoder.decode(&data, width.into(), height.into()).unwrap().unwrap();
+                            if shown == frame {
+                                break;
+                            }
+                        }
+                        ScreenUpdate::Report(r) => assert_eq!(r.fallback, None),
+                        _ => {}
+                    }
+                }
+                // Long enough to sharpen lossy video three times.
+                std::thread::sleep(Duration::from_millis(80));
+                frame = Frame::filled(64, 64, [change + 1, 0, 0, 255]);
+                screens.set_screen(frame.clone());
+            }
+            assert_eq!(screens.encoders().len(), 1, "the encoder was replaced");
+        }
+    }
+
+    #[test]
+    fn a_fixed_rate_keeps_the_exact_picture_a_scroll_left() {
+        let screens = MemoryScreens::new();
+        let mut before = Frame::new(512, 256);
+        for (i, row) in before.bgra.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
+            row.fill(i as u8);
+        }
+        screens.set_screen(before.clone());
+        let can_copy = FrameFeedback { scroll_base: true, ..Default::default() };
+        let (_from, updates) = streamed(
+            Arc::new(CodedScreens(screens.clone())),
+            request(StreamQuality::Max, otherdesk_proto::FrameRate::Fps60),
+            can_copy,
+        );
+        // Sharpened, then only repeats.
+        let still = Instant::now();
+        while still.elapsed() < Duration::from_millis(400) {
+            updates.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        let mut after = before.clone();
+        after.bgra.rotate_left(2048 * 5);
+        screens.set_screen(after.clone());
+        // The watcher's picture is lossy where the copy can't mend it.
+        let mut shown = before.clone();
+        shown.bgra[2048 * 100] ^= 1;
+        let mut scrolled = None;
+        let mut slots = 0;
+        while scrolled.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(1000)) {
+            match updates.recv_timeout(Duration::from_secs(3)).unwrap() {
+                ScreenUpdate::Scroll(packet) => {
+                    shown = scroll::apply(&shown, &packet).unwrap();
+                    scrolled.get_or_insert_with(Instant::now);
+                    slots += 1;
+                }
+                ScreenUpdate::Video { .. } if scrolled.is_some() => {
+                    panic!("lossy video {:?} after the scroll, {slots} pictures in", scrolled.unwrap().elapsed())
+                }
+                _ => {}
+            }
+        }
+        assert!(shown == after, "the picture isn't exact");
+        assert!(slots >= 30, "the rate wasn't kept: {slots} pictures in a second");
+    }
+
+    /// A computer with nothing else to do, whose time passes only as this
+    /// is waited on: how busy the one running the test is doesn't count.
+    #[derive(Clone)]
+    struct Simulated(Arc<Mutex<Instant>>);
+
+    impl Simulated {
+        fn pass(&self, time: Duration) {
+            *self.0.lock().unwrap() += time;
+        }
+    }
+
+    impl timing::Clock for Simulated {
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+        /// As late as Windows' precise timer usually wakes a thread.
+        fn pause(&self, time: Duration) {
+            self.pass(time + Duration::from_micros(300));
+        }
+    }
+
     /// A still screen whose own wait, like DXGI's, counts whole
     /// milliseconds and wakes only on a 15.6 ms system timer tick.
-    struct CoarseStill(Frame);
+    struct CoarseStill(Frame, Simulated);
 
     impl Capture for CoarseStill {
         fn next(&mut self, timeout: Duration) -> otherdesk_platform::Result<bool> {
             let tick = Duration::from_micros(15_625);
             let ms = Duration::from_millis(timeout.as_millis() as u64);
-            std::thread::sleep(tick * ms.as_nanos().div_ceil(tick.as_nanos()) as u32);
+            // Only looking takes a moment too.
+            let look = Duration::from_micros(50);
+            self.1.pass(look + tick * ms.as_nanos().div_ceil(tick.as_nanos()) as u32);
             Ok(false)
         }
         fn frame(&self) -> Option<&Frame> {
@@ -3221,23 +3437,25 @@ mod tests {
 
     #[test]
     fn a_fixed_rate_keeps_its_slots_on_a_coarse_capture_timer() {
-        let wake = timing::Wake::default();
-        for fps in [30u32, 60, 120] {
-            let mut capture = CoarseStill(Frame::filled(8, 8, [0, 0, 0, 255]));
-            let gap = Duration::from_secs(1) / fps;
+        use timing::Clock;
+        for fps in [30u32, 60, 90, 120] {
             let begin = Instant::now();
+            let clock = Simulated(Arc::new(Mutex::new(begin)));
+            let mut capture = CoarseStill(Frame::filled(8, 8, [0, 0, 0, 255]), clock.clone());
+            let gap = Duration::from_secs(1) / fps;
             let mut pace = timing::Pacer::new(begin);
             let (mut slots, mut late) = (0, Duration::ZERO);
-            while begin.elapsed() < Duration::from_millis(500) {
+            while clock.now() - begin < Duration::from_secs(10) {
                 let slot_end = pace.deadline() + gap;
-                assert!(!next_by(&mut capture, slot_end, &wake).unwrap());
-                let end = Instant::now();
+                assert!(!next_by(&mut capture, slot_end, &clock).unwrap());
+                let end = clock.now();
                 late = late.max(end.saturating_duration_since(slot_end));
                 pace.due(fixed_next(slot_end, end, gap));
                 slots += 1;
             }
-            let rate = f64::from(slots) / begin.elapsed().as_secs_f64();
-            assert!(rate > f64::from(fps) * 0.9, "{fps} fps: {rate:.1} slots a second, {late:?} late at most");
+            let rate = f64::from(slots) / (clock.now() - begin).as_secs_f64();
+            assert!(rate > f64::from(fps) * 0.99, "{fps} fps: {rate:.1} slots a second, {late:?} late at most");
+            assert!(late < Duration::from_millis(1), "{fps} fps: a slot ended {late:?} late");
         }
     }
 }
