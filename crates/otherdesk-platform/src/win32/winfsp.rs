@@ -17,12 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use otherdesk_proto::{FsError, FsInfo, FsOk, FsOp};
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAGS_AND_ATTRIBUTES, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    SetFileAttributesW,
+    FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FileDispositionInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetLogicalDrives, GetVolumeInformationW, SetFileAttributesW, SetFileInformationByHandle,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
@@ -61,10 +61,17 @@ const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+/// Marks a link, both in what the other computer says of a file and in what
+/// we tell Windows.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+/// The kind of link we say they are. Programs that delete, copy or search
+/// folders know not to go into one.
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_WRITE_DATA: u32 = 0x2;
 const FILE_APPEND_DATA: u32 = 0x4;
 const CLEANUP_DELETE: u32 = 0x1;
@@ -75,6 +82,9 @@ const DRIVE_CDROM: u32 = 5;
 /// that Explorer looking at every file of a folder (and for `desktop.ini`
 /// in it) doesn't cross the network each time.
 const LISTING_FRESH: Duration = Duration::from_secs(3);
+/// How long the same listing is given again to someone who lists the folder
+/// once more.
+const LISTING_AGAIN: Duration = Duration::from_secs(1);
 /// How long Windows may keep file and folder details before asking again.
 const INFO_TIMEOUT_MS: u32 = 1000;
 const SECTOR: u64 = 4096;
@@ -115,6 +125,8 @@ const PERSISTENT_ACLS: u32 = 1 << 3;
 const POST_CLEANUP_WHEN_MODIFIED_ONLY: u32 = 1 << 10;
 const FLUSH_AND_PURGE_ON_CLEANUP: u32 = 1 << 14;
 const UM_FILE_CONTEXT_IS_USER_CONTEXT2: u32 = 1 << 16;
+// Of `VolumeParams::flags_v1`.
+const DIR_INFO_TIMEOUT_VALID: u32 = 1 << 1;
 
 #[repr(C)]
 struct VolumeInfo {
@@ -286,6 +298,10 @@ impl DriveMounter for WinFspMounter {
         params.volume_serial_number =
             label.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16_777_619));
         params.file_info_timeout = INFO_TIMEOUT_MS;
+        // Windows keeps no listings: it would give what a link leads to
+        // also to those who opened the link itself. See `Open::link_itself`.
+        params.dir_info_timeout = 0;
+        params.flags_v1 = DIR_INFO_TIMEOUT_VALID;
         params.flags = CASE_PRESERVED_NAMES
             | UNICODE_ON_DISK
             | PERSISTENT_ACLS
@@ -447,8 +463,15 @@ impl Drop for WinFspDrive {
     }
 }
 
-/// Folders listed lately, by path in lower case: when, and their entries.
-type Listings = HashMap<String, (Instant, HashMap<String, FsInfo>)>;
+/// Folders listed lately, by path in lower case.
+type Listings = HashMap<String, Listing>;
+
+struct Listing {
+    at: Instant,
+    entries: Vec<FsInfo>,
+    /// Which of `entries` has a name, in lower case.
+    by_name: HashMap<String, usize>,
+}
 
 /// One mounted drive: where its files come from, and what we remember.
 struct Volume {
@@ -457,8 +480,7 @@ struct Volume {
     /// Every file and folder's security descriptor: everyone may do
     /// anything; the other computer decides what really happens.
     security: Vec<u8>,
-    /// Folders listed lately, by lowercased path: when, and their entries
-    /// by lowercased name.
+    /// What folders held when they were listed lately.
     listings: Mutex<Listings>,
     /// Size and free space, refreshed in the background: see
     /// [`get_volume_info`].
@@ -546,10 +568,10 @@ impl Volume {
             return Ok(disk_ini_info(&drive));
         }
         let (parent, name) = split(path);
-        if let Some((at, entries)) = self.listings().get(&parent.to_lowercase())
-            && at.elapsed() < LISTING_FRESH
+        if let Some(known) = self.listings().get(&parent.to_lowercase())
+            && known.at.elapsed() < LISTING_FRESH
         {
-            return entries.get(&name.to_lowercase()).cloned().ok_or(FsError::NotFound);
+            return known.by_name.get(&name.to_lowercase()).map(|&i| known.entries[i].clone()).ok_or(FsError::NotFound);
         }
         let info = self.info(FsOp::Stat { path: path.to_owned() })?;
         if depth(path) == 1 {
@@ -575,9 +597,20 @@ impl Volume {
             entries.retain(|e| !e.name.eq_ignore_ascii_case(DESKTOP_INI));
             entries.push(disk_ini_info(&drive));
         }
-        let by_name = entries.iter().map(|e| (e.name.to_lowercase(), e.clone())).collect();
-        self.listings().insert(path.to_lowercase(), (Instant::now(), by_name));
+        let by_name = entries.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
+        let listing = Listing { at: Instant::now(), entries: entries.clone(), by_name };
+        self.listings().insert(path.to_lowercase(), listing);
         Ok(entries)
+    }
+
+    /// [`Volume::list`], or the same as a moment ago.
+    fn list_again(&self, path: &str) -> std::result::Result<Vec<FsInfo>, FsError> {
+        if let Some(known) = self.listings().get(&path.to_lowercase())
+            && known.at.elapsed() < LISTING_AGAIN
+        {
+            return Ok(known.entries.clone());
+        }
+        self.list(path)
     }
 
     fn drives(&self) -> MutexGuard<'_, HashMap<String, FsInfo>> {
@@ -616,6 +649,10 @@ fn unexpected() -> FsError {
 struct Open {
     path: Mutex<String>,
     dir: bool,
+    /// A link to a folder, opened to look at the link rather than at what it
+    /// leads to: there is nothing in it. Whoever deletes a folder opens what
+    /// is in it this way, and deletes whatever each lists.
+    link_itself: bool,
     write: bool,
     /// The other computer's handle, opened the first time the contents are
     /// needed: Explorer opens many files only to look at their details.
@@ -625,6 +662,8 @@ struct Open {
     /// What the file holds, when it is one we make rather than the other
     /// computer's: it can't be changed.
     made_here: Option<Vec<u8>>,
+    /// The path the other computer was last asked whether it can delete.
+    asked: Mutex<Option<String>>,
 }
 
 impl Open {
@@ -657,6 +696,17 @@ impl Open {
             }
             _ => Err(unexpected()),
         }
+    }
+
+    /// Asks the other computer whether it can delete this, by a rename to
+    /// its own name: one that does nothing, but fails if deleting would.
+    /// Asking also tells it that links show as links here, so that deleting
+    /// something in one is meant.
+    fn ask_to_delete(&self, volume: &Volume) -> std::result::Result<(), FsError> {
+        let path = self.path();
+        volume.done(FsOp::Rename { from: path.clone(), to: path.clone(), replace: false })?;
+        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        Ok(())
     }
 
     fn close_remote(&self, volume: &Volume) {
@@ -763,7 +813,9 @@ unsafe extern "C" fn get_security_by_name(
         let v = unsafe { volume(fs) };
         let info = v.stat(&wire_path(name))?;
         if !attributes.is_null() {
-            unsafe { *attributes = file_info(&info).file_attributes };
+            // Not that it is a link: WinFsp would want to know where to. The
+            // other computer follows it.
+            unsafe { *attributes = file_info(&info).file_attributes & !FILE_ATTRIBUTE_REPARSE_POINT };
         }
         unsafe { copy_security(v, descriptor, descriptor_size) }
     })
@@ -838,10 +890,12 @@ unsafe extern "C" fn create(
         let open = Open {
             path: Mutex::new(path),
             dir,
+            link_itself: false,
             write: true,
             remote: Mutex::new(handle),
             listing: Mutex::new(Vec::new()),
             made_here: None,
+            asked: Mutex::new(None),
         };
         unsafe {
             *ctx = Box::into_raw(Box::new(open)).cast();
@@ -873,10 +927,12 @@ unsafe extern "C" fn open(
         let open = Open {
             path: Mutex::new(path),
             dir: info.dir,
+            link_itself: is_link(&info) && options & FILE_OPEN_REPARSE_POINT != 0,
             write: made_here.is_none() && granted & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0,
             remote: Mutex::new(None),
             listing: Mutex::new(Vec::new()),
             made_here,
+            asked: Mutex::new(None),
         };
         unsafe {
             *ctx = Box::into_raw(Box::new(open)).cast();
@@ -922,6 +978,10 @@ unsafe extern "C" fn cleanup(fs: Fs, ctx: Ctx, _name: Wstr, flags: u32) {
         if flags & CLEANUP_DELETE != 0 {
             o.close_remote(v);
             let path = o.path();
+            // A file made to go when it is closed was not asked about.
+            if o.asked.lock().unwrap_or_else(|e| e.into_inner()).take().as_ref() != Some(&path) {
+                let _ = o.ask_to_delete(v);
+            }
             v.forget(&path);
             // Windows has no way to report this failing.
             let _ = v.done(FsOp::Delete { path, dir: o.dir });
@@ -1051,7 +1111,8 @@ unsafe extern "C" fn set_basic_info(
         let some = |t: u64| (t != 0).then_some(t);
         let op = FsOp::SetInfo {
             path: path.clone(),
-            attributes: (attributes != INVALID_FILE_ATTRIBUTES).then_some(attributes & !FILE_ATTRIBUTE_DIRECTORY),
+            attributes: (attributes != INVALID_FILE_ATTRIBUTES)
+                .then_some(attributes & !(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)),
             created: some(created),
             accessed: some(accessed),
             modified: some(modified),
@@ -1089,10 +1150,12 @@ unsafe extern "C" fn can_delete(fs: Fs, ctx: Ctx, _name: Wstr) -> NtStatus {
         if depth(&path) < 2 || o.made_here.is_some() {
             return Err(FsError::Denied);
         }
-        if o.dir && !v.list(&path)?.is_empty() {
+        // What a link to a folder leads to stays, however much is in it.
+        // Asked anew: a folder can be a link by now, or no longer.
+        if o.dir && !is_link(&v.info(FsOp::Stat { path: path.clone() })?) && !v.list(&path)?.is_empty() {
             return Err(FsError::NotEmpty);
         }
-        Ok(())
+        o.ask_to_delete(v)
     })
 }
 
@@ -1136,7 +1199,7 @@ unsafe extern "C" fn read_directory(
         let path = o.path();
         let mut listing = o.listing.lock().unwrap_or_else(|e| e.into_inner());
         if marker.is_null() || listing.is_empty() {
-            let mut entries = v.list(&path)?;
+            let mut entries = if o.link_itself { Vec::new() } else { v.list_again(&path)? };
             entries.sort_by_key(|e| e.name.to_lowercase());
             let mut all = Vec::with_capacity(entries.len() + 2);
             if !path.is_empty() {
@@ -1196,7 +1259,7 @@ const DESKTOP_INI: &str = "desktop.ini";
 /// top folder of a drive is hidden and a system one, which Explorer would
 /// hide; read-only instead, which has it read the folder's desktop.ini.
 fn as_drive(info: FsInfo) -> FsInfo {
-    let shown = info.attributes & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    let shown = info.attributes & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT);
     FsInfo { attributes: shown | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY, dir: true, ..info }
 }
 
@@ -1231,15 +1294,32 @@ fn disk_ini_info(drive: &FsInfo) -> FsInfo {
     }
 }
 
+/// A link to a folder. Whoever deletes a folder must see that this is one,
+/// or they would delete what it leads to first.
+fn is_link(info: &FsInfo) -> bool {
+    info.dir && info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 fn file_info(info: &FsInfo) -> FileInfo {
-    let mut attributes = info.attributes & !0x400; // no reparse points here
+    // Links to files show as the files: deleting one only ever takes the
+    // link, and programs that look at a link want to know where it leads,
+    // which we can't tell.
+    let mut attributes = info.attributes & !FILE_ATTRIBUTE_REPARSE_POINT;
+    let mut reparse_tag = 0;
     if info.dir {
         attributes |= FILE_ATTRIBUTE_DIRECTORY;
+        // On every way to it, opened through or not: Windows shares what we
+        // say among everyone who has it open.
+        if is_link(info) {
+            attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+            reparse_tag = IO_REPARSE_TAG_SYMLINK;
+        }
     } else if attributes == 0 {
         attributes = FILE_ATTRIBUTE_NORMAL;
     }
     FileInfo {
         file_attributes: attributes,
+        reparse_tag,
         allocation_size: info.size.div_ceil(SECTOR) * SECTOR,
         file_size: info.size,
         creation_time: info.created,
@@ -1403,6 +1483,36 @@ pub(crate) fn set_attributes(path: &Path, attributes: u32) -> Result<()> {
         .map_err(|e| PlatformError::Os(format!("{}: {e}", path.display())))
 }
 
+/// Whether the file, empty folder or link at `path` can be deleted: marks it
+/// to be, and takes that back.
+pub(crate) fn can_delete_here(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // opens folders too
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // Denied, or open in a program that doesn't share it: this fails.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mark = |delete: bool| {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+        // SAFETY: a handle we hold, and a structure of the size given.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )
+        }
+        .map_err(|_| std::io::Error::last_os_error())
+    };
+    // Running programs, read-only files and folders with something in them.
+    mark(true)?;
+    mark(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1428,7 +1538,104 @@ mod tests {
         let fi = file_info(&info);
         assert_eq!((fi.file_attributes, fi.allocation_size, fi.last_write_time), (FILE_ATTRIBUTE_NORMAL, 8192, 3));
         let dir = file_info(&FsInfo { dir: true, attributes: 0x400 | 0x2, ..info.clone() });
-        assert_eq!(dir.file_attributes, FILE_ATTRIBUTE_DIRECTORY | 0x2);
+        assert_eq!(dir.file_attributes, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | 0x2);
+        assert_eq!(dir.reparse_tag, IO_REPARSE_TAG_SYMLINK, "a link to a folder");
+        let link = file_info(&FsInfo { attributes: 0x400 | 0x20, ..info });
+        assert_eq!((link.file_attributes, link.reparse_tag), (0x20, 0), "a link to a file shows as the file");
+    }
+
+    type Answer = dyn Fn(&FsOp) -> std::result::Result<FsOk, FsError> + Send + Sync;
+
+    /// Answers what a test wants, and keeps what it was asked.
+    struct Fake {
+        answer: Box<Answer>,
+        asked: Mutex<Vec<FsOp>>,
+    }
+
+    impl DriveSource for Fake {
+        fn call(&self, op: FsOp, _data: &[u8]) -> std::result::Result<(FsOk, Vec<u8>), FsError> {
+            let answer = (self.answer)(&op);
+            self.asked.lock().unwrap().push(op);
+            answer.map(|ok| (ok, Vec::new()))
+        }
+    }
+
+    /// A volume whose operations can be called as WinFsp does, without it.
+    struct Mounted {
+        head: FileSystemHead,
+        fake: Arc<Fake>,
+    }
+
+    impl Mounted {
+        fn new(answer: impl Fn(&FsOp) -> std::result::Result<FsOk, FsError> + Send + Sync + 'static) -> Self {
+            let fake = Arc::new(Fake { answer: Box::new(answer), asked: Mutex::default() });
+            let volume = Volume::new("TEST", fake.clone()).unwrap();
+            let user_context = Box::into_raw(Box::new(volume)).cast();
+            Mounted { head: FileSystemHead { version: 0, user_context }, fake }
+        }
+
+        fn fs(&self) -> Fs {
+            (&raw const self.head).cast_mut().cast()
+        }
+
+        fn open(&self, name: &str) -> Ctx {
+            let (mut ctx, mut info) = (std::ptr::null_mut(), FileInfo::default());
+            let status = unsafe { open(self.fs(), wide(name).as_ptr(), 0, 0x10000, &mut ctx, &mut info) };
+            assert_eq!(status, STATUS_SUCCESS, "opening {name}");
+            ctx
+        }
+
+        fn asked(&self) -> Vec<FsOp> {
+            std::mem::take(&mut *self.fake.asked.lock().unwrap())
+        }
+    }
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            drop(unsafe { Box::from_raw(self.head.user_context.cast::<Volume>()) });
+        }
+    }
+
+    fn entry(name: &str, dir: bool, attributes: u32) -> FsInfo {
+        FsInfo { name: name.into(), dir, size: 0, attributes, created: 0, accessed: 0, modified: 0, label: None }
+    }
+
+    #[test]
+    fn a_link_is_deleted_without_looking_into_it() {
+        for (attributes, status) in [(0x410, STATUS_SUCCESS), (0x10, STATUS_DIRECTORY_NOT_EMPTY)] {
+            let m = Mounted::new(move |op| match op {
+                FsOp::Stat { .. } => Ok(FsOk::Info(entry("dir", true, attributes))),
+                FsOp::List { .. } => Ok(FsOk::List(vec![entry("precious.txt", false, 0x20)])),
+                _ => Ok(FsOk::Done),
+            });
+            let ctx = m.open("\\C\\dir");
+            assert_eq!(unsafe { can_delete(m.fs(), ctx, std::ptr::null()) }, status);
+            if status == STATUS_SUCCESS {
+                assert!(!m.asked().iter().any(|op| matches!(op, FsOp::List { .. })), "looked into a link");
+                unsafe { cleanup(m.fs(), ctx, std::ptr::null(), CLEANUP_DELETE) };
+                assert_eq!(m.asked(), [FsOp::Delete { path: "C/dir".into(), dir: true }], "asked once already");
+            }
+            unsafe { close(m.fs(), ctx) };
+        }
+    }
+
+    #[test]
+    fn what_can_be_deleted_is_known_first() {
+        let dir = std::env::temp_dir().join(format!("otherdesk-can-delete-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"a").unwrap();
+        can_delete_here(&file).unwrap();
+        assert!(file.exists(), "only asked");
+        assert_eq!(can_delete_here(&dir).unwrap_err().raw_os_error(), Some(145), "not empty");
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _open = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+            assert_eq!(can_delete_here(&file).unwrap_err().raw_os_error(), Some(32), "in use");
+        }
+        std::fs::remove_file(&file).unwrap();
+        can_delete_here(&dir).unwrap();
+        std::fs::remove_dir(&dir).expect("only asked");
     }
 
     #[test]
