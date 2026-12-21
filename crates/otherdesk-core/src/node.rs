@@ -2119,7 +2119,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn pair(a: &Node, b: &Node) {
-        a.pair_address(addr(b));
+        pair_via(a, b, addr(b));
+    }
+
+    /// Pairs `a` with `b`, dialing `b` at `via` (a stand-in for a network).
+    pub(crate) fn pair_via(a: &Node, b: &Node, via: SocketAddr) {
+        a.pair_address(via);
         wait_for("both sides to start pairing", || code_of(a, b.id()).is_some() && code_of(b, a.id()).is_some());
         assert_eq!(code_of(a, b.id()), code_of(b, a.id()), "both screens show the same code");
         a.confirm(b.id());

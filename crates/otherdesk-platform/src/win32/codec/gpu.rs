@@ -8,10 +8,11 @@ use windows::Win32::Foundation::{E_FAIL, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, IMFVideoSampleAllocatorCallback,
     IMFVideoSampleAllocatorEx, MF_E_SAMPLEALLOCATOR_EMPTY, MF_SA_D3D11_AWARE, MFCreateDXGIDeviceManager,
@@ -123,6 +124,40 @@ impl GpuFrame {
         .map_err(fail("reading the video texture"))
     }
 
+    /// A mark the graphics chip passes once it has decoded the picture: the
+    /// decoder hands a picture over as soon as it has asked for it. (An
+    /// event query doesn't wait for the video engine: a copy of a corner of
+    /// the picture does.) Take it before the decoder has the next picture.
+    pub fn mark(&self) -> Option<GpuMark> {
+        let mut d = self.desc().ok()?;
+        d.Width = d.Width.min(16) & !1;
+        d.Height = d.Height.min(16) & !1;
+        if d.Width == 0 || d.Height == 0 {
+            return None;
+        }
+        d.MipLevels = 1;
+        d.ArraySize = 1;
+        d.Usage = D3D11_USAGE_STAGING;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        d.BindFlags = 0;
+        d.MiscFlags = 0;
+        let corner = D3D11_BOX { left: 0, top: 0, front: 0, right: d.Width, bottom: d.Height, back: 1 };
+        // SAFETY: the copy is of the picture's own subresource, within its
+        // size, to a staging texture of its format made for it, on its
+        // device's immediate context, which is synchronized for any thread.
+        unsafe {
+            let device = self.texture.GetDevice().ok()?;
+            let context = device.GetImmediateContext().ok()?;
+            let mut made = None;
+            device.CreateTexture2D(&d, None, Some(&mut made)).ok()?;
+            let copy = made?;
+            context.CopySubresourceRegion(&copy, 0, 0, 0, 0, &self.texture, self.subresource, Some(&corner));
+            // Sent now: a map that doesn't wait doesn't send it either.
+            context.Flush();
+            Some(GpuMark { context, copy })
+        }
+    }
+
     /// The brightness of the first `rows` rows, unconverted: for a test
     /// that reads a mark along the top of the picture as a window would
     /// get it, without copying all of it to the CPU.
@@ -137,6 +172,40 @@ impl GpuFrame {
             p.data.chunks(p.pitch).take(rows as usize).flat_map(|row| row[..width].iter().copied()).collect()
         })
         .map_err(fail("reading the video texture"))
+    }
+}
+
+/// See [`GpuFrame::mark`].
+pub struct GpuMark {
+    context: ID3D11DeviceContext,
+    copy: ID3D11Texture2D,
+}
+
+impl GpuMark {
+    /// Waits, until `until` at the latest, for the graphics chip to pass
+    /// the mark. True once it has.
+    pub fn wait(&self, until: std::time::Instant) -> bool {
+        loop {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: the copy belongs to this synchronized context and is
+            // unmapped at once; nothing reads what it maps.
+            let asked = unsafe {
+                self.context.Map(&self.copy, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped))
+            };
+            match asked {
+                Ok(()) => {
+                    // SAFETY: mapped just above.
+                    unsafe { self.context.Unmap(&self.copy, 0) };
+                    return true;
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {}
+                Err(_) => return false,
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
     }
 }
 

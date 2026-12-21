@@ -79,6 +79,47 @@ variables:
   still second before it, when the first picture arrived, every gap over
   2.5 refreshes and the first eight encodes.
 
+### Animation on a link
+
+The ignored `animation_on_a_link` test plays, the same way, a 1280×800
+window minimized and restored in a quarter of a second, after a still
+second in which the host sharpens the screen, six times. It runs at a
+fixed 30, 60 and 90 fps over localhost and through a link of 1 Gbit/s,
+300 Mbit/s and 100 Mbit/s with 1 to 3 ms of delay each way: a proxy that
+queues the bytes at that speed. The proxy listens on 127.0.0.2 at the
+host's own port, because the watcher opens the screen's connection at the
+port the host says it listens on.
+
+```powershell
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture --test-threads=1 motion_start::animation_on_a_link
+```
+
+For each animation it reports the pictures of it shown against the slots
+of the rate, when the first came, the longest time between two in slots
+(1 when none was lost), and when the last picture was shown; it also
+reports the bytes through the link and the still screen's rate. The
+stand-in codec makes pictures of the sizes this computer's H.264 encoder
+made at 1920×1080: 400 KB for each picture of the window, 600, 110 and
+70 KB for the three sharpenings of a still screen, and 175 bytes for a
+repeat at the motion quantizer (55 KB at the sharp one). It fails when an
+animation loses a slot at a rate the link carries with a fifth to spare.
+`MOTION_START_CODEC=real` uses this computer's codecs, without a bar;
+`MOTION_START_CODEC=encoder` its encoder with the stand-in decoder, as a
+watcher on another computer would be: with both on one graphics chip each
+slows the other, and 30 fps lost slots on localhost that it doesn't lose
+with the encoder alone. `MOTION_START_TRACE=1` traces as above.
+`ANIMATION_FPS=30,90` and `ANIMATION_LINKS=localhost,100` pick rates and
+links (by Mbit/s).
+
+The ignored `encoder_on_big_changes` test times this computer's encoder on
+the window minimizing at the motion quantizers 18 to 27, in the steps of
+30 and of 120 fps, and sizes the repeats of a sharpened picture at the
+sharp quantizer and at motion's, with how close each stays to it (PSNR).
+
+```powershell
+cargo test --locked --release -p otherdesk-core --lib -- --ignored --nocapture --test-threads=1 motion_start::encoder_on_big_changes
+```
+
 The ignored `fixed_slots_on_this_screen` test counts the slots a fixed
 30, 60 and 120 fps get from this computer's own screen capture, waiting
 as 0.6.0 did and as the sender waits now.
@@ -246,6 +287,44 @@ A rejected candidate or an ordinary buffered input does not trigger this rule.
 
 Neither test measures a physical LAN, desktop capture, input injection or
 presentation. A source rate is not a displayed frame rate.
+
+### Tracing a watched stream
+
+The benchmarks above play a script on one computer. What two real computers
+do is written down by the one watching, when `OTHERDESK_STREAM_TRACE` names
+a file:
+
+```powershell
+$env:OTHERDESK_STREAM_TRACE = 'C:\test\stream-trace.txt'
+cargo run --release -p otherdesk-app
+```
+
+Every line starts with its moment, in ms from the first line:
+
+- `pic n=… kind=key|delta|scroll bytes=… read=… queued=… call=… got=…`:
+  a picture came. `read` is how long the network was waited on for it (none,
+  and it was here before this computer was ready for it), `queued` how long
+  it then waited for the one before, `call` how long the decoder's call took.
+- `decoded n=… after=…`: the graphics chip had decoded it, so long after it
+  came. A hardware decoder's call returns before the picture is decoded.
+- `drawn n=… after=…`: the window had drawn it, so long after it came.
+- `report …`: what the other computer says of its own side, about once a
+  second: the 95th percentiles of its capture, conversion, encoding and
+  sending, in microseconds.
+- `input button|key pressed=…`: a mouse button or key was sent. Which one
+  isn't written, and nothing of the pictures is. `input move`: the pointer
+  moved, once for every tenth of a second it does.
+- `thumbnail monitor=… bytes=…`, `pointer own=…`, `monitors …`, `status …`,
+  `idle`: what else came on the pictures' connection.
+- `ask thumbnails=…|monitor=…|visible=…|keyframe`: what this computer asked
+  of the other.
+
+`python scripts/stream-trace.py stream-trace.txt` lists the pictures of the
+600 ms after each press: a picture that comes late was late on the other
+computer or the network; one that comes on time and is drawn late was late
+here. Then it lists the stretches in which pictures kept coming late, with
+what else went on in each. Tracing copies a 16×16 corner of every hardware-decoded picture to
+see when it is decoded.
 
 ## Building the setup
 
