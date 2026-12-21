@@ -2,8 +2,8 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime};
 
 use crate::{PlatformError, Result};
 
@@ -57,8 +57,40 @@ pub trait Clipboard: Send {
     fn read(&mut self) -> Result<Option<ClipData>>;
     fn write(&mut self, data: &ClipData) -> Result<()>;
     /// Puts files on the clipboard whose contents are read from `source`
-    /// only when (and if) they are pasted.
-    fn write_files(&mut self, files: Vec<VirtualFile>, source: Arc<dyn FileSource>) -> Result<()>;
+    /// only when (and if) they are pasted. They may get there only after
+    /// this returns: see [`FilesPut`].
+    fn write_files(&mut self, files: Vec<VirtualFile>, source: Arc<dyn FileSource>) -> Result<FilesPut>;
+}
+
+/// Files on their way to the clipboard. Waiting for them needs no hold on
+/// the [`Clipboard`], so it can be used meanwhile.
+pub struct FilesPut(mpsc::Receiver<Result<u64>>);
+
+impl FilesPut {
+    /// Files that are on the clipboard already, and its change count since.
+    pub fn done(count: u64) -> Self {
+        let (tx, put) = mpsc::channel();
+        let _ = tx.send(Ok(count));
+        FilesPut(put)
+    }
+
+    /// Files whose outcome comes later: the change count once they are on
+    /// the clipboard, or as it was when something newer took their place.
+    pub fn later(outcome: mpsc::Receiver<Result<u64>>) -> Self {
+        FilesPut(outcome)
+    }
+
+    /// Waits for them up to `most`; `None` when they aren't there by then,
+    /// though they still may be later.
+    pub fn wait(self, most: Duration) -> Option<Result<u64>> {
+        match self.0.recv_timeout(most) {
+            Ok(outcome) => Some(outcome),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Some(Err(os_error("putting files on the clipboard", "the clipboard thread stopped")))
+            }
+        }
+    }
 }
 
 /// This computer's clipboard, or `Unsupported` where there is no backend yet.
@@ -127,16 +159,15 @@ impl Clipboard for MemoryClipboard {
         Ok(())
     }
 
-    fn write_files(&mut self, files: Vec<VirtualFile>, source: Arc<dyn FileSource>) -> Result<()> {
+    fn write_files(&mut self, files: Vec<VirtualFile>, source: Arc<dyn FileSource>) -> Result<FilesPut> {
         let mut m = self.lock();
         m.count += 1;
         m.data = None;
         m.files = Some((files, source));
-        Ok(())
+        Ok(FilesPut::done(m.count))
     }
 }
 
-#[allow(dead_code)] // Only the Windows backend reports OS errors so far.
 pub(crate) fn os_error(what: &str, e: impl std::fmt::Display) -> PlatformError {
     PlatformError::Os(format!("{what}: {e}"))
 }
