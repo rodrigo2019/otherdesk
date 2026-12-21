@@ -9,6 +9,8 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
 
 - **Frame rate (fps)** set to 30, 60, 90 or 120 is a fixed rate. The host sends that many pictures a second from the first one, encoding the still picture again in every slot while nothing changes, so motion starts at full rate. Flow control never lowers a fixed rate: a picture without credit or link budget is skipped, never queued, and pressure can still lower detail in **Motion** quality. With **Color detail** at **Auto**, a fixed rate favors one video stream, since two cost twice in every slot. Only **Auto** adapts the rate. The setting was **Frame rate limit (fps)**.
@@ -151,7 +153,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.4.0...v0.5.0
