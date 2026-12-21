@@ -9,12 +9,17 @@
 //! default; docs/DEVELOPMENT.md lists the other settings.
 //!
 //! cargo test --release -p otherdesk-core --lib -- --ignored --nocapture --test-threads=1 motion_start::motion_start
+//!
+//! `animation_on_a_link` plays a window minimized and restored at a fixed
+//! 30, 60 and 90 fps the same way, through links of set speeds.
 use super::*;
 use crate::node::{
     Node, NodeConfig,
-    tests::{pair, wait_for},
+    tests::{addr, pair, pair_via, wait_for},
 };
 use otherdesk_platform::{InputInjector, MemoryDesktops, MemoryScreens, Result as PlatformResult};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
 
 const HZ: u32 = 120;
 const STILL: Duration = Duration::from_millis(1000);
@@ -81,20 +86,84 @@ fn read_stamp(frame: &Frame) -> usize {
         .fold(0, |id, bit| id | 1 << bit)
 }
 
+/// What moves on the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Content {
+    /// The page scrolls.
+    Scroll,
+    /// A window is dragged sideways over the page.
+    Window,
+    /// A big window shrinks away, as Windows minimizes one, and grows back
+    /// in the next motion, as it restores one.
+    Minimize,
+}
+
 /// The screen's script: when each picture appears, by number. Number 0 is
 /// the still picture before the first motion.
 struct Script {
     start: Mutex<Instant>,
     page: Frame,
-    // A window dragged sideways over the page instead of the page scrolling.
-    window: bool,
+    content: Content,
+    /// How long each motion lasts.
+    motion: Duration,
 }
 
+/// The window that minimizes: where it stands when open, and its size.
+const OPEN: (usize, usize, usize, usize) = (320, 140, 1280, 800);
+
 impl Script {
+    fn new(page: Frame, content: Content, motion: Duration) -> Self {
+        // Still until the clock is set.
+        Self { start: Mutex::new(Instant::now() + Duration::from_secs(3600)), page, content, motion }
+    }
+
+    fn per(&self) -> usize {
+        (self.motion.as_nanos() / refresh().as_nanos()) as usize
+    }
+
+    /// How open the minimizing window is in picture `id`: 1 open, 0 gone.
+    fn openness(&self, id: usize) -> f64 {
+        if id == 0 {
+            return 1.;
+        }
+        let (i, n) = ((id - 1) / self.per(), (id - 1) % self.per());
+        let done = (n + 1) as f64 / self.per() as f64;
+        // Each step eases out, as the system's animations do.
+        let eased = 1. - (1. - done).powi(2);
+        if i % 2 == 0 { 1. - eased } else { eased }
+    }
+
+    /// The page with a window of other text over it, shrunk toward the
+    /// taskbar by `open`, each of its pixels taken from the nearest one of
+    /// the open window.
+    fn minimizing(&self, frame: &mut Frame, open: f64) {
+        let stride = WIDTH as usize * 4;
+        let (x0, y0, w0, h0) = OPEN;
+        let (w, h) = ((w0 as f64 * open) as usize, (h0 as f64 * open) as usize);
+        if w < 2 || h < 2 {
+            return;
+        }
+        // Toward the middle of the bottom edge.
+        let x = (x0 as f64 * open + (WIDTH as usize / 2 - w / 2) as f64 * (1. - open)) as usize;
+        let y = (y0 as f64 * open + (HEIGHT as usize - h) as f64 * (1. - open)) as usize;
+        for row in 0..h {
+            // Other text than the page's own, on a tinted ground.
+            let from = ((2 * SQUARE + 20 + row * h0 / h + 230) % (HEIGHT as usize - 2 * SQUARE) + 2 * SQUARE) * stride;
+            let to = (y + row) * stride;
+            for col in 0..w {
+                let source = &self.page.bgra[from + (col * w0 / w + 300) % WIDTH as usize * 4..][..4];
+                let pixel = if source[0] > 127 { [235, 222, 205, 255] } else { [40, 20, 10, 255] };
+                frame.bgra[to + (x + col) * 4..to + (x + col) * 4 + 4].copy_from_slice(&pixel);
+            }
+        }
+    }
+
     fn picture(&self, id: usize) -> Frame {
         let mut frame = self.page.clone();
         let stride = WIDTH as usize * 4;
-        if self.window {
+        if self.content == Content::Minimize {
+            self.minimizing(&mut frame, self.openness(id));
+        } else if self.content == Content::Window {
             // 640x400 of the page's own text, dragged 9 px a frame, back
             // and forth: a window doesn't jump across the screen.
             let (w, h, y0) = (640usize, 400usize, 300usize);
@@ -126,12 +195,12 @@ impl Script {
 
     fn bursts(&self) -> Vec<(Instant, Instant)> {
         let start = self.start();
-        (0..BURSTS as u32).map(|i| start + STILL + (STILL + MOTION) * i).map(|b| (b, b + MOTION)).collect()
+        (0..BURSTS as u32).map(|i| start + STILL + (STILL + self.motion) * i).map(|b| (b, b + self.motion)).collect()
     }
 
     /// The newest picture at `t`, and when it appeared.
     fn newest(&self, t: Instant) -> (usize, Instant) {
-        let per = MOTION.as_nanos() / refresh().as_nanos();
+        let per = self.per() as u128;
         let mut newest = (0, self.start());
         for (i, (b0, b1)) in self.bursts().into_iter().enumerate() {
             if t < b0 {
@@ -147,7 +216,7 @@ impl Script {
         if id == 0 {
             return self.start();
         }
-        let per = (MOTION.as_nanos() / refresh().as_nanos()) as usize;
+        let per = self.per();
         let (i, n) = ((id - 1) / per, (id - 1) % per);
         self.bursts()[i].0 + refresh() * n as u32
     }
@@ -355,6 +424,18 @@ struct Synthetic {
     /// How many times longer the first pictures after stillness take.
     cold: f64,
     kb: f64,
+    /// How many times bigger pictures are in the first 50 ms of motion.
+    burst: f64,
+    /// Sizes in KB of the same picture made sharper (each refinement, then
+    /// any repeat at that quantizer), as this computer's H.264 encoder makes
+    /// them; without, the stand-in refuses quantizer changes.
+    sharp: Option<Sharp>,
+}
+
+#[derive(Clone, Copy)]
+struct Sharp {
+    passes: [f64; REFINE as usize],
+    repeat: f64,
 }
 
 /// Pictures after this long without work find the clocks down.
@@ -375,10 +456,10 @@ impl Clock {
         Self { last_work: None, last_change: None, woke: Instant::now(), began: Instant::now(), last: None }
     }
     /// How much slower than normal this picture is, and how much bigger:
-    /// three times as motion starts, a fortieth for the same picture again.
-    /// Clocks follow work, any work: the same picture again keeps them up
-    /// as well as a new one.
-    fn factor(&mut self, id: usize, cold: f64) -> (f64, f64) {
+    /// `burst` times as motion starts, a fortieth for the same picture
+    /// again. Clocks follow work, any work: the same picture again keeps
+    /// them up as well as a new one.
+    fn factor(&mut self, id: usize, cold: f64, burst: f64) -> (f64, f64) {
         let now = Instant::now();
         if self.last_work.is_none_or(|t| now - t > WAKE) {
             self.woke = now;
@@ -392,7 +473,7 @@ impl Clock {
             }
             self.last_change = Some(now);
             self.last = Some(id);
-            if now - self.began < Duration::from_millis(50) { 3. } else { 1. }
+            if now - self.began < Duration::from_millis(50) { burst } else { 1. }
         };
         let warm = ((now - self.woke).as_secs_f64() * 1000. / RAMP).clamp(0., 1.);
         (cold + (1. - cold) * warm, size)
@@ -409,7 +490,36 @@ fn busy(ms: f64) {
     }
 }
 
-struct SyntheticEncoder(Synthetic, Clock);
+/// The stand-in, its clocks, and what `sharp` follows.
+struct SyntheticEncoder(Synthetic, Clock, SharpState);
+
+/// The quantizer asked for, whether a still picture is being sharpened, the
+/// last picture made and at what quantizer, and how many times in a row.
+#[derive(Default)]
+struct SharpState {
+    qp: Option<u8>,
+    still: bool,
+    last: Option<(usize, Option<u8>)>,
+    times: usize,
+}
+
+impl SyntheticEncoder {
+    fn new(synthetic: Synthetic) -> Self {
+        Self(synthetic, Clock::new(), SharpState::default())
+    }
+
+    /// The size in KB of the same picture again at a sharper quantizer than
+    /// motion's: each refinement, then every repeat at it.
+    fn sharper(&mut self, id: usize) -> Option<f64> {
+        let sharp = self.0.sharp?;
+        let s = &mut self.2;
+        let qp = if s.still { Some(4) } else { s.qp };
+        let again = s.last.is_some_and(|(last, _)| last == id);
+        s.times = if again && s.last.is_some_and(|(_, was)| was == qp) { s.times + 1 } else { 1 };
+        s.last = Some((id, qp));
+        (again && qp.is_some_and(|q| q < 10)).then(|| sharp.passes.get(s.times - 1).copied().unwrap_or(sharp.repeat))
+    }
+}
 
 impl Encoder for SyntheticEncoder {
     fn engine(&self) -> Engine {
@@ -417,14 +527,22 @@ impl Encoder for SyntheticEncoder {
     }
     fn encode(&mut self, frame: &Frame, _keyframe: bool) -> PlatformResult<Vec<u8>> {
         let id = read_stamp(frame);
-        let (factor, size) = self.1.factor(id, self.0.cold);
+        let (factor, size) = self.1.factor(id, self.0.cold, self.0.burst);
+        let kb = self.sharper(id).unwrap_or(self.0.kb * size);
         busy(self.0.encode * factor);
-        let mut data = vec![0u8; ((self.0.kb * size * 1024.) as usize).max(4)];
+        let mut data = vec![0u8; ((kb * 1024.) as usize).max(4)];
         data[..4].copy_from_slice(&(id as u32).to_le_bytes());
         Ok(data)
     }
     fn format(&self) -> VideoFormat {
         VideoFormat { codec: VideoCodec::H264, full_chroma: false }
+    }
+    fn sharpen(&mut self, still: bool) {
+        self.2.still = still;
+    }
+    fn set_qp(&mut self, qp: u8) -> bool {
+        self.2.qp = Some(qp);
+        self.0.sharp.is_some()
     }
 }
 
@@ -436,7 +554,7 @@ impl Decoder for SyntheticDecoder {
     }
     fn decode(&mut self, data: &[u8], width: u32, height: u32) -> PlatformResult<Option<Frame>> {
         let id = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
-        let (factor, _) = self.1.factor(id, self.0.cold);
+        let (factor, _) = self.1.factor(id, self.0.cold, self.0.burst);
         busy(self.0.decode * factor);
         let mut frame = Frame::filled(width.min(256), height.min(SQUARE as u32), [0, 0, 0, 255]);
         stamp(&mut frame, id);
@@ -512,7 +630,7 @@ impl Screens for Local {
         println!("  encoder {w}x{h} {:?}", options.format);
         let encoder: Box<dyn Encoder> = match self.synthetic {
             Some(s) if options.format.codec == VideoCodec::H264 && !options.format.full_chroma => {
-                Box::new(SyntheticEncoder(s, Clock::new()))
+                Box::new(SyntheticEncoder::new(s))
             }
             Some(_) => return Err(PlatformError::Os("only plain H.264 here".into())),
             None => self.codecs.encoder(w, h, options)?,
@@ -533,6 +651,159 @@ impl Screens for Local {
     fn injector(&self) -> PlatformResult<Box<dyn InputInjector>> {
         self.memory.injector()
     }
+}
+
+impl Local {
+    fn new(script: Arc<Script>, synthetic: Option<Synthetic>) -> Arc<Self> {
+        Arc::new(Self {
+            script,
+            memory: MemoryScreens::new(),
+            sink: Arc::default(),
+            codecs: otherdesk_platform::system_screens().unwrap(),
+            encodes: Arc::default(),
+            decodes: Arc::default(),
+            synthetic,
+        })
+    }
+}
+
+/// Plays the script from a host node to a watcher node with these stream
+/// settings, through `link` (Mbit/s and delay each way) when one is given.
+/// Gives the pictures shown, each when it first came, and when every
+/// picture was shown, repeats too.
+fn play(
+    local: &Arc<Local>,
+    link: Option<(f64, Duration)>,
+    configure: impl FnOnce(&mut crate::settings::StreamSettings),
+) -> (Vec<(usize, Instant)>, Vec<Instant>) {
+    let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let desktops = MemoryDesktops::new(&["Main", "Host"]);
+    let node = |home, name: &str| {
+        Node::start(
+            NodeConfig {
+                name: name.to_owned(),
+                home,
+                port: Some(0),
+                discovery: false,
+                local_only: true,
+                clipboard: None,
+                screens: Some(local.clone()),
+                desktops: Some(Box::new(desktops.clone())),
+                mounter: None,
+                updater: None,
+            },
+            |_| {},
+        )
+        .unwrap()
+    };
+    let a = node(ha.path().to_owned(), "watcher");
+    let b = node(hb.path().to_owned(), "host");
+    let mut settings = a.settings();
+    settings.stream.sound = false;
+    configure(&mut settings.stream);
+    a.set_settings(settings).unwrap();
+    let shaped = link.map(|(mbps, delay)| Shaped::new(addr(&b), mbps, delay));
+    match &shaped {
+        Some(link) => pair_via(&a, &b, link.addr),
+        None => pair(&a, &b),
+    }
+    a.set_desktop(&desktops.id(1), Some(b.id())).unwrap();
+    desktops.switch_to(1);
+    wait_for("first picture", || !local.sink.0.lock().unwrap().is_empty());
+    // The session starts on a still screen; the first motion comes a
+    // second later.
+    let script = &local.script;
+    *script.start.lock().unwrap() = Instant::now();
+    std::thread::sleep(script.end().saturating_duration_since(Instant::now()) + Duration::from_millis(300));
+    let shown = local.sink.0.lock().unwrap().clone();
+    let every = local.sink.1.lock().unwrap().clone();
+    desktops.switch_to(0);
+    a.set_desktop(&desktops.id(1), None).unwrap();
+    if let Some(link) = &shaped {
+        println!("  through the link: {:.1} MB", link.carried.load(Ordering::Relaxed) as f64 / 1e6);
+    }
+    (shown, every)
+}
+
+/// A link with a set speed and delay each way, as a home network or Wi-Fi
+/// gives: bytes queue behind each other at the speed, then take the delay.
+/// Each connection through it ends when either side closes it. It listens
+/// at the host's own port on another loopback address: the watcher opens
+/// the screen's connection at the port the host says it listens on, at the
+/// address it reached the host.
+struct Shaped {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    /// Bytes carried, both ways.
+    carried: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Shaped {
+    fn new(to: SocketAddr, mbps: f64, delay: Duration) -> Self {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 0, 2), to.port())).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let carried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = carried.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (Ok(client), Ok(server)) = (client, TcpStream::connect(to)) else { continue };
+                let (Ok(c), Ok(s)) = (client.try_clone(), server.try_clone()) else { continue };
+                carry(client, s, mbps, delay, count.clone());
+                carry(server, c, mbps, delay, count.clone());
+            }
+        });
+        Self { addr, stop, carried }
+    }
+}
+
+impl Drop for Shaped {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wakes the listener so it sees the stop.
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+/// Carries one direction: each read is sent on once the link has moved the
+/// bytes before it and its own, and then the delay has passed.
+fn carry(
+    mut from: TcpStream,
+    mut to: TcpStream,
+    mbps: f64,
+    delay: Duration,
+    carried: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let _ = from.set_nodelay(true);
+    let _ = to.set_nodelay(true);
+    let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let wake = timing::Wake::default();
+        let mut free = Instant::now();
+        for (came, data) in rx {
+            free = free.max(came) + Duration::from_secs_f64(data.len() as f64 * 8. / (mbps * 1e6));
+            while Instant::now() < free + delay {
+                wake.wait((free + delay).saturating_duration_since(Instant::now()));
+            }
+            if to.write_all(&data).is_err() {
+                break;
+            }
+            carried.fetch_add(data.len(), Ordering::Relaxed);
+        }
+        let _ = to.shutdown(Shutdown::Both);
+    });
 }
 
 #[derive(Default)]
@@ -564,7 +835,7 @@ fn measure(script: &Script, shown: &[(usize, Instant)]) -> Vec<Burst> {
             delays.sort_by(f64::total_cmp);
             let gaps: Vec<Duration> = mine.windows(2).map(|w| w[1].1 - w[0].1).collect();
             Burst {
-                fps: mine.len() as f64 / MOTION.as_secs_f64(),
+                fps: mine.len() as f64 / script.motion.as_secs_f64(),
                 start: early as f64 / START.as_secs_f64(),
                 gap: gaps.iter().copied().max().map_or(f64::MAX, ms),
                 held: 100. * gaps.iter().filter(|&&g| g > held_after).count() as f64 / gaps.len().max(1) as f64,
@@ -649,17 +920,17 @@ fn motion_start() {
         vec![
             (
                 "hardware-like, warm",
-                Some(Synthetic { encode: 3., decode: 2.5, cold: 1., kb: 40. }),
+                Some(Synthetic { encode: 3., decode: 2.5, cold: 1., kb: 40., burst: 3., sharp: None }),
                 Some([115., 112., 20., 22.]),
             ),
             (
                 "hardware-like, clocks wake after stillness",
-                Some(Synthetic { encode: 3., decode: 2.5, cold: 4., kb: 40. }),
+                Some(Synthetic { encode: 3., decode: 2.5, cold: 4., kb: 40., burst: 3., sharp: None }),
                 Some([115., 112., 20., 22.]),
             ),
             (
                 "hardware-like, near 90 fps",
-                Some(Synthetic { encode: 9., decode: 3., cold: 1.5, kb: 60. }),
+                Some(Synthetic { encode: 9., decode: 3., cold: 1.5, kb: 60., burst: 3., sharp: None }),
                 Some([84., 80., 25., 32.]),
             ),
         ]
@@ -670,10 +941,10 @@ fn motion_start() {
         _ => vec![Adaptive::Detail, Adaptive::Motion, Adaptive::Off],
     };
     // MOTION_START_CONTENT=scroll or window; both by default.
-    let contents: Vec<bool> = match std::env::var("MOTION_START_CONTENT").as_deref() {
-        Ok("scroll") => vec![false],
-        Ok("window") => vec![true],
-        _ => vec![false, true],
+    let contents: Vec<Content> = match std::env::var("MOTION_START_CONTENT").as_deref() {
+        Ok("scroll") => vec![Content::Scroll],
+        Ok("window") => vec![Content::Window],
+        _ => vec![Content::Scroll, Content::Window],
     };
     // MOTION_START_RATE=fixed (120 chosen by number) or auto (the Smooth
     // profile, which adapts); both by default. Only the fixed rate has bars.
@@ -684,70 +955,23 @@ fn motion_start() {
     };
     let mut missed = Vec::new();
     for (name, synthetic, bar) in codecs {
-        for window in contents.iter().copied() {
+        for content in contents.iter().copied() {
+            let window = content == Content::Window;
             for (adaptive, fixed) in modes.iter().flat_map(|&m| rates.iter().map(move |&f| (m, f))) {
                 let bar = bar.filter(|_| fixed);
                 let rate = if fixed { "Smooth, fixed 120" } else { "Smooth, auto" };
                 println!("== {name}, {}, {rate}", if window { "a window dragged" } else { "a page scrolled" });
-                // Still until the clock is set below.
-                let script = Arc::new(Script {
-                    start: Mutex::new(Instant::now() + Duration::from_secs(3600)),
-                    page: page.clone(),
-                    window,
+                let script = Arc::new(Script::new(page.clone(), content, MOTION));
+                let local = Local::new(script.clone(), synthetic);
+                let (shown, every) = play(&local, None, |stream| {
+                    // Smooth either way (one video stream, 120 fps): Auto
+                    // adapts, 120 chosen by number is fixed.
+                    stream.set_profile(otherdesk_proto::StreamProfile::Smooth);
+                    if fixed {
+                        stream.fps = otherdesk_proto::FrameRate::Fps120;
+                    }
+                    stream.adaptive = adaptive;
                 });
-                let local = Arc::new(Local {
-                    script: script.clone(),
-                    memory: MemoryScreens::new(),
-                    sink: Arc::default(),
-                    codecs: otherdesk_platform::system_screens().unwrap(),
-                    encodes: Arc::default(),
-                    decodes: Arc::default(),
-                    synthetic,
-                });
-                let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-                let desktops = MemoryDesktops::new(&["Main", "Host"]);
-                let node = |home, name: &str| {
-                    Node::start(
-                        NodeConfig {
-                            name: name.to_owned(),
-                            home,
-                            port: Some(0),
-                            discovery: false,
-                            local_only: true,
-                            clipboard: None,
-                            screens: Some(local.clone()),
-                            desktops: Some(Box::new(desktops.clone())),
-                            mounter: None,
-                            updater: None,
-                        },
-                        |_| {},
-                    )
-                    .unwrap()
-                };
-                let a = node(ha.path().to_owned(), "watcher");
-                let b = node(hb.path().to_owned(), "host");
-                let mut settings = a.settings();
-                settings.stream.sound = false;
-                // Smooth either way (one video stream, 120 fps): Auto adapts,
-                // 120 chosen by number is fixed.
-                settings.stream.set_profile(otherdesk_proto::StreamProfile::Smooth);
-                if fixed {
-                    settings.stream.fps = otherdesk_proto::FrameRate::Fps120;
-                }
-                settings.stream.adaptive = adaptive;
-                a.set_settings(settings).unwrap();
-                pair(&a, &b);
-                a.set_desktop(&desktops.id(1), Some(b.id())).unwrap();
-                desktops.switch_to(1);
-                wait_for("first picture", || !local.sink.0.lock().unwrap().is_empty());
-                // The session starts on a still screen; the first motion comes a
-                // second later.
-                *script.start.lock().unwrap() = Instant::now();
-                std::thread::sleep(script.end().saturating_duration_since(Instant::now()) + Duration::from_millis(300));
-                let shown = local.sink.0.lock().unwrap().clone();
-                let every = local.sink.1.lock().unwrap().clone();
-                desktops.switch_to(0);
-                a.set_desktop(&desktops.id(1), None).unwrap();
 
                 println!("{adaptive:?}: {} pictures shown", shown.len());
                 println!("  encode: {}", summary(&local.encodes));
@@ -805,6 +1029,155 @@ fn motion_start() {
                         missed.push(format!("{name}, {adaptive:?}, {rate}, window {window}: {still:.1} fps still"));
                     }
                 }
+            }
+        }
+    }
+    assert!(missed.is_empty(), "missed the bar: {missed:#?}");
+}
+
+/// One animation as the viewer saw it at a fixed rate.
+struct Animation {
+    /// Pictures of it shown.
+    shown: usize,
+    /// From its start to the first of them shown, in ms.
+    first: f64,
+    /// The longest time between two of them, in slots of the fixed rate.
+    gap: f64,
+    /// From its last picture appearing to the viewer showing it, in ms.
+    done: f64,
+}
+
+fn animations(script: &Script, shown: &[(usize, Instant)], fps: u32) -> Vec<Animation> {
+    let slot = Duration::from_secs(1) / fps;
+    let ms = |d: Duration| d.as_secs_f64() * 1000.;
+    script
+        .bursts()
+        .into_iter()
+        .enumerate()
+        .map(|(i, (b0, b1))| {
+            let mine: Vec<&(usize, Instant)> =
+                shown.iter().filter(|&&(id, _)| (b0..b1).contains(&script.appeared(id))).collect();
+            let last = (i + 1) * script.per();
+            let gap = mine.windows(2).map(|w| w[1].1 - w[0].1).max().unwrap_or(Duration::MAX);
+            Animation {
+                shown: mine.len(),
+                first: mine.first().map_or(f64::MAX, |s| ms(s.1 - b0)),
+                gap: gap.as_secs_f64() / slot.as_secs_f64(),
+                done: mine.iter().find(|s| s.0 == last).map_or(f64::MAX, |s| ms(s.1 - script.appeared(last))),
+            }
+        })
+        .collect()
+}
+
+/// A big window minimized and restored at a fixed 30, 60 and 90 fps, each
+/// after a still second in which the host sharpened the screen, through
+/// links of different speeds. The stand-in codec makes pictures of the
+/// sizes this computer's H.264 encoder makes for it; MOTION_START_CODEC=real
+/// uses that encoder. Fails when an animation loses a slot at a rate the
+/// link can carry.
+///
+/// cargo test --release -p otherdesk-core --lib -- --ignored --nocapture --test-threads=1 motion_start::animation_on_a_link
+#[test]
+#[ignore = "loopback TCP through a slowed link"]
+fn animation_on_a_link() {
+    // Windows takes about a quarter of a second to minimize a window.
+    const ANIMATION: Duration = Duration::from_millis(250);
+    // At 1920x1080 this computer's H.264 encoder made 200 to 490 KB a
+    // picture of the shrinking window at QP 18, 400 to 640 KB for the first
+    // sharpening of the still screen at QP 4, then about 110 and 70, and
+    // 55 KB for every repeat after it.
+    let stand_in = Synthetic {
+        encode: 4.,
+        decode: 3.,
+        cold: 1.,
+        kb: 400.,
+        burst: 1.,
+        sharp: Some(Sharp { passes: [600., 110., 70.], repeat: 55. }),
+    };
+    let real = std::env::var("MOTION_START_CODEC").as_deref() == Ok("real");
+    let synthetic = (!real).then_some(stand_in);
+    // (name, Mbit/s and delay each way)
+    let links: [(&str, Option<(f64, Duration)>); 4] = [
+        ("localhost", None),
+        ("1 Gbit/s, 1 ms", Some((1000., Duration::from_millis(1)))),
+        ("300 Mbit/s, 2 ms", Some((300., Duration::from_millis(2)))),
+        ("100 Mbit/s, 3 ms", Some((100., Duration::from_millis(3)))),
+    ];
+    // ANIMATION_LINKS and ANIMATION_FPS pick some, by number: 1000,100 or 30,90.
+    let picked = |name: &str| std::env::var(name).ok().map(|v| v.split(',').map(str::to_owned).collect::<Vec<_>>());
+    let link_names = picked("ANIMATION_LINKS");
+    let rates: Vec<u32> =
+        picked("ANIMATION_FPS").map_or(vec![30, 60, 90], |v| v.iter().map(|f| f.parse().unwrap()).collect());
+    let page = page();
+    let mut missed = Vec::new();
+    for (name, link) in links {
+        let number = link.map_or("localhost".to_owned(), |(mbps, _)| format!("{mbps}"));
+        if link_names.as_ref().is_some_and(|names| !names.contains(&number)) {
+            continue;
+        }
+        for &fps in &rates {
+            // Only a link that carries every picture of the animation, with
+            // room to spare, has a bar; the codec's own sizes have none.
+            let needs = stand_in.kb * 1024. * 8. * f64::from(fps) / 1e6;
+            let bar = !real && link.is_none_or(|(mbps, _)| needs <= mbps * 0.8);
+            println!("== {name}, fixed {fps} fps{}", if bar { "" } else { " (no bar)" });
+            let script = Arc::new(Script::new(page.clone(), Content::Minimize, ANIMATION));
+            let local = Local::new(script.clone(), synthetic);
+            let (shown, every) = play(&local, link, |stream| {
+                stream.set_profile(otherdesk_proto::StreamProfile::Smooth);
+                stream.fps = match fps {
+                    30 => otherdesk_proto::FrameRate::Fps30,
+                    60 => otherdesk_proto::FrameRate::Fps60,
+                    90 => otherdesk_proto::FrameRate::Fps90,
+                    _ => otherdesk_proto::FrameRate::Fps120,
+                };
+                stream.adaptive = Adaptive::Detail;
+            });
+            println!("  encode: {}", summary(&local.encodes));
+            println!("  decode: {}", summary(&local.decodes));
+            if std::env::var_os("MOTION_START_TRACE").is_some() {
+                trace(&script, &shown, &local.encodes);
+            }
+            let slots = ANIMATION.as_secs_f64() * f64::from(fps);
+            println!("  {:<10} {:>6} {:>9} {:>9} {:>8}", "animation", "shown", "first ms", "gap slot", "done ms");
+            let all = animations(&script, &shown, fps);
+            for (i, a) in all.iter().enumerate() {
+                let what = if i % 2 == 0 { "minimize" } else { "restore" };
+                println!(
+                    "  {:<10} {:>3}/{:<2} {:>9.1} {:>9.1} {:>8.1}",
+                    format!("{} {what}", i + 1),
+                    a.shown,
+                    slots.round(),
+                    a.first,
+                    a.gap,
+                    a.done
+                );
+            }
+            // Pictures shown a second on the still screen, repeats too,
+            // leaving the first 200 ms after each animation.
+            let mut since = script.start() + Duration::from_millis(200);
+            let (mut count, mut span) = (0, Duration::ZERO);
+            for (b0, b1) in script.bursts() {
+                count += every.iter().filter(|&&t| t >= since && t < b0).count();
+                span += b0.saturating_duration_since(since);
+                since = b1 + Duration::from_millis(200);
+            }
+            let still = count as f64 / span.as_secs_f64();
+            let median = |f: fn(&Animation) -> f64| {
+                let mut v: Vec<f64> = all.iter().map(f).collect();
+                v.sort_by(f64::total_cmp);
+                (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.
+            };
+            let (count, gap) = (median(|a| a.shown as f64), median(|a| a.gap));
+            println!(
+                "  median {count:.1} shown, longest gap {gap:.1} slots; still screen {still:.1} pictures a second"
+            );
+            // Every slot of the animation gets a picture, give or take
+            // where the slots fall, and none is skipped.
+            if bar && (count < slots - 1. || gap > 1.5 || still < f64::from(fps) * 0.9) {
+                missed.push(format!(
+                    "{name}, {fps} fps: {count:.1} of {slots:.1} shown, gap {gap:.1} slots, {still:.1} still"
+                ));
             }
         }
     }
