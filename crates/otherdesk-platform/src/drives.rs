@@ -123,3 +123,17 @@ pub fn set_attributes(path: &Path, attributes: u32) -> Result<()> {
         Err(crate::PlatformError::Unsupported)
     }
 }
+
+/// Whether the file, empty folder or link at `path` could be deleted now:
+/// not when it isn't allowed, or a program keeps it from being deleted. A
+/// link is looked at itself, not what it points to.
+pub fn can_delete(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::win32::winfsp::can_delete_here(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path).map(|_| ())
+    }
+}

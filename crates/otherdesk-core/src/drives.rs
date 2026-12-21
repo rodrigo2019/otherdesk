@@ -7,11 +7,11 @@
 //! person signed in there, so whatever that person can open, change or
 //! delete, a paired computer can too, once this is turned on there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,6 +38,12 @@ const WORKERS: usize = 8;
 const MAX_OPEN: usize = 10_000;
 /// Most bytes one read answers with; Explorer asks for far less.
 const MAX_READ: u32 = 16 << 20;
+/// Marks a link in [`FsInfo::attributes`] (Windows'
+/// `FILE_ATTRIBUTE_REPARSE_POINT`): a junction, symlink or mounted volume.
+/// The rest of its details are those of what it points to.
+const LINK: u32 = 0x400;
+/// Most deletions asked about and not carried out that we remember.
+const MAX_ASKED: usize = 10_000;
 
 /// Another computer's drives as seen here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,6 +344,9 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel) {
 struct Local {
     open: Mutex<HashMap<u64, Arc<File>>>,
     next: AtomicU64,
+    /// Paths the other computer asked about before deleting them: see
+    /// [`Local::ask_to_delete`].
+    asked: Mutex<HashSet<String>>,
 }
 
 type Answer = Result<(FsOk, Vec<u8>), FsError>;
@@ -415,9 +424,10 @@ impl Local {
                 let local = file_path(&path)?;
                 set_times(&local, created, accessed, modified)?;
                 if let Some(a) = attributes {
-                    otherdesk_platform::set_attributes(&local, a & !0x10).map_err(|e| FsError::Other(e.to_string()))?;
+                    otherdesk_platform::set_attributes(&local, a & !(0x10 | LINK))
+                        .map_err(|e| FsError::Other(e.to_string()))?;
                 }
-                ok(FsOk::Info(info_of(name_of(&path), &fs::metadata(&local).map_err(fs_error)?)))
+                ok(FsOk::Info(look(name_of(&path), &local)?))
             }
             FsOp::Flush { handle } => {
                 self.file(handle)?.sync_all().map_err(fs_error)?;
@@ -429,7 +439,17 @@ impl Local {
             }
             FsOp::Delete { path, dir } => {
                 let local = file_path(&path)?;
-                if dir { fs::remove_dir(&local) } else { fs::remove_file(&local) }.map_err(fs_error)?;
+                // Someone deleting a folder with a link in it, on an
+                // Otherdesk that shows links as plain folders, would delete
+                // what the link points to, file by file.
+                if !lock(&self.asked).remove(&path) && through_link(&local) {
+                    return Err(FsError::Denied);
+                }
+                remove(&local, dir).map_err(fs_error)?;
+                ok(FsOk::Done)
+            }
+            FsOp::Rename { from, to, .. } if from == to => {
+                self.ask_to_delete(from)?;
                 ok(FsOk::Done)
             }
             FsOp::Rename { from, to, replace } => {
@@ -450,6 +470,23 @@ impl Local {
                 ok(FsOk::Space { total, free })
             }
         }
+    }
+
+    /// Whether `path` can be deleted, which a rename to its own name asks:
+    /// Windows wants to know before it deletes something, and only then can
+    /// a program be told no. (An Otherdesk that doesn't know the question
+    /// renames it, which fails for most of the same reasons.)
+    ///
+    /// Only an Otherdesk that shows links as links asks, so once it has,
+    /// deleting something reached through a link is meant.
+    fn ask_to_delete(&self, path: String) -> Result<(), FsError> {
+        otherdesk_platform::can_delete(&file_path(&path)?).map_err(fs_error)?;
+        let mut asked = lock(&self.asked);
+        if asked.len() >= MAX_ASKED {
+            asked.clear();
+        }
+        asked.insert(path);
+        Ok(())
     }
 
     fn file(&self, handle: u64) -> Result<Arc<File>, FsError> {
@@ -510,9 +547,9 @@ fn file_path(path: &str) -> Result<PathBuf, FsError> {
 /// Whether `path` is where other computers' files are shown on this one,
 /// or in there: those are theirs to share, not ours, and two computers that
 /// open each other's files would otherwise go round in circles.
-fn shows_computers(path: &std::path::Path) -> bool {
+fn shows_computers(path: &Path) -> bool {
     otherdesk_platform::shown_computers_folder().is_some_and(|folder| {
-        let lower = |p: &std::path::Path| p.to_string_lossy().to_lowercase().trim_end_matches(['\\', '/']).to_owned();
+        let lower = |p: &Path| p.to_string_lossy().to_lowercase().trim_end_matches(['\\', '/']).to_owned();
         let (path, folder) = (lower(path), lower(&folder));
         path == folder || path.strip_prefix(&folder).is_some_and(|rest| rest.starts_with(['\\', '/']))
     })
@@ -530,11 +567,59 @@ fn stat(path: &str) -> Result<FsInfo, FsError> {
         let (name, root) = roots().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(path)).ok_or(FsError::NotFound)?;
         return Ok(drive_info(name, &root));
     }
-    Ok(info_of(name_of(path), &fs::metadata(file_path(path)?).map_err(fs_error)?))
+    look(name_of(path), &file_path(path)?)
+}
+
+/// What is at `local`. A link shows as what it points to, marked [`LINK`].
+fn look(name: String, local: &Path) -> Result<FsInfo, FsError> {
+    Ok(described(name, local, &fs::symlink_metadata(local).map_err(fs_error)?))
+}
+
+/// [`look`], given what is at `local` itself.
+fn described(name: String, local: &Path, own: &Metadata) -> FsInfo {
+    if !own.is_symlink() {
+        return info_of(name, own);
+    }
+    let mut info = match fs::metadata(local) {
+        Ok(target) => info_of(name, &target),
+        // It points to nothing we can see: the link itself, so that it can
+        // still be deleted.
+        Err(_) => FsInfo { dir: is_folder_link(own), ..info_of(name, own) },
+    };
+    info.attributes |= LINK;
+    info
+}
+
+/// Whether the link `own` is one to a folder: Windows tells them apart, and
+/// deletes them differently.
+fn is_folder_link(own: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::MetadataExt::file_attributes(own) & 0x10 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = own;
+        false
+    }
+}
+
+/// Deletes a file, an empty folder, or a link: only the link, never what it
+/// points to.
+fn remove(local: &Path, dir: bool) -> io::Result<()> {
+    let own = fs::symlink_metadata(local)?;
+    let dir = if own.is_symlink() { is_folder_link(&own) } else { dir };
+    if dir { fs::remove_dir(local) } else { fs::remove_file(local) }
+}
+
+/// Whether `local` is reached through a link: one of the folders on the way
+/// to it is one (or can't be told).
+fn through_link(local: &Path) -> bool {
+    local.ancestors().skip(1).any(|folder| fs::symlink_metadata(folder).map_or(true, |m| m.is_symlink()))
 }
 
 /// A drive as a folder of the top level, with its name.
-fn drive_info(name: String, root: &std::path::Path) -> FsInfo {
+fn drive_info(name: String, root: &Path) -> FsInfo {
     let info = fs::metadata(root).map(|m| info_of(name.clone(), &m)).unwrap_or_else(|_| folder(name));
     FsInfo { label: otherdesk_platform::drive_label(root), ..info }
 }
@@ -559,14 +644,8 @@ fn list(path: &str) -> Result<Vec<FsInfo>, FsError> {
         }
         // A name that isn't valid Unicode couldn't be asked for again.
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        let Ok(mut meta) = entry.metadata() else { continue };
-        // Links show as what they point to, when that can be seen.
-        if meta.file_type().is_symlink()
-            && let Ok(target) = fs::metadata(entry.path())
-        {
-            meta = target;
-        }
-        out.push(info_of(name, &meta));
+        let Ok(own) = entry.metadata() else { continue };
+        out.push(described(name, &entry.path(), &own));
     }
     Ok(out)
 }
@@ -597,7 +676,8 @@ fn info_of(name: String, meta: &Metadata) -> FsInfo {
         name,
         dir,
         size: if dir { 0 } else { meta.len() },
-        attributes: meta.file_attributes() & !0x400,
+        // Set for much else than links, like files OneDrive keeps online.
+        attributes: meta.file_attributes() & !LINK,
         created: meta.creation_time(),
         accessed: meta.last_access_time(),
         modified: meta.last_write_time(),
@@ -1077,6 +1157,210 @@ mod tests {
         // Unpaired, nothing is left of it.
         a.unpair(b.id()).unwrap();
         wait_for("the folder to go", || !gone.exists());
+    }
+
+    /// A link of each kind to a folder or file outside `dir`, with
+    /// something in it that must live on: `(link, kept)`. Kinds this
+    /// computer may not make (symlinks need a right) are left out.
+    #[cfg(windows)]
+    fn links(dir: &std::path::Path, outside: &std::path::Path) -> Vec<(PathBuf, PathBuf)> {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let mut made = Vec::new();
+        let target = |name: &str| {
+            let folder = outside.join(name);
+            fs::create_dir_all(folder.join("sub")).unwrap();
+            fs::write(folder.join("sub").join("deep.txt"), b"deep").unwrap();
+            fs::write(folder.join("keep.txt"), b"keep").unwrap();
+            folder
+        };
+        let folder = target("by-junction");
+        let link = dir.join("junction");
+        let out = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&folder).output();
+        assert!(out.unwrap().status.success(), "a junction");
+        made.push((link, folder.join("sub").join("deep.txt")));
+        let folder = target("by-symlink");
+        match symlink_dir(&folder, dir.join("symlink")) {
+            Ok(()) => made.push((dir.join("symlink"), folder.join("sub").join("deep.txt"))),
+            Err(e) => eprintln!("no folder symlink to test with: {e}"),
+        }
+        let file = outside.join("file.txt");
+        fs::write(&file, b"a file").unwrap();
+        match symlink_file(&file, dir.join("link.txt")) {
+            Ok(()) => made.push((dir.join("link.txt"), file)),
+            Err(e) => eprintln!("no file symlink to test with: {e}"),
+        }
+        made
+    }
+
+    /// Deletes a folder as a file manager on the other computer does: what
+    /// is in it first. One that `minds_links` takes a link away without
+    /// looking into it; Otherdesk up to 0.6.2 showed them as plain folders.
+    #[cfg(windows)]
+    fn delete_all(local: &Local, path: &str, minds_links: bool) -> Result<(), FsError> {
+        let (FsOk::List(entries), _) = local.run(FsOp::List { path: path.into() }, &[])? else { panic!() };
+        let mut failed = None;
+        for e in entries {
+            let child = format!("{path}/{}", e.name);
+            let into = e.dir && !(minds_links && e.attributes & 0x400 != 0);
+            let gone = if into {
+                delete_all(local, &child, minds_links)
+            } else {
+                local.run(FsOp::Delete { path: child, dir: e.dir }, &[]).map(|_| ())
+            };
+            failed = gone.err().or(failed);
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => local.run(FsOp::Delete { path: path.into(), dir: true }, &[]).map(|_| ()),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deleting_a_folder_leaves_what_its_links_point_to() {
+        for minds_links in [true, false] {
+            let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let doomed = dir.path().join("doomed");
+            fs::create_dir_all(doomed.join("plain")).unwrap();
+            fs::write(doomed.join("plain").join("a.txt"), b"a").unwrap();
+            let links = links(&doomed, outside.path());
+            let path = wire(&doomed);
+            let gone = delete_all(&Local::default(), &path, minds_links);
+            for (link, kept) in &links {
+                assert!(kept.exists(), "{} was deleted through {}", kept.display(), link.display());
+            }
+            // One that knows links takes the whole folder; one that doesn't
+            // is told no.
+            assert_eq!(gone.is_ok(), minds_links, "{gone:?}");
+            assert_eq!(doomed.exists(), !minds_links);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_are_shown_followed_and_deleted_as_links() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let local = Local::default();
+        let ask = |op| local.run(op, &[]).map(|(ok, _)| ok);
+        for (link, kept) in links(dir.path(), outside.path()) {
+            let name = link.file_name().unwrap().to_str().unwrap();
+            let path = format!("{}/{name}", wire(dir.path()));
+            let folder = kept.ends_with("deep.txt");
+            let Ok(FsOk::Info(info)) = ask(FsOp::Stat { path: path.clone() }) else { panic!() };
+            assert_eq!((info.dir, info.attributes & 0x410), (folder, if folder { 0x410 } else { 0x400 }), "{name}");
+            let Ok(FsOk::List(all)) = ask(FsOp::List { path: wire(dir.path()) }) else { panic!() };
+            assert_eq!(all.iter().find(|e| e.name == name), Some(&info), "listed as looked at");
+
+            if folder {
+                // In the link: only when the other computer asked first.
+                let inside = format!("{path}/sub/deep.txt");
+                assert!(matches!(ask(FsOp::Stat { path: inside.clone() }), Ok(FsOk::Info(_))));
+                let delete = FsOp::Delete { path: inside.clone(), dir: false };
+                assert_eq!(ask(delete.clone()), Err(FsError::Denied));
+                assert!(kept.exists());
+                let question = FsOp::Rename { from: inside.clone(), to: inside.clone(), replace: false };
+                assert_eq!(ask(question), Ok(FsOk::Done));
+                assert!(kept.exists(), "only asked");
+                assert_eq!(ask(delete), Ok(FsOk::Done));
+                assert!(!kept.exists());
+                // Pointing to nothing, it is still there to delete.
+                fs::remove_dir_all(kept.ancestors().nth(2).unwrap()).unwrap();
+                let Ok(FsOk::Info(info)) = ask(FsOp::Stat { path: path.clone() }) else { panic!() };
+                assert_eq!((info.dir, info.attributes & 0x410), (true, 0x410), "{name}");
+            }
+            // Whatever it is said to be.
+            assert_eq!(ask(FsOp::Delete { path, dir: !folder }), Ok(FsOk::Done), "{name}");
+            assert!(fs::symlink_metadata(&link).is_err(), "{name} is gone");
+        }
+    }
+
+    /// The same through a real drive, by the ways programs delete folders.
+    /// `cargo test -p otherdesk-core real_drive_links -- --ignored --nocapture`,
+    /// with `LOCALAPPDATA` a temporary folder.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs WinFsp installed"]
+    fn real_drive_links() {
+        let source: Arc<dyn DriveSource> = Arc::new(Here(Local::default()));
+        let drive = otherdesk_platform::system_drive_mounter().unwrap().mount("LINKS-TEST", source).unwrap();
+        println!("mounted at {}", drive.path());
+        let run = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program).args(args).output().unwrap();
+            println!(
+                "{program} {args:?}: {} {}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // One file in a link, deleted on purpose, as on this computer.
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let _links = links(dir.path(), outside.path());
+        if let Some(secs) = std::env::var("OTHERDESK_HOLD_SECS").ok().and_then(|s| s.parse().ok()) {
+            println!("holding {} for {secs} s", dir.path().display());
+            std::thread::sleep(Duration::from_secs(secs));
+        }
+        let there = format!("{}\\{}", drive.path(), wire(dir.path()).replace('/', "\\"));
+        let kept = outside.path().join("by-junction");
+        fs::remove_file(PathBuf::from(&there).join("junction").join("keep.txt")).unwrap();
+        assert!(!kept.join("keep.txt").exists() && kept.join("sub").exists());
+        // The link by itself.
+        fs::remove_dir(PathBuf::from(&there).join("junction")).unwrap();
+        assert!(!dir.path().join("junction").exists() && kept.join("sub").join("deep.txt").exists());
+
+        for way in ["std", "cmd", "powershell", "dotnet", "explorer"] {
+            let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let doomed = dir.path().join("doomed");
+            fs::create_dir_all(&doomed).unwrap();
+            let links = links(&doomed, outside.path());
+            let there = format!("{}\\{}", drive.path(), wire(&doomed).replace('/', "\\"));
+            // Looking through the links works.
+            for (link, kept) in &links {
+                let shown = PathBuf::from(&there).join(link.file_name().unwrap());
+                if kept.ends_with("deep.txt") {
+                    let names: Vec<_> = fs::read_dir(&shown).unwrap().map(|e| e.unwrap().file_name()).collect();
+                    assert_eq!(names, ["keep.txt", "sub"], "in {}", shown.display());
+                    assert_eq!(fs::read(shown.join("sub").join("deep.txt")).unwrap(), b"deep");
+                } else {
+                    assert_eq!(fs::read(&shown).unwrap(), b"a file");
+                }
+            }
+            match way {
+                "std" => println!("std: {:?}", fs::remove_dir_all(&there)),
+                "cmd" => run("cmd", &["/c", "rd", "/s", "/q", &there]),
+                "powershell" => {
+                    let script = format!("Remove-Item -LiteralPath '{there}' -Recurse -Force");
+                    run("powershell", &["-NoProfile", "-Command", &script]);
+                }
+                "dotnet" => {
+                    let script = format!("[IO.Directory]::Delete('{there}', $true)");
+                    run("powershell", &["-NoProfile", "-Command", &script]);
+                }
+                _ => {
+                    // What Explorer deletes with, without its questions.
+                    let script = format!(
+                        "Add-Type -AssemblyName Microsoft.VisualBasic; \
+                         [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{there}', 'OnlyErrorDialogs', 'DeletePermanently')"
+                    );
+                    run("powershell", &["-NoProfile", "-Command", &script]);
+                }
+            }
+            for (link, kept) in &links {
+                assert!(kept.exists(), "{way}: {} was deleted through {}", kept.display(), link.display());
+            }
+            assert!(!doomed.exists(), "{way}: the folder itself is gone");
+        }
+    }
+
+    /// This computer's files as if another's.
+    #[cfg(windows)]
+    struct Here(Local);
+
+    #[cfg(windows)]
+    impl DriveSource for Here {
+        fn call(&self, op: FsOp, data: &[u8]) -> Result<(FsOk, Vec<u8>), FsError> {
+            self.0.run(op, data)
+        }
     }
 
     #[test]
