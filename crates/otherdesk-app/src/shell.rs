@@ -343,7 +343,7 @@ fn page(s: &Ui, p: &Palette, net: &Snapshot) -> El {
     if let Some(error) = &s.error {
         content = content.child(error_line(p, error));
     }
-    if s.paused.is_some() {
+    if s.paused().is_some() {
         content = content.child(paused_strip(p, net));
     }
     for sec in sections {
