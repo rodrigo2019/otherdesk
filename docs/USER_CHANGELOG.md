@@ -6,6 +6,41 @@ under **This computer**.
 
 ---
 
+## Version 0.7.0 - December 21, 2026
+
+### Update both computers
+
+Otherdesk 0.7.0 can't connect to older versions. Under **Paired computers**, choose **Update it** if offered, or run the new setup on the other computer. Computers you already paired stay paired.
+
+### Safer pairing and sharing
+
+The two computers now agree on the pairing code in a safer way before showing it. If pairing fails, Otherdesk says why.
+
+- When you unpair a computer or turn sharing off, it stops seeing your screen, and any file it is receiving stops too.
+- **Pause screen and file sharing** in the tray icon's menu stops both until you resume. The icon also shows when someone is watching.
+
+### Files on other computers are safer
+
+- Deleting a folder no longer deletes what a link inside it points to.
+- A file that changes while you paste it gives an error instead of arriving incomplete or mixed.
+- The other computer's drives come back by themselves when the connection does.
+
+### Typing and picture fixes
+
+- Accented capitals such as **Á** and **É** no longer garble the letters you type next.
+- Ctrl, Shift and mouse buttons no longer stay held on the other computer.
+- **Lossless** stays lossless.
+- If the monitor you are watching is unplugged, you see the main one instead.
+- The computer you are watching no longer goes to sleep.
+
+### Easier to find what is wrong
+
+- When Otherdesk can't start, its window opens and says why.
+- **Connect by address** helps when a computer doesn't show up.
+- **Open logs** and **Copy diagnostics** are under **This computer**.
+
+---
+
 ## Version 0.6.2 - December 21, 2026
 
 ### A still screen at a fixed frame rate uses far less network
