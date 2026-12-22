@@ -16,7 +16,7 @@ use rune::{AppHandle, TextEdit};
 
 use crate::home_lock::{self, HomeLock};
 use crate::tray::{self, Badge};
-use crate::{Service, Ui, log};
+use crate::{Service, Ui, find, log, sentence};
 
 /// How long to wait for another copy to let go of the data folder: one
 /// that is quitting, or that setup is replacing.
@@ -107,11 +107,9 @@ impl Engine {
             });
         }
         let (changed, changes) = mpsc::channel();
-        let events = Mutex::new(self.handle());
         let notify = move |event: Event| {
-            if let Event::PairingRequested { .. } = event {
-                locked(&events).open();
-            }
+            // Whether that opens the window is for the queue to say.
+            let (Event::Changed | Event::PairingRequested { .. }) = event;
             let _ = changed.send(());
         };
         let config = NodeConfig { home: self.0.home.clone(), updater: Some(self.updater()), ..NodeConfig::default() };
@@ -126,10 +124,15 @@ impl Engine {
                 s.relay = TextEdit::new(crate::relay_as_typed(&relay));
             }
             s.failed = None;
-            s.net = Some(net);
+            s.follow(net);
         });
         let handle = self.handle();
         spawn("otherdesk-follow", move || follow(&node, &changes, &handle));
+        let handle = self.handle();
+        spawn("otherdesk-looking", move || {
+            std::thread::sleep(find::LOOKING);
+            handle.update(|s: &mut Ui, _| s.find.looked_long = true);
+        });
         Ok(())
     }
 
@@ -154,20 +157,16 @@ impl Engine {
 
     fn run(&self, job: Job) {
         let Some(node) = locked(&self.0.running).node.clone() else { return };
-        let error = match catch_unwind(AssertUnwindSafe(|| job(&node))) {
-            Ok(Ok(())) => None,
+        let why = match catch_unwind(AssertUnwindSafe(|| job(&node))) {
+            Ok(Ok(())) => return,
             Ok(Err(e)) => {
                 log::note(&format!("something asked in the window failed: {e}"));
-                Some(e.to_string())
+                e.to_string()
             }
             // The panic itself is in the log.
-            Err(_) => Some("Something went wrong in Otherdesk. Its logs, under This computer, say what.".to_owned()),
+            Err(_) => "something went wrong in Otherdesk; its logs, under This computer, say what".to_owned(),
         };
-        self.handle().update_if(move |s: &mut Ui, _| {
-            let changed = s.error != error;
-            s.error = error;
-            changed
-        });
+        self.handle().update(move |s: &mut Ui, _| s.error = Some(sentence(&why)));
     }
 
     /// Ends every connection and lets go of the data folder, waiting `most`
@@ -223,9 +222,12 @@ fn follow(node: &Node, changes: &Receiver<()>, handle: &AppHandle<Ui>) {
     while changes.recv().is_ok() {
         while changes.try_recv().is_ok() {}
         let net = node.snapshot();
+        let window = handle.clone();
         handle.update_if(move |s: &mut Ui, _| {
             let changed = s.net.as_ref() != Some(&net);
-            s.net = Some(net);
+            if s.follow(net) {
+                window.open();
+            }
             changed
         });
     }
