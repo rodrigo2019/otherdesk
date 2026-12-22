@@ -28,6 +28,9 @@ pub static SCREEN: Icon = stroked!(
     r#"<rect x="2.8" y="4" width="18.4" height="12.6" rx="2.2"/><path d="M8.5 20h7M12 16.6V20"/><path d="M10.2 8.4l3.6 1.9-3.6 1.9z"/>"#
 );
 
+/// Two bars in a ring: sharing is paused.
+pub static PAUSE: Icon = stroked!("od-pause", r#"<circle cx="12" cy="12" r="8.7"/><path d="M9.8 9v6M14.2 9v6"/>"#);
+
 pub static CLIPBOARD: Icon = stroked!(
     "od-clipboard",
     r#"<rect x="5" y="4.5" width="14" height="16.5" rx="2.2"/><path d="M9 4.5V4a1.5 1.5 0 0 1 1.5-1.5h3A1.5 1.5 0 0 1 15 4v.5"/><path d="M9 11h6M9 15h4"/>"#

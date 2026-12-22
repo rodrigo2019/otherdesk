@@ -99,6 +99,17 @@ pub fn switch_row(p: &Palette, key: &str, label: &str, about: Option<El>, on: bo
         .on_press_tx(flip)
 }
 
+/// A switch that can't be used while sharing is paused: `on` is what it goes
+/// back to.
+pub fn paused_row(p: &Palette, key: &str, label: &str, on: bool) -> El {
+    let words = if on { "Paused. It turns on again when you resume." } else { "Off. It stays off when you resume." };
+    item(key, None, title(p, label), Some(caption(p, words)), Some(switch(p, false).a11y_hidden()))
+        .role("switch")
+        .label(format!("{label}. {words}"))
+        .checked(false)
+        .disabled(true)
+}
+
 fn switch(p: &Palette, on: bool) -> El {
     let (w, h, k) = (40.0, 22.0, 16.0);
     let inset = (h - k) / 2.0;
@@ -163,9 +174,11 @@ pub fn segmented(p: &Palette, key: &str, label: &str, seg_w: f32, options: Vec<(
     } else {
         thumb.shadow(1.0, 2.0, p.shadow).shadow(0.0, 0.5, p.edge)
     };
+    // One stop for Tab: the arrow keys go from choice to choice.
     el().key(key.to_owned())
         .role("radiogroup")
         .label(label.to_owned())
+        .focus_group()
         .size(seg_w * n as f32 + 2.0 * pad, h)
         .padding(pad)
         .radius(8.0)

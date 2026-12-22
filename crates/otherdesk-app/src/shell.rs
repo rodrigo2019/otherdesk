@@ -285,6 +285,30 @@ fn update_strip(p: &Palette, offer: &Offer) -> El {
         )
 }
 
+/// Sharing is paused, on every page: what that covers, and the way back.
+fn paused_strip(p: &Palette, net: &Snapshot) -> El {
+    let mut words = "Screen and file sharing is paused.".to_owned();
+    if net.me.clipboard {
+        words.push_str(" Copied text and images still go to connected computers.");
+    }
+    row()
+        .key("paused")
+        .role("status")
+        .w_full()
+        .pl(14.0)
+        .pr(8.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .continuous_corners()
+        .fill(p.hover)
+        .border(1.0, p.group_border)
+        .child(icon(&icons::PAUSE, 16.0).color(p.text2).a11y_hidden())
+        .child(text(words).grow(1.0).min_w(0.0).wrap().font(ty::BODY).color(p.text))
+        .child(button(p, "paused/resume", "Resume", Kind::Secondary, act(|s, _| s.resume())))
+}
+
 fn page(s: &Ui, p: &Palette, net: &Snapshot) -> El {
     let (subtitle, sections) = match s.page {
         Page::Overview => pages::overview(s, p, net),
@@ -318,6 +342,9 @@ fn page(s: &Ui, p: &Palette, net: &Snapshot) -> El {
     }
     if let Some(error) = &s.error {
         content = content.child(error_line(p, error));
+    }
+    if s.paused.is_some() {
+        content = content.child(paused_strip(p, net));
     }
     for sec in sections {
         content = content.child(sec);
