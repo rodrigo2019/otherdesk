@@ -51,6 +51,11 @@ impl Credits {
         self.peer.last.is_some_and(|v| v.scroll_base && !v.failed)
     }
 
+    /// As [`Self::can_scroll`], or the watcher hasn't said yet.
+    pub fn may_scroll(&self) -> bool {
+        self.peer.last.is_none() || self.can_scroll()
+    }
+
     pub fn sent(&mut self, frame: super::Submission, engine: Option<Engine>) {
         self.outstanding.push_back(engine.map(|e| (frame, e)));
     }
@@ -1674,8 +1679,8 @@ mod tests {
         let ms = Duration::from_millis(1);
         for _ in 0..WINDOW {
             let input = Submission { motion: true, cost: 40 * ms, local: 10 * ms, ..Default::default() };
-            refs.submitted(input, false, true, None);
-            refs.submitted(input, false, false, None);
+            refs.submitted(input, false, true, false, None);
+            refs.submitted(input, false, false, false, None);
             for _ in 0..2 {
                 credits.sent(refs.inputs.pop_front().unwrap(), Some(enc.engine()));
                 credits.ack(ms, Some(FrameFeedback { format, decoder: Engine::Hardware, ..Default::default() }));
@@ -1762,6 +1767,19 @@ mod tests {
     }
 
     #[test]
+    fn a_watcher_that_cannot_use_scroll_copies_costs_no_reference() {
+        let mut credits = Credits::default();
+        assert!(credits.may_scroll() && !credits.can_scroll(), "it hasn't said yet");
+        for scroll_base in [false, true] {
+            credits.sent(Default::default(), Some(Engine::Hardware));
+            credits.ack(Duration::ZERO, Some(FrameFeedback { scroll_base, ..Default::default() }));
+            assert_eq!((credits.may_scroll(), credits.can_scroll()), (scroll_base, scroll_base));
+        }
+        credits.restart();
+        assert!(credits.may_scroll() && !credits.can_scroll());
+    }
+
+    #[test]
     fn scroll_still_and_prior_generation_credits_do_not_train_the_codec() {
         let mut credits = Credits::default();
         let mut policy = Policy::new(&request(StreamProfile::Gaming), Some(120));
@@ -1770,7 +1788,7 @@ mod tests {
         let ms = Duration::from_millis(1);
         let motion = Submission { motion: true, cost: 4 * ms, local: 3 * ms, ..Default::default() };
         let mut refs = super::super::References::default();
-        refs.submitted(motion, false, true, None);
+        refs.submitted(motion, false, true, false, None);
         let pending = refs.inputs.pop_front().unwrap();
         assert_eq!(pending, motion);
         credits.sent(motion, Some(Engine::Hardware));
