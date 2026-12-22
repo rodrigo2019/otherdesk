@@ -9,6 +9,70 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-21
+
+### Security
+
+- Pairing has a new exchange, the one Bluetooth calls Numeric Comparison: before either screen shows the 6-digit code, each computer settles its part of it without knowing the other's. The code used to come from the encrypted handshake alone. A machine in the middle is left with one chance in a million for each pair of codes waiting at once.
+- Pairing attempts no one confirms have to wait longer and longer, up to 5 minutes, all of them counted together, and at most 4 computers wait with a code at a time. Pairing started by the person at a computer isn't held up there, and paired computers never are.
+- Unpairing a computer, or turning sharing off, ends its live stream, its input and any file it is still receiving, in the app and in the Otherdesk service. Before, it was checked only as each one started.
+- The service downloads its updates to a folder only administrators can change, runs only the setup it checked, and its log folder is protected too.
+- Computers that aren't paired can only take up a limited number of connections and little memory. Pictures and thumbnails that claim an impossible size are refused before memory is set aside for them.
+- Another computer's drives can only be opened by the user who is running Otherdesk, not by other accounts on the same computer.
+
+### Added
+
+- **Pause screen and file sharing** in the tray icon's menu, which holds until you resume, also after a restart.
+- The tray icon shows when someone sees this screen or has this computer's files open.
+- **Open logs** and **Copy diagnostics** under **This computer**, and a log in the data folder.
+- **Connect by address**, and what to check when a computer doesn't show up.
+- Computers that couldn't be paired with say why: they didn't answer, it was cancelled there, their version is incompatible, or another computer has their address. Computers on the network with an incompatible Otherdesk are listed instead of hidden.
+- While you watch a computer's screen, it and its monitors don't go to sleep by themselves.
+
+### Changed
+
+- The protocol is now 17. Both computers need this version to connect to each other; those already paired stay paired.
+- Pairing requests are shown one at a time, and Escape cancels. A computer you just cancelled doesn't bring the window up again for a while.
+- **Unpair** and **Update it** ask first, saying what they do.
+- Opening Otherdesk while it runs in the tray shows its window instead of starting a second copy. `otherdesk run` refuses a data folder that is in use.
+- When the watched monitor is unplugged or its lid closed, the main monitor shows instead. The watcher is told when no monitor is on, rather than that the screen is locked.
+- With the service, another person's session isn't shown to your paired computers while they use the computer. The sign-in and lock screens still are.
+- The host copies less memory for each picture when the viewer can't use scroll copies.
+- Small text has more contrast, and Tab goes over a row of choices in one step.
+- `scripts/release.ps1` publishes only setups built from the commit on `main` that it tags.
+
+### Fixed
+
+- Deleting a folder in another computer's drives no longer deletes what a junction or link inside it points to.
+- Deleting something in another computer's drives that is in use, or that can't be deleted, gives an error instead of seeming to work.
+- Deleting or changing a file in another computer's drives that was just renamed no longer affects a different file that took its old name.
+- File operations reported as failed when the drives disconnected are no longer done afterwards.
+- Files can no longer be saved by mistake on this computer in the folder of another computer that isn't connected.
+- Another computer's drives come back by themselves after their connection is lost, taking them away no longer hangs while a file operation waits, and one disk that doesn't answer no longer holds up or disconnects the others.
+- A folder in another computer's drives that can't be read completely, or with too much in it to show, gives an error instead of showing only part of it or disconnecting the drives. Folders no longer show old contents right after a change.
+- A file whose name ends in a dot or a space is no longer mistaken for the one without it on a shared drive, and folders where other computers' drives are shown are left out of sharing however they are reached.
+- Files that change after being copied, or while they are being pasted, give an error instead of arriving cut short or as a mix of the old and new contents. Copying them again works, and so does copying the same files after raising the size limit.
+- A paste that waits for a slow or lost computer no longer blocks copying and pasting everything else, and a small picture file that unpacks to an enormous picture is turned down instead of using up memory.
+- Accented capitals (Á, Ã, É) no longer garble the letters typed after them.
+- AltGr characters come out on computers set to a layout without AltGr, such as US English, and text from text expanders, password managers and the emoji panel reaches the other computer.
+- Ctrl, Shift or a mouse button no longer stays held on the other computer after a UAC prompt or on leaving its desktop.
+- **Lossless** stays lossless. The host took a still Lossless picture for one its encoder was holding back and, after about six changes with a rest in between, switched to lossy video for the rest of the stream.
+- At a fixed frame rate, the picture a scroll leaves is exact again. The first repeat after a scroll copy sent the whole picture as lossy video and dropped the strips that sharpen it.
+- On a link so slow that one picture takes more than half a second, the detail of moving pictures drops as it should, and comes back when the link gets better. Input no longer stalls behind a picture being sent.
+- After a stream restarts (another quality, or from the internet to the local network), the window keeps its input, monitor picker and sound button, **Match this screen** is applied again, and the other computer no longer refuses it for 5 s while it is still letting go of its screen.
+- The picture, tab and stats fit the screen again after its resolution or scale changes, and after all of a computer's monitors were off, watching goes on with the same monitor.
+- Sound from the other computer starts once an output device is there, when there was none as the stream began.
+- Unpairing a computer while it is connecting no longer pairs it again, disconnects it even when that can't be saved, and reaches the other computer even while something big is still being sent to it. Cancelling works while the other computer is still being dialed.
+- A paired computer that stops responding no longer holds up unpairing, pairing, settings or the clipboard for the other ones.
+- "Updating…" ends after 10 minutes, or when the computer comes back on the old version, and says why.
+- Updating no longer brings back, or removes, the service against what you chose in the app, and keeps it on your Otherdesk folder when another account's administrator password is used.
+- If an update fails, the service and the app start again. Otherdesk stays open when you don't let an update make changes, two computers asking for an update at once start a single one, and a downloaded update that was deleted or quarantined is downloaded again.
+- When Otherdesk can't start with Windows, its window opens and says why, with **Try again**. It also starts when it can't look for computers on the network, and keeps trying.
+- An error no longer stays on every page until Otherdesk restarts, the window no longer freezes while something waits for the network or the disk, and quitting closes connections properly.
+- Choosing **Your own relay** no longer turns the internet off until an address is applied.
+- The file with this computer's key is written whole or not at all.
+- Kernel memory no longer grows slowly while Otherdesk runs.
+
 ## [0.6.2] - 2026-12-21
 
 ### Added
@@ -177,7 +241,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.5.2...v0.6.0

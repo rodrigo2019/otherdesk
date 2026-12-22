@@ -4119,7 +4119,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4131,7 +4131,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-app"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "otherdesk-core",
  "otherdesk-proto",
@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-core"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "dirs",
  "if-addrs 0.16.0",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-platform"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-proto"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4192,7 +4192,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-update"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "otherdesk-platform",
  "serde_json",

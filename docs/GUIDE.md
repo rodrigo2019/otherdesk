@@ -26,8 +26,8 @@ computers in `%APPDATA%\Otherdesk`.
 
 ### Updates
 
-**Update both computers to 0.5.0.** It uses protocol 16. A computer still
-on protocol 15 (including 0.4.0) can't connect for sharing. If **Update it**
+**Update both computers to 0.7.0.** It uses protocol 17. A computer still
+on protocol 16 (including 0.6.2) can't connect for sharing. If **Update it**
 appears under **Paired computers**, you can ask the other computer to update
 even when the protocols differ. Otherwise, run the new setup there too.
 
