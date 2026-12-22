@@ -108,6 +108,29 @@ impl ToWatcher {
     }
 }
 
+/// Captures the screen for a new stream to the computer called `name`.
+/// Windows lets a program capture a monitor only once at a time, and the
+/// stream that computer had before, told to end just now, can take a
+/// moment to let go of it.
+fn capture_after(inner: &Inner, screens: &dyn Screens, name: &str) -> otherdesk_platform::Result<Box<dyn Capture>> {
+    let older = || inner.state().watchers.iter().filter(|(_, n)| n == name).map(|(s, _)| *s).collect::<Vec<_>>();
+    let started = Instant::now();
+    loop {
+        let before = older();
+        let e = match screens.capture(None) {
+            Ok(capture) => return Ok(capture),
+            Err(e) => e,
+        };
+        // Tried again once one of them ended.
+        while older() == before {
+            if before.is_empty() || started.elapsed() >= CAPTURE_WAIT {
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 /// Sends our screen to a paired computer, on the connection it opened for
 /// it, until it closes it.
 pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, request: Request) {
@@ -124,7 +147,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
     let Some(screens) = inner.screens.clone() else {
         return refuse(ch, "that computer can't share its screen");
     };
-    let capture = match screens.capture(None) {
+    let capture = match capture_after(inner, &*screens, &name) {
         Ok(c) => c,
         Err(e) => return refuse(ch, &e.to_string()),
     };

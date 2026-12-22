@@ -17,6 +17,7 @@ mod sender;
 mod simulation;
 mod thumbnails;
 mod timing;
+mod told;
 mod trace;
 mod watcher;
 
@@ -54,6 +55,7 @@ pub(crate) use host::serve;
 use host::*;
 use sender::*;
 use thumbnails::*;
+pub(crate) use told::Told;
 pub(crate) use watcher::screen_port;
 use watcher::*;
 
@@ -116,6 +118,9 @@ const THUMBNAIL_MOST: (u32, u32) = (640, 400);
 /// as it was being replaced.
 const ACCESS_EVERY: Duration = Duration::from_millis(250);
 
+/// How long the host waits for a computer's stream before to let go of the
+/// screen, before it refuses the new one. Less than the watcher waits.
+const CAPTURE_WAIT: Duration = Duration::from_secs(3);
 /// How long a stream cut off has to let go of the keys it holds by itself.
 const LET_GO: Duration = Duration::from_millis(500);
 
@@ -1525,8 +1530,14 @@ mod tests {
     /// Asks `host` for its screen as `me`, on a connection that only the
     /// test, or `host`, ends.
     fn dial_screen(host: &Node, me: &Node, screen: (u16, u16)) -> Channel {
+        let (ch, answer) = ask_screen(host, me, screen);
+        assert!(matches!(answer, Message::ScreenReady(_)), "{answer:?}");
+        ch
+    }
+
+    fn ask_screen(host: &Node, me: &Node, screen: (u16, u16)) -> (Channel, Message) {
         let tcp = TcpStream::connect(crate::node::tests::addr(host)).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut ch = secure::connect(tcp, &me.0.me).unwrap();
         assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { trusted: true, .. }));
@@ -1543,8 +1554,40 @@ mod tests {
             tuning: Some(StreamTuning::default()),
         };
         write_message(&mut ch.writer, &watch).unwrap();
-        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::ScreenReady(_)));
-        ch
+        let answer = read_message(&mut ch.reader).unwrap();
+        (ch, answer)
+    }
+
+    #[test]
+    fn a_new_stream_waits_for_the_one_before_to_let_go_of_the_screen() {
+        let homes = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let screens = MemoryScreens::new();
+        screens.capture_once();
+        screens.set_screen(Frame::filled(8, 8, [1, 2, 3, 255]));
+        let host = node_with_screens(homes[0].path(), "host", &screens, &MemoryDesktops::new(&["Main"]));
+        let watcher = crate::node::tests::node(homes[1].path(), "watcher");
+        let other = crate::node::tests::node(homes[2].path(), "other");
+        pair(&host, &watcher);
+        pair(&host, &other);
+        let before = dial_screen(&host, &watcher, (1920, 1080));
+        std::thread::scope(|scope| {
+            let after = scope.spawn(|| dial_screen(&host, &watcher, (1920, 1080)));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!after.is_finished(), "answered while the screen was taken");
+            before.writer.shutdown();
+            let _after = after.join().unwrap();
+
+            // That one stays: refused in the end, and at once a computer
+            // that no stream is about to make room for.
+            let asked = Instant::now();
+            let (_, answer) = ask_screen(&host, &other, (1920, 1080));
+            assert!(matches!(answer, Message::ScreenError(_)), "{answer:?}");
+            assert!(asked.elapsed() < CAPTURE_WAIT, "{:?}", asked.elapsed());
+            let asked = Instant::now();
+            let (_, answer) = ask_screen(&host, &watcher, (1920, 1080));
+            assert!(matches!(answer, Message::ScreenError(_)), "{answer:?}");
+            assert!(asked.elapsed() >= CAPTURE_WAIT, "{:?}", asked.elapsed());
+        });
     }
 
     #[test]
