@@ -14,6 +14,7 @@ pub mod http;
 mod input;
 mod lossless;
 mod net;
+pub mod proxy;
 mod screen;
 pub mod scroll;
 pub mod service;

@@ -16,6 +16,7 @@ use otherdesk_proto::{
     UpdateReply, encode_frame, read_message, read_message_within, write_message,
 };
 
+use crate::bridge::system_proxies;
 use crate::clipboard::{Copied, Polled, SharedClipboard};
 use crate::discovery::{Discovery, Found, local_addresses};
 use crate::drives::{DriveState, Mount};
@@ -427,6 +428,8 @@ pub(crate) struct Inner {
     pub(crate) screen_host: bool,
     /// Where the internet endpoint binds.
     internet_bind: Mutex<Bind>,
+    /// Which proxies the internet goes through.
+    internet_proxies: Mutex<crate::bridge::Lookup>,
     /// Reaching paired computers over the internet, while turned on.
     internet: Mutex<Option<Arc<Internet>>>,
     /// Why the internet couldn't be turned on, if it couldn't.
@@ -618,6 +621,8 @@ impl Node {
             stopped: AtomicBool::new(false),
             screen_host,
             internet_bind: Mutex::new(if config.local_only { Bind::Loopback } else { Bind::Everywhere }),
+            // Tests go by their own, not this computer's.
+            internet_proxies: Mutex::new(if cfg!(test) { Arc::new(|_| Vec::new()) } else { system_proxies() }),
             internet: Mutex::new(None),
             internet_error: Mutex::new(None),
         });
@@ -1487,7 +1492,8 @@ fn start_internet(inner: &Arc<Inner>) {
         }),
     };
     let bind = *lock(&inner.internet_bind);
-    match Internet::start(&inner.me, servers, bind, handlers) {
+    let proxies = lock(&inner.internet_proxies).clone();
+    match Internet::start(&inner.me, servers, bind, proxies, handlers) {
         Ok(internet) => *lock(&inner.internet) = Some(internet),
         Err(e) => {
             eprintln!("otherdesk: can't reach the internet: {e}");
@@ -3409,6 +3415,49 @@ pub(crate) mod tests {
         });
         clip_a.set(ClipData::Text("pelo relay".into()));
         wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("pelo relay".into())));
+    }
+
+    /// As from inside a company: the relay's name means nothing on this
+    /// network, and the way out is a proxy that asks for the Windows sign-in.
+    #[cfg(windows)]
+    #[test]
+    fn copies_cross_a_company_proxy() {
+        use crate::bridge::testing::{Asks, FakeProxy};
+        let mut relay = relay();
+        let port = relay.url.trim_end_matches('/').rsplit_once(':').unwrap().1.to_owned();
+        relay.url = format!("https://relay.corp.invalid:{port}/");
+        let proxy = FakeProxy::start(Asks::Ntlm { closing: false });
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+        for n in [&a, &b] {
+            *lock(&n.0.internet_bind) = Bind::RelayOnly;
+            *lock(&n.0.internet_proxies) = proxy.lookup();
+            turn_internet_on(n, &relay);
+        }
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+        leave_the_network(&a, b.id());
+        leave_the_network(&b, a.id());
+        connect_over_internet(&a, &b);
+        clip_a.set(ClipData::Text("pelo proxy".into()));
+        wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("pelo proxy".into())));
+        clip_b.set(ClipData::Text("e de volta".into()));
+        wait_for("the copy to reach A", || clip_a.get() == Some(ClipData::Text("e de volta".into())));
+        assert!(proxy.opened.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn a_proxy_that_does_not_allow_the_relay_is_said() {
+        use crate::bridge::testing::{Asks, FakeProxy};
+        let home = tempfile::tempdir().unwrap();
+        let n = node(home.path(), "desk-a");
+        *lock(&n.0.internet_bind) = Bind::RelayOnly;
+        *lock(&n.0.internet_proxies) = FakeProxy::start(Asks::Forbids).lookup();
+        n.set_settings(Settings { internet: Some("https://relay.corp.invalid".into()), ..n.settings() }).unwrap();
+        let why = "can't reach relay.corp.invalid (this network's proxy didn't allow it: 403)";
+        wait_for("it to say so", || n.snapshot().me.internet == InternetStatus::Unreachable(why.into()));
     }
 
     /// Takes both off the network they share, for good: neither finds the
