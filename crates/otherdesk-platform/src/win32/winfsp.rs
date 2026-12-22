@@ -17,16 +17,20 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use otherdesk_proto::{FsError, FsInfo, FsOk, FsOp};
-use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::Storage::FileSystem::{
-    FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FileDispositionInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
+    BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FileDispositionInfo, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
     GetLogicalDrives, GetVolumeInformationW, SetFileAttributesW, SetFileInformationByHandle,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{PCSTR, PCWSTR, PWSTR};
 
 use super::sidebar;
 use crate::drives::{DriveMounter, DriveSource, MountedDrive};
@@ -523,8 +527,9 @@ struct Listing {
 struct Volume {
     source: Arc<dyn DriveSource>,
     label: Vec<u16>,
-    /// Every file and folder's security descriptor: everyone may do
-    /// anything; the other computer decides what really happens.
+    /// Every file and folder's security descriptor: whoever is signed in
+    /// here may do anything, with elevated programs too, and nobody else
+    /// using this computer; the other computer decides what really happens.
     security: Vec<u8>,
     listings: Mutex<Listings>,
     /// Size and free space, refreshed in the background: see
@@ -567,7 +572,7 @@ impl Volume {
         Ok(Volume {
             source,
             label,
-            security: security_descriptor("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)")?,
+            security: security_descriptor(&only_for(&current_user()?))?,
             listings: Mutex::default(),
             space: Arc::default(),
             drives: Mutex::new(HashMap::new()),
@@ -1418,6 +1423,40 @@ fn filetime(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| FROM_1601 + (d.as_nanos() / 100) as u64)
 }
 
+/// Full access for user `sid` and Windows itself. An elevated program of the
+/// same person runs as the same user, so it is let in as well.
+fn only_for(sid: &str) -> String {
+    format!("O:{sid}G:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})")
+}
+
+/// The user this process runs as, as `S-1-5-21-…`.
+fn current_user() -> Result<String> {
+    let error = |e| PlatformError::Os(format!("finding who is signed in: {e}"));
+    let mut token = HANDLE::default();
+    // SAFETY: a buffer with room for any user's SID (TOKEN_USER and at most
+    // 68 bytes) and aligned for it, and handles and strings freed once.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(error)?;
+        let mut buffer = [0u64; 32];
+        let mut size = 0;
+        let got = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            size_of_val(&buffer) as u32,
+            &mut size,
+        );
+        let _ = CloseHandle(token);
+        got.map_err(error)?;
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).map_err(error)?;
+        let sid = from_wide(text.0);
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        Ok(sid)
+    }
+}
+
 fn security_descriptor(sddl: &str) -> Result<Vec<u8>> {
     let mut sd = PSECURITY_DESCRIPTOR::default();
     let mut size = 0u32;
@@ -1437,23 +1476,28 @@ fn security_descriptor(sddl: &str) -> Result<Vec<u8>> {
 
 // This computer's own drives, for other computers to open.
 
-pub(crate) fn local_drives() -> Vec<char> {
+pub(crate) fn drive_letters() -> Vec<char> {
     let mask = unsafe { GetLogicalDrives() };
-    (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| char::from(b'A' + i)).filter(|&c| !is_ours(c)).collect()
+    (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| char::from(b'A' + i)).collect()
 }
 
-/// Whether drive `letter` shows another computer.
-fn is_ours(letter: char) -> bool {
-    let root = format!("{letter}:\\");
-    if unsafe { GetDriveTypeW(PCWSTR(wide(&root).as_ptr())) } == DRIVE_CDROM {
-        return false;
-    }
-    shows_other_computer(Path::new(&root))
+pub(crate) fn file_id(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(flags.0).open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: a handle we hold, and a structure to fill.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    Some((info.dwVolumeSerialNumber, u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)))
 }
 
-/// Whether the drive or mounted folder at `path` shows another computer.
+/// Whether the drive or mounted folder at `path` shows another computer. Not
+/// a CD drive: asking one without a disc can take a while.
 pub(crate) fn shows_other_computer(path: &Path) -> bool {
     let root = wide(&format!("{}\\", path.to_string_lossy().trim_end_matches('\\')));
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_CDROM {
+        return false;
+    }
     let mut name = [0u16; 32];
     let ok = unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut name)) }.is_ok();
     ok && unsafe { from_wide(name.as_ptr()) } == FS_NAME
@@ -1535,12 +1579,10 @@ pub(crate) fn set_attributes(path: &Path, attributes: u32) -> Result<()> {
 pub(crate) fn can_delete_here(path: &Path) -> std::io::Result<()> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     const DELETE: u32 = 0x0001_0000;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // opens folders too
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     // Denied, or open in a program that doesn't share it: this fails.
     let file = std::fs::OpenOptions::new()
         .access_mode(DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(path)?;
     let mark = |delete: bool| {
         let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
@@ -1562,6 +1604,9 @@ pub(crate) fn can_delete_here(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows::Win32::Security::DACL_SECURITY_INFORMATION;
+
     use super::*;
 
     #[test]
@@ -1796,11 +1841,33 @@ mod tests {
     }
 
     #[test]
-    fn this_computer_has_drives_and_a_permissive_descriptor() {
-        let drives = local_drives();
+    fn this_computer_has_drives_and_only_its_user_is_let_in() {
+        let drives = drive_letters();
         assert!(drives.contains(&'C'), "{drives:?}");
         let (total, free) = disk_space(Path::new("C:\\")).unwrap();
         assert!(total > 0 && free <= total);
-        assert!(!security_descriptor("O:BAG:BAD:P(A;;FA;;;WD)").unwrap().is_empty());
+        assert_ne!(file_id(Path::new("C:\\Windows")), file_id(Path::new("C:\\Users")));
+        assert_eq!(file_id(Path::new("C:\\Windows")), file_id(Path::new("c:\\WINDOWS\\.")));
+
+        let me = current_user().unwrap();
+        assert!(me.starts_with("S-1-"), "{me}");
+        // Windows' own reading of it: who is in the list, and nobody else.
+        let bytes = security_descriptor(&only_for(&me)).unwrap();
+        let (mut text, sd) = (PWSTR::null(), PSECURITY_DESCRIPTOR(bytes.as_ptr().cast_mut().cast()));
+        let sddl = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                None,
+            )
+            .unwrap();
+            let sddl = from_wide(text.0);
+            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+            sddl
+        };
+        assert_eq!(sddl.matches("(A;").count(), 2, "{sddl}");
+        assert!(sddl.contains(";;;SY)"), "{sddl}");
     }
 }
