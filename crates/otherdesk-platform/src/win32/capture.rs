@@ -16,6 +16,7 @@
 
 #![allow(unsafe_code)]
 
+mod awake;
 mod cursor;
 pub(super) mod video;
 
@@ -40,8 +41,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1,
-    IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CDS_FULLSCREEN, CDS_TYPE, ChangeDisplaySettingsExW,
@@ -69,12 +70,50 @@ use crate::screen::{Capture, Frame, Monitor, PointerShape, ScreenArea, VideoFram
 /// again, in case it was changed in Settings.
 const WHITE_EVERY: Duration = Duration::from_secs(2);
 
+/// A monitor's name to GDI (`\\.\DISPLAY1`), ending in zeros.
+type GdiName = [u16; 32];
+
+/// How long a monitor is away before the main one is captured instead: a
+/// display mode or a cable changing takes it away for a moment.
+const GONE_AFTER: Duration = Duration::from_secs(2);
+
+const LOCKED: &str = "the screen is locked";
+const NO_MONITOR: &str = "no monitor is connected or turned on";
+const NO_PICTURE: &str = "Windows isn't giving a picture of the screen right now";
+
+/// What to tell the watcher when the screen can't be captured for `e`.
+fn why(e: &windows::core::Error) -> &'static str {
+    match e.code() {
+        // Windows keeps the lock screen and UAC prompts to itself.
+        E_ACCESSDENIED => LOCKED,
+        DXGI_ERROR_NOT_FOUND => NO_MONITOR,
+        _ => NO_PICTURE,
+    }
+}
+
+/// Which of the monitors there are now, by name and place, to capture
+/// after `wanted`: the same one or, once it was `away` for long, the main
+/// one.
+fn still_there(now: &[(GdiName, RECT)], wanted: &GdiName, away: Duration) -> windows::core::Result<usize> {
+    match now.iter().position(|(name, _)| name == wanted) {
+        Some(i) => Ok(i),
+        None if now.is_empty() => Err(DXGI_ERROR_NOT_FOUND.into()),
+        None if away < GONE_AFTER => Err(DXGI_ERROR_ACCESS_LOST.into()),
+        None => Ok(main_of(now.iter().map(|(_, r)| r))),
+    }
+}
+
+/// Which of the monitors at these places is the main one.
+fn main_of<'a>(mut places: impl Iterator<Item = &'a RECT>) -> usize {
+    places.position(|r| (r.left, r.top) == (0, 0)).unwrap_or(0)
+}
+
 pub(crate) struct DesktopCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
     /// The monitor's GDI name (`\\.\DISPLAY1`), for its display modes.
-    gdi_name: [u16; 32],
+    gdi_name: GdiName,
     /// What the duplication hands over: 8-bit BGRA, or 16-bit floating
     /// point while the monitor is in HDR.
     format: DXGI_FORMAT,
@@ -110,6 +149,8 @@ pub(crate) struct DesktopCapture {
     pointer: Option<(HCURSOR, POINT)>,
     /// Where the watcher put the pointer lately, 0 to 65535 both ways.
     put_at: Vec<(u16, u16)>,
+    /// Keeps the computer and its monitors on while this captures.
+    _awake: Option<awake::KeepAwake>,
     /// The pointer the watcher shows, while it is left out of the picture.
     stand_in: Option<PointerShape>,
     /// The real pointer shows where the watcher put it.
@@ -119,11 +160,15 @@ pub(crate) struct DesktopCapture {
     /// Until when the monitor is still switching to the mode chosen for
     /// the watcher: not "locked" while its picture is away for that.
     settling: Option<Instant>,
+    /// Since when the monitor captured isn't among those there are.
+    away_since: Option<Instant>,
+    /// Why there is no picture, once it was tried again.
+    unavailable: Option<&'static str>,
     /// Every monitor, and which of them this captures.
     monitors: Vec<Monitor>,
     /// Their GDI names, in the same order, to find them again after a
     /// display mode changed their sizes and places.
-    monitor_names: Vec<[u16; 32]>,
+    monitor_names: Vec<GdiName>,
     showing: usize,
     area: ScreenArea,
 }
@@ -176,16 +221,15 @@ impl DesktopCapture {
             super::session::follow_input_desktop();
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(fail)?;
             let mut all = outputs(&factory);
-            let main = all.iter().position(|(_, _, r)| (r.left, r.top) == (0, 0)).unwrap_or(0);
+            let main = main_of(all.iter().map(|(_, _, r)| r));
             let showing = monitor.filter(|&i| i < all.len()).unwrap_or(main);
             let monitors = all.iter().enumerate().map(|(i, (_, _, r))| monitor_at(r, i == main)).collect();
-            let monitor_names =
-                all.iter().map(|(_, o, _)| o.GetDesc().map(|d| d.DeviceName).unwrap_or_default()).collect();
+            let monitor_names = all.iter().map(|(_, o, _)| gdi_name(o)).collect();
             if all.is_empty() {
-                return Err(fail("no screen found"));
+                return Err(fail(NO_MONITOR));
             }
             let (adapter, output, r) = all.swap_remove(showing);
-            let gdi_name = output.GetDesc().map(|d| d.DeviceName).unwrap_or_default();
+            let gdi_name = gdi_name(&output);
             let origin = POINT { x: r.left, y: r.top };
             let area = ScreenArea {
                 x: r.left,
@@ -224,11 +268,14 @@ impl DesktopCapture {
                 frame: None,
                 pointer: None,
                 put_at: Vec::new(),
+                _awake: awake::KeepAwake::new(),
                 stand_in: None,
                 follows: true,
                 hotspot: None,
                 retry_at: None,
                 settling: None,
+                away_since: None,
+                unavailable: None,
                 monitors,
                 monitor_names,
                 showing,
@@ -239,24 +286,48 @@ impl DesktopCapture {
                 if e.code() != E_ACCESSDENIED {
                     return Err(fail(e));
                 }
+                capture.unavailable = Some(why(&e));
                 capture.retry_at = Some(Instant::now());
             }
             Ok(capture)
         }
     }
 
+    /// Finds the monitor again after its picture was lost: an output from
+    /// before the monitors changed may never work again. Goes on to the
+    /// main monitor when this one is gone (unplugged, its lid closed).
+    fn find_output(&mut self) -> windows::core::Result<()> {
+        // SAFETY: as in `new`.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let mut all = outputs(&factory);
+            let now: Vec<(GdiName, RECT)> = all.iter().map(|(_, o, r)| (gdi_name(o), *r)).collect();
+            let away = self.away_since.get_or_insert_with(Instant::now).elapsed();
+            let showing = still_there(&now, &self.gdi_name, away)?;
+            self.away_since = None;
+            let (adapter, output, _) = all.swap_remove(showing);
+            // Only a device of the monitor's own adapter can capture it.
+            let ours = self.device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()?.GetDesc()).map(|d| d.AdapterLuid);
+            if self.device.GetDeviceRemovedReason().is_err() || ours.ok() != Some(adapter.GetDesc()?.AdapterLuid) {
+                (self.device, self.context, self.shared_device) = capture_device(&adapter)?;
+            }
+            self.output = output;
+            if now[showing].0 != self.gdi_name {
+                // The mode chosen for the watcher was the other's.
+                self.mode_change = None;
+                self.gdi_name = now[showing].0;
+            }
+            let main = main_of(now.iter().map(|m| &m.1));
+            self.monitors = now.iter().enumerate().map(|(i, (_, r))| monitor_at(r, i == main)).collect();
+            self.monitor_names = now.iter().map(|m| m.0).collect();
+            self.showing = showing;
+            Ok(())
+        }
+    }
+
     fn duplicate(&mut self) -> windows::core::Result<()> {
         // SAFETY: as in `new`.
         unsafe {
-            if self.device.GetDeviceRemovedReason().is_err() {
-                let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-                let (adapter, output, _) = outputs(&factory)
-                    .into_iter()
-                    .find(|(_, o, _)| o.GetDesc().is_ok_and(|d| d.DeviceName == self.gdi_name))
-                    .ok_or(DXGI_ERROR_ACCESS_LOST)?;
-                (self.device, self.context, self.shared_device) = capture_device(&adapter)?;
-                self.output = output;
-            }
             let dup = self.duplicate_output()?;
             let desc = dup.GetDesc();
             let mode = desc.ModeDesc;
@@ -620,10 +691,12 @@ impl Capture for DesktopCapture {
             // The lock screen or a UAC prompt took over, or went: follow
             // it, if this program may.
             super::session::follow_input_desktop();
-            if self.duplicate().is_err() {
+            if let Err(e) = self.find_output().and_then(|()| self.duplicate()) {
+                self.unavailable = Some(why(&e));
                 self.retry_at = Some(Instant::now() + Duration::from_millis(500));
                 return Ok(false);
             }
+            self.unavailable = None;
         }
         if let Some(t) = &mut self.tonemap
             && t.checked.elapsed() > WHITE_EVERY
@@ -716,9 +789,9 @@ impl Capture for DesktopCapture {
     }
 
     fn unavailable(&self) -> Option<&str> {
-        // Windows keeps the lock screen and UAC prompts from being captured.
         let settling = self.settling.is_some_and(|t| Instant::now() < t);
-        (self.dup.is_none() && !settling).then_some("the screen is locked")
+        // Just lost, the next try tells whether it is back and, if not, why.
+        self.unavailable.filter(|_| self.dup.is_none() && !settling)
     }
 }
 
@@ -829,8 +902,6 @@ pub(crate) fn thumbnails(most: (u32, u32)) -> Result<Vec<Frame>> {
     }
 }
 
-/// Every monitor showing part of the desktop: its adapter, its output and
-/// where it is, left to right then top to bottom.
 impl DesktopCapture {
     /// Reads every monitor's size and place again (a factory made before
     /// a display mode changed may still give the old ones).
@@ -859,6 +930,13 @@ fn monitor_at(r: &RECT, primary: bool) -> Monitor {
     }
 }
 
+fn gdi_name(output: &IDXGIOutput1) -> GdiName {
+    // SAFETY: a plain query.
+    unsafe { output.GetDesc() }.map(|d| d.DeviceName).unwrap_or_default()
+}
+
+/// Every monitor showing part of the desktop: its adapter, its output and
+/// where it is, left to right then top to bottom.
 fn outputs(factory: &IDXGIFactory1) -> Vec<(IDXGIAdapter1, IDXGIOutput1, RECT)> {
     let mut all = Vec::new();
     // SAFETY: enumerations stop at the first error (no more items).
@@ -1237,7 +1315,13 @@ impl Canvas {
         // SAFETY: a DIB section selected into a memory DC we own.
         unsafe {
             let dc = CreateCompatibleDC(None);
-            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bitmap) => bitmap,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
             let old = SelectObject(dc, HGDIOBJ(bitmap.0));
             Ok(Canvas { dc, bitmap, old, bits: bits.cast(), len: width as usize * height as usize * 4 })
         }
@@ -1260,9 +1344,58 @@ impl Drop for Canvas {
     }
 }
 
+/// How many GDI objects this program holds.
+#[cfg(test)]
+pub(super) fn gdi_objects() -> u32 {
+    use windows::Win32::System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources};
+    // SAFETY: a plain query about this process.
+    unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_canvas_that_cannot_be_made_leaves_nothing_behind() {
+        let before = gdi_objects();
+        for _ in 0..500 {
+            assert!(Canvas::new(0, 0).is_err());
+        }
+        // Other tests draw meanwhile.
+        assert!(gdi_objects() < before + 250);
+    }
+
+    fn named(name: &str) -> GdiName {
+        let mut out = [0; 32];
+        name.encode_utf16().zip(&mut out).for_each(|(c, o)| *o = c);
+        out
+    }
+
+    #[test]
+    fn a_monitor_that_is_gone_gives_way_to_the_main_one() {
+        let at = |left| RECT { left, top: 0, right: left + 1920, bottom: 1080 };
+        let (left, main, right) = (named("left"), named("main"), named("right"));
+        let now = [(left, at(-1920)), (main, at(0)), (right, at(1920))];
+        let after = |now, wanted, away| still_there(now, wanted, away).map_err(|e| why(&e));
+        let moment = Duration::from_millis(500);
+        assert_eq!(after(&now, &right, moment), Ok(2));
+        // Away for a moment, it may come back.
+        assert_eq!(after(&now[..2], &right, moment), Err(NO_PICTURE));
+        assert_eq!(after(&now[..2], &right, GONE_AFTER), Ok(1));
+        // The one to its left went: the same one, at its new number.
+        assert_eq!(after(&now[1..], &right, moment), Ok(1));
+        // While Windows moves the others, none may be at the corner yet.
+        assert_eq!(after(&now[2..], &main, GONE_AFTER), Ok(0));
+        assert_eq!(after(&[], &main, GONE_AFTER), Err(NO_MONITOR));
+    }
+
+    #[test]
+    fn only_a_locked_screen_is_called_locked() {
+        assert_eq!(why(&E_ACCESSDENIED.into()), LOCKED);
+        assert_eq!(why(&DXGI_ERROR_NOT_FOUND.into()), NO_MONITOR);
+        assert_eq!(why(&DXGI_ERROR_ACCESS_LOST.into()), NO_PICTURE);
+    }
 
     /// Only off-screen, solid-color textures and Windows' shared icons. Never
     /// reads or moves the actual pointer, opens a window or duplicates a screen.
@@ -1376,6 +1509,22 @@ mod tests {
         let frame = capture.frame().unwrap();
         assert!(frame.width >= 640 && frame.height >= 480, "{frame:?}");
         assert!(frame.bgra.iter().any(|&b| b != 0), "the screen came out all black");
+        // Here rather than in a test of its own: one duplication per monitor
+        // and program. The monitor is gone, and what was known of it.
+        let (name, showing, monitors) = (capture.gdi_name, capture.showing, capture.monitors());
+        capture.gdi_name = named("gone");
+        capture.showing = 7;
+        capture.monitors.clear();
+        capture.dup = None;
+        assert_eq!(capture.unavailable(), None, "not known yet");
+        capture.next(Duration::from_millis(200)).unwrap();
+        assert_eq!(capture.unavailable(), Some(NO_PICTURE), "it may come back");
+        capture.away_since = Instant::now().checked_sub(GONE_AFTER);
+        capture.retry_at = None;
+        capture.next(Duration::from_millis(200)).unwrap();
+        if capture.unavailable().is_none() {
+            assert_eq!((capture.gdi_name, capture.showing, capture.monitors()), (name, showing, monitors));
+        }
     }
 
     #[test]
