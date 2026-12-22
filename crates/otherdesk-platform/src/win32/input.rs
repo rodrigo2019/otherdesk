@@ -8,6 +8,7 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use windows::Win32::System::Shutdown::LockWorkStation;
@@ -39,40 +40,137 @@ pub(crate) const MARK: usize = 0x07E5_DE5C;
 #[derive(Default)]
 pub(crate) struct SendInputInjector {
     held: Held,
-    /// The monitor pointer moves are across, and the whole desktop around
-    /// it, in real pixels; `None` for the main monitor.
-    area: Option<(ScreenArea, ScreenArea)>,
+    /// The monitor pointer moves are across, in real pixels; `None` for
+    /// the main monitor.
+    area: Option<ScreenArea>,
+}
+
+/// Releases Windows refused, with a UAC prompt or the lock screen in front
+/// that this program may not reach. The keys stay down on this computer
+/// until they get through, so this outlives the injector that made them.
+static OWED: Mutex<Owed> = Mutex::new(Owed { releases: Vec::new(), retrying: false });
+
+/// How often releases Windows refused are tried again with no other input.
+const RETRY_EVERY: Duration = Duration::from_millis(500);
+
+struct Owed {
+    releases: Vec<InputEvent>,
+    /// A thread is trying them again.
+    retrying: bool,
+}
+
+impl Owed {
+    /// Tries the releases again, in order, until one is refused.
+    fn pay(&mut self, send: &mut dyn FnMut(&InputEvent) -> Result<()>) {
+        while let Some(first) = self.releases.first() {
+            if send(first).is_err() {
+                return;
+            }
+            self.releases.remove(0);
+        }
+    }
+
+    /// Sends `event` after what is owed, and keeps `held` and what is owed
+    /// true to what Windows took.
+    fn deliver(
+        &mut self,
+        held: &mut Held,
+        event: &InputEvent,
+        send: &mut dyn FnMut(&InputEvent) -> Result<()>,
+    ) -> Result<()> {
+        self.pay(send);
+        let (press, release) = match event {
+            InputEvent::Key { pressed, .. } | InputEvent::MouseButton { pressed, .. } => (*pressed, !*pressed),
+            _ => (false, false),
+        };
+        // Of something not held, better left out.
+        if release && !held.holds(event) {
+            return Ok(());
+        }
+        let sent = send(event);
+        if release {
+            held.track(event);
+            if sent.is_err() {
+                self.releases.push(event.clone());
+            }
+        } else if press && sent.is_ok() {
+            held.track(event);
+            // Down again because someone presses it now.
+            self.releases.retain(|r| !Held::same(r, event));
+        }
+        sent
+    }
+
+    /// Whether to start a thread that tries what is owed again.
+    fn needs_retry(&mut self) -> bool {
+        !self.releases.is_empty() && !std::mem::replace(&mut self.retrying, true)
+    }
+}
+
+fn owed() -> std::sync::MutexGuard<'static, Owed> {
+    OWED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tries what is owed again on a thread of its own, until all of it got
+/// through: no other input may come.
+fn retry(owed: &mut Owed) {
+    if !owed.needs_retry() {
+        return;
+    }
+    let started = std::thread::Builder::new().name("otherdesk-release".into()).spawn(|| {
+        loop {
+            std::thread::sleep(RETRY_EVERY);
+            session::follow_input_desktop();
+            let mut owed = self::owed();
+            owed.pay(&mut |event| send(&inputs(event)?));
+            if owed.releases.is_empty() {
+                owed.retrying = false;
+                return;
+            }
+        }
+    });
+    // Without it, the next event tries again.
+    owed.retrying = started.is_ok();
 }
 
 impl InputInjector for SendInputInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<()> {
-        if !self.held.track(event) {
-            return Ok(());
-        }
         if let &InputEvent::Shortcut(shortcut) = event {
             return do_shortcut(shortcut);
         }
         // Input goes to the desktop this thread is on: keep up with the
         // lock screen and UAC prompts coming and going.
         session::follow_input_desktop_every(Duration::from_millis(250));
-        let inputs = match (event, self.area) {
-            (&InputEvent::MouseTo { x, y }, Some((area, desk))) => Ok(vec![across(area, desk, x, y)]),
-            _ => inputs(event),
-        }?;
-        let mut sent = send(&inputs);
-        if sent.is_err() && session::follow_input_desktop() {
-            sent = send(&inputs);
-        }
-        if let InputEvent::Key { usage, pressed } = event {
-            super::virtual_files::trace_line(format!("injected key {usage:#x} pressed {pressed}: {sent:?}"));
-        } else if let Err(e) = &sent {
-            super::virtual_files::trace_line(format!("injecting {event:?}: {e}"));
+        let area = self.area;
+        let mut owed = owed();
+        let sent = owed.deliver(&mut self.held, event, &mut |event| {
+            let inputs = match (event, area) {
+                // The other monitors may have moved since: ask every time.
+                (&InputEvent::MouseTo { x, y }, Some(area)) => vec![across(area, desktop(), x, y)],
+                _ => inputs(event)?,
+            };
+            let mut sent = send(&inputs);
+            if sent.is_err() && session::follow_input_desktop() {
+                sent = send(&inputs);
+            }
+            sent
+        });
+        retry(&mut owed);
+        drop(owed);
+        match (event, &sent) {
+            (InputEvent::Key { usage, pressed }, _) => {
+                super::virtual_files::trace_line(format!("injected key {usage:#x} pressed {pressed}: {sent:?}"));
+            }
+            // What is typed may be a password.
+            (InputEvent::Text(_), Err(e)) => super::virtual_files::trace_line(format!("injecting text: {e}")),
+            (_, Err(e)) => super::virtual_files::trace_line(format!("injecting {event:?}: {e}")),
+            _ => {}
         }
         sent
     }
 
     fn set_area(&mut self, area: Option<ScreenArea>) {
-        self.area = area.filter(|a| (a.x, a.y) != (0, 0)).map(|a| (a, desktop()));
+        self.area = area.filter(|a| (a.x, a.y) != (0, 0));
     }
 
     fn shortcuts(&self) -> Vec<Shortcut> {
@@ -126,8 +224,12 @@ fn across(area: ScreenArea, desk: ScreenArea, x: u16, y: u16) -> INPUT {
 
 impl Drop for SendInputInjector {
     fn drop(&mut self) {
-        let inputs: Vec<INPUT> = self.held.release_all().iter().filter_map(|e| inputs(e).ok()).flatten().collect();
-        let _ = send(&inputs);
+        session::follow_input_desktop();
+        let mut owed = owed();
+        for event in self.held.clone().release_all() {
+            let _ = owed.deliver(&mut self.held, &event, &mut |event| send(&inputs(event)?));
+        }
+        retry(&mut owed);
     }
 }
 
@@ -355,6 +457,98 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         assert_eq!(CHAR.load(Ordering::SeqCst), u32::from('a'));
+    }
+
+    fn shift(pressed: bool) -> InputEvent {
+        InputEvent::Key { usage: 0xE1, pressed }
+    }
+
+    fn click(pressed: bool) -> InputEvent {
+        InputEvent::MouseButton { button: MouseButton::Left, pressed }
+    }
+
+    /// A Windows that takes input or refuses it, as told.
+    #[derive(Default)]
+    struct Taking {
+        refuses: bool,
+        took: Vec<InputEvent>,
+    }
+
+    impl Taking {
+        fn send(&mut self, event: &InputEvent) -> Result<()> {
+            if self.refuses {
+                return Err(PlatformError::Os("refused".into()));
+            }
+            self.took.push(event.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_refused_release_goes_before_the_next_event() {
+        let (mut owed, mut held) = (Owed { releases: Vec::new(), retrying: false }, Held::default());
+        let mut windows = Taking::default();
+        let mut deliver = |windows: &mut Taking, owed: &mut Owed, event: &InputEvent| {
+            owed.deliver(&mut held, event, &mut |e| windows.send(e)).is_ok()
+        };
+        assert!(deliver(&mut windows, &mut owed, &shift(true)));
+        assert!(deliver(&mut windows, &mut owed, &click(true)));
+        assert!(!owed.needs_retry());
+        windows.refuses = true;
+        assert!(!deliver(&mut windows, &mut owed, &click(false)));
+        assert!(!deliver(&mut windows, &mut owed, &shift(false)));
+        assert!(owed.needs_retry());
+        assert!(!owed.needs_retry(), "one thread is enough");
+        // Still refused: nothing is lost, nor owed twice.
+        assert!(!deliver(&mut windows, &mut owed, &InputEvent::MouseTo { x: 1, y: 1 }));
+        assert!(deliver(&mut windows, &mut owed, &shift(false)));
+        assert_eq!(owed.releases, [click(false), shift(false)]);
+        windows.refuses = false;
+        windows.took.clear();
+        assert!(deliver(&mut windows, &mut owed, &InputEvent::MouseTo { x: 2, y: 2 }));
+        assert_eq!(windows.took, [click(false), shift(false), InputEvent::MouseTo { x: 2, y: 2 }]);
+        assert!(owed.releases.is_empty());
+    }
+
+    #[test]
+    fn a_refused_release_goes_with_no_other_event() {
+        let (mut owed, mut held) = (Owed { releases: Vec::new(), retrying: false }, Held::default());
+        let mut windows = Taking::default();
+        owed.deliver(&mut held, &shift(true), &mut |e| windows.send(e)).unwrap();
+        windows.refuses = true;
+        assert!(owed.deliver(&mut held, &shift(false), &mut |e| windows.send(e)).is_err());
+        owed.pay(&mut |e| windows.send(e));
+        assert_eq!(owed.releases, [shift(false)]);
+        windows.refuses = false;
+        owed.pay(&mut |e| windows.send(e));
+        assert_eq!(windows.took, [shift(true), shift(false)]);
+        assert!(owed.releases.is_empty() && held.is_empty());
+    }
+
+    #[test]
+    fn a_refused_press_is_not_held_and_a_new_one_is_not_let_go_of() {
+        let (mut owed, mut held) = (Owed { releases: Vec::new(), retrying: false }, Held::default());
+        let mut refuses = |_: &InputEvent| Err(PlatformError::Os("refused".into()));
+        assert!(owed.deliver(&mut held, &shift(true), &mut refuses).is_err());
+        assert!(held.is_empty());
+        // Its release has nothing to let go of.
+        owed.deliver(&mut held, &shift(false), &mut refuses).unwrap();
+        assert!(owed.releases.is_empty());
+        // Owed, and pressed again: the release goes first, never after.
+        owed.releases.push(shift(false));
+        let mut windows = Taking::default();
+        owed.deliver(&mut held, &shift(true), &mut |e| windows.send(e)).unwrap();
+        assert_eq!(windows.took, [shift(false), shift(true)]);
+        assert!(owed.releases.is_empty() && held.has_key(0xE1));
+        // Even if only the press got through.
+        owed.releases.push(shift(false));
+        let mut calls = 0;
+        let mut second = |_: &InputEvent| {
+            calls += 1;
+            if calls == 1 { Err(PlatformError::Os("refused".into())) } else { Ok(()) }
+        };
+        owed.deliver(&mut held, &shift(true), &mut second).unwrap();
+        assert!(owed.releases.is_empty() && held.has_key(0xE1));
     }
 
     #[test]

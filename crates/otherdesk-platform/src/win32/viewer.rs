@@ -48,7 +48,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetT
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, ReleaseCapture, SetCapture, ToUnicodeEx, VIRTUAL_KEY,
-    VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RMENU, VK_SHIFT,
+    VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_PACKET, VK_RIGHT, VK_RMENU, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -60,10 +60,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, PostThreadMessageW, RegisterClassW, SC_KEYMENU, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE,
     SWP_NOZORDER, SetCursor, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
-    WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_POPUP, WindowFromPoint,
+    WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_LAYERED, WS_POPUP, WindowFromPoint,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetMessageExtraInfo, WM_INPUT};
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, w};
@@ -94,6 +95,10 @@ const WM_INPUT_CHANGED: u32 = WM_APP + 6;
 const WM_SIGNAL: u32 = WM_APP + 7;
 const WM_START_GAME: u32 = WM_APP + 8;
 const WM_END_GAME: u32 = WM_APP + 9;
+/// Another virtual desktop shows now.
+const WM_LEAVE_DESKTOP: u32 = WM_APP + 10;
+/// The main screen changed while the window was busy: cover it now.
+const WM_COVER_SCREEN: u32 = WM_APP + 11;
 const TIMER_DISPLAY: usize = 3;
 const DISPLAY_RETRIES: u8 = 3;
 const TIMER_GAME: usize = 2;
@@ -176,7 +181,12 @@ struct Slot {
     /// Caps Lock is on here (it travels too, but text is made here).
     caps: bool,
     /// A dead key (an accent) waiting for the key it goes on.
-    dead: Option<(u32, u32, [u8; 256])>,
+    dead: Option<Stroke>,
+    /// Right Alt (AltGr) is down here and the other side wasn't told:
+    /// whether something was typed with it since.
+    altgr: Option<bool>,
+    /// The first half of a character a program is typing in two.
+    half: Option<u16>,
     /// Keys down on this keyboard (by `key_id`), whether the keyboard
     /// hook kept each from this computer, and when it last saw it (ms).
     down: HashMap<u32, (bool, u32)>,
@@ -208,6 +218,40 @@ impl Slot {
         }
         self.keyframe = KeyframeRequest::Consumed;
         true
+    }
+
+    /// What goes before `event` so Right Alt suits it. Text comes out of a
+    /// layout here that may not be the one over there, where Right Alt can
+    /// be a plain Alt: held down, it would turn the text into a menu
+    /// shortcut. So the other side hears of Right Alt only once something
+    /// other than text is pressed with it, and text lets go of it first.
+    fn settle_altgr(&mut self, event: &InputEvent) -> Option<InputEvent> {
+        let altgr = |pressed| InputEvent::Key { usage: usage::RIGHT_ALT, pressed };
+        let change = match *event {
+            InputEvent::Text(_) if self.held.has_key(usage::RIGHT_ALT) => {
+                self.altgr = Some(true);
+                altgr(false)
+            }
+            InputEvent::Text(_) => {
+                self.altgr = self.altgr.map(|_| true);
+                return None;
+            }
+            InputEvent::Key { usage: usage::RIGHT_ALT, pressed: true } => {
+                self.altgr = None;
+                return None;
+            }
+            // Shift goes with AltGr to type some characters.
+            InputEvent::Key { usage: usage::LEFT_SHIFT | usage::RIGHT_SHIFT, .. } => return None,
+            InputEvent::Key { pressed: true, .. }
+            | InputEvent::MouseButton { pressed: true, .. }
+            | InputEvent::Wheel { .. } => {
+                self.altgr.take()?;
+                altgr(true)
+            }
+            _ => return None,
+        };
+        self.held.track(&change);
+        Some(change)
     }
 }
 
@@ -302,7 +346,7 @@ impl Viewer for WindowViewer {
     }
 
     fn leave_desktop(&self) {
-        self.post(WM_END_GAME);
+        self.post(WM_LEAVE_DESKTOP);
     }
 
     fn shortcuts(&self, offered: &[Shortcut]) {
@@ -468,7 +512,8 @@ thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
 }
 
-unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>>) -> Result<HWND> {
+/// Makes the window and what goes in it, all hidden, and its state.
+unsafe fn build(title: &str, hidden_first: bool, slot: Arc<Mutex<Slot>>) -> Result<HWND> {
     let fail = |e: windows::core::Error| os_error("opening a window", e);
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -477,7 +522,6 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
         register(instance, FRAME_CLASS, HBRUSH(GetStockObject(BLACK_BRUSH).0))?;
         register(instance, PICTURE_CLASS, HBRUSH::default())?;
         let r = main_screen();
-        let hidden_first = desktop.is_some();
         let hwnd = CreateWindowExW(
             if hidden_first { WS_EX_LAYERED } else { Default::default() },
             FRAME_CLASS,
@@ -578,6 +622,13 @@ unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>
                 crossed: None,
             })
         });
+        Ok(hwnd)
+    }
+}
+
+unsafe fn create(title: &str, desktop: Option<&DesktopId>, slot: Arc<Mutex<Slot>>) -> Result<HWND> {
+    unsafe {
+        let hwnd = build(title, desktop.is_some(), slot)?;
         // The keyboard hook stays as long as the window: Windows doesn't
         // always say the window came to the front (switching desktops),
         // and a key it doesn't take is a key both computers act on.
@@ -648,7 +699,10 @@ unsafe fn run_loop() {
             // keeps the accent typed before. Windows would keep one too, and
             // the two together type "''" for an accent and lose it on the
             // next letter. No window of this thread takes text anyway.
-            if !matches!(msg.message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
+            // Text a program types is no key, and comes out as WM_CHAR.
+            let key = matches!(msg.message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP);
+            let text = is_packet(msg.wParam) && GetMessageExtraInfo().0 as usize != super::input::MARK;
+            if !key || text {
                 let _ = TranslateMessage(&msg);
             }
             DispatchMessageW(&msg);
@@ -708,9 +762,50 @@ fn main_screen() -> RECT {
     info.rcMonitor
 }
 
+/// Puts the window over the whole main screen, and what it shows where it
+/// goes there. Windows tells the window its new size meanwhile, so its
+/// state must not be borrowed.
+fn cover_screen(hwnd: HWND) {
+    let r = main_screen();
+    // SAFETY: resizing our own window.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    // Nothing is said when only its place or its scale changed.
+    WINDOW.with(|w| {
+        if let Ok(w) = w.try_borrow()
+            && let Some(w) = w.as_ref()
+        {
+            w.place();
+        }
+    });
+}
+
+/// Whether a key message is a character a program types rather than a key.
+fn is_packet(wparam: WPARAM) -> bool {
+    wparam.0 & 0xFFFF == usize::from(VK_PACKET.0)
+}
+
 extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mut cover = false;
     let handled = WINDOW.with(|w| {
-        let mut w = w.try_borrow_mut().ok()?;
+        let Ok(mut w) = w.try_borrow_mut() else {
+            if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+                // SAFETY: a message to our own window, for once it is done.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_COVER_SCREEN, WPARAM(0), LPARAM(0));
+                }
+            }
+            return None;
+        };
         let w = w.as_mut()?;
         if hwnd == w.picture {
             match msg {
@@ -765,6 +860,11 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             WM_END_GAME => {
                 w.end_game();
+                Some(LRESULT(0))
+            }
+            WM_LEAVE_DESKTOP => {
+                w.stop_crossing();
+                w.release();
                 Some(LRESULT(0))
             }
             WM_TIMER if wparam.0 == TIMER_GAME => {
@@ -840,9 +940,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 Some(LRESULT(0))
             }
             WM_SIZE => {
-                w.layout();
-                w.notch.place();
-                w.stats.place();
+                w.place();
                 None
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -868,26 +966,25 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let scan = ((lparam.0 >> 16) & 0xFF) as u32;
                 let extended = (lparam.0 >> 24) & 1 == 1;
                 let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                if is_packet(wparam) {
+                    // Its text comes as WM_CHAR.
+                    if pressed && w.sink().is_some() {
+                        w.hook_again("a program's text");
+                    }
+                    return Some(LRESULT(0));
+                }
                 w.key_message(scan, extended, pressed)
+            }
+            WM_CHAR => {
+                packet(&w.slot, wparam.0 as u16, true);
+                Some(LRESULT(0))
             }
             // Alt goes to the other computer; don't open a window menu here.
             WM_SYSCOMMAND if (wparam.0 & 0xFFF0) as u32 == SC_KEYMENU => Some(LRESULT(0)),
-            WM_DISPLAYCHANGE => {
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_COVER_SCREEN => {
                 w.end_game();
-                let r = main_screen();
-                // SAFETY: resizing our own window.
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOP),
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                None
+                cover = true;
+                Some(LRESULT(0))
             }
             // It stays as long as the desktop is tied to the computer;
             // Otherdesk closes it.
@@ -914,6 +1011,9 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             _ => None,
         }
     });
+    if cover {
+        cover_screen(hwnd);
+    }
     // SAFETY: default handling for everything else.
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
@@ -924,10 +1024,11 @@ fn lock(slot: &Mutex<Slot>) -> std::sync::MutexGuard<'_, Slot> {
 
 /// Sends `event` to the other computer, if something takes our input.
 fn send_input(slot: &Mutex<Slot>, event: InputEvent) {
-    let sink = {
+    let (sink, first) = {
         let mut s = lock(slot);
         let Some(sink) = s.input.clone() else {
             s.held = Held::default();
+            s.altgr = None;
             return;
         };
         // A disconnect can replace the sink before the window releases
@@ -935,11 +1036,15 @@ fn send_input(slot: &Mutex<Slot>, event: InputEvent) {
         if matches!(event, InputEvent::MouseMove { .. }) && s.game.is_none() {
             return;
         }
+        let first = s.settle_altgr(&event);
         if !s.held.track(&event) {
             return;
         }
-        sink
+        (sink, first)
     };
+    if let Some(first) = first {
+        sink(first);
+    }
     sink(event);
 }
 
@@ -955,6 +1060,8 @@ fn reset_input(slot: &Mutex<Slot>, change: impl FnOnce(&mut Slot)) {
         let mut s = lock(slot);
         let old = s.input.clone();
         s.dead = None;
+        s.altgr = None;
+        s.half = None;
         let releases = s.held.release_all();
         if s.game.take().is_some() {
             for event in &releases {
@@ -1100,12 +1207,22 @@ fn hooked(hwnd: HWND, thread: u32, slot: &Mutex<Slot>, k: &KBDLLHOOKSTRUCT, pres
             format!("{:?} in front, not the viewer {hwnd:?}: keys stay here", unsafe { GetForegroundWindow() })
         });
     }
-    if !front && !lock(slot).held.is_empty() {
+    let left = || {
+        let s = lock(slot);
+        !s.held.is_empty() || s.altgr.is_some()
+    };
+    if !front && left() {
         // Gone from the front without Windows saying so.
         release_input(slot);
     }
     let (scan, extended) = (k.scanCode, k.flags.0 & LLKHF_EXTENDED.0 != 0);
-    let id = key_id(scan, extended);
+    // Text a program types (a text expander, a password manager, the emoji
+    // panel) comes as made-up keys whose scancode is the character.
+    let text = k.vkCode == u32::from(VK_PACKET.0);
+    let id = if text { 0x2_0000 | scan } else { key_id(scan, extended) };
+    let act = |pressed| {
+        if text { packet(slot, scan as u16, pressed) } else { key(slot, scan, extended, pressed, "hook") }
+    };
     let earlier = lock(slot).down.get(&id).copied();
     if pressed {
         let keep = match earlier {
@@ -1113,11 +1230,11 @@ fn hooked(hwnd: HWND, thread: u32, slot: &Mutex<Slot>, k: &KBDLLHOOKSTRUCT, pres
             // where the hook can't see (Ctrl+Alt+Del, Win+L).
             Some((keep, at)) if k.time.wrapping_sub(at) < 1000 => {
                 if keep && front {
-                    key(slot, scan, extended, true, "hook");
+                    act(true);
                 }
                 keep
             }
-            _ => front && key(slot, scan, extended, true, "hook"),
+            _ => front && act(true),
         };
         lock(slot).down.insert(id, (keep, k.time));
         keep
@@ -1125,12 +1242,46 @@ fn hooked(hwnd: HWND, thread: u32, slot: &Mutex<Slot>, k: &KBDLLHOOKSTRUCT, pres
         lock(slot).down.remove(&id);
         match earlier {
             Some((true, _)) => {
-                key(slot, scan, extended, false, "hook");
+                act(false);
                 true
             }
             Some((false, _)) => false,
-            None => front && key(slot, scan, extended, false, "hook"),
+            None => front && act(false),
         }
+    }
+}
+
+/// Sends on `unit` of the text a program types while the viewer is in
+/// front, as it is: true to keep it from this computer. Characters beyond
+/// the first 65,536 (emoji) come in two halves, and go once whole.
+fn packet(slot: &Mutex<Slot>, unit: u16, pressed: bool) -> bool {
+    let text = {
+        let mut s = lock(slot);
+        if s.input.is_none() {
+            return false;
+        }
+        if !pressed {
+            return true;
+        }
+        join(&mut s.half, unit)
+    };
+    if let Some(text) = text {
+        send_input(slot, InputEvent::Text(text));
+    }
+    true
+}
+
+/// The character `unit` completes, if it does, with the `half` before it.
+fn join(half: &mut Option<u16>, unit: u16) -> Option<String> {
+    let first = half.take();
+    match unit {
+        0xD800..=0xDBFF => {
+            *half = Some(unit);
+            None
+        }
+        // Without its first half it is no character.
+        0xDC00..=0xDFFF => String::from_utf16(&[first?, unit]).ok(),
+        _ => String::from_utf16(&[unit]).ok(),
     }
 }
 
@@ -1156,6 +1307,13 @@ fn mask_windows_key() {
 /// true to keep it from this computer. `via` says which way it came, for
 /// the trace.
 fn key(slot: &Mutex<Slot>, scan: u32, extended: bool, pressed: bool, via: &str) -> bool {
+    // SAFETY: plain queries.
+    let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None)) };
+    key_on(&WindowsLayout(layout), slot, scan, extended, pressed, via)
+}
+
+/// [`key`], on a keyboard with `layout`.
+fn key_on(layout: &dyn Layout, slot: &Mutex<Slot>, scan: u32, extended: bool, pressed: bool, via: &str) -> bool {
     let usage = (scan <= 0xFF).then(|| usage_of(scan as u16 | if extended { 0xE000 } else { 0 })).flatten();
     let (sending, held, game) = {
         let mut s = lock(slot);
@@ -1181,7 +1339,11 @@ fn key(slot: &Mutex<Slot>, scan: u32, extended: bool, pressed: bool, via: &str) 
                 return true;
             }
         }
-        (s.input.is_some(), s.held.clone(), s.game.is_some())
+        let mut held = s.held.clone();
+        if s.altgr.is_some() {
+            held.track(&InputEvent::Key { usage: usage::RIGHT_ALT, pressed: true });
+        }
+        (s.input.is_some(), held, s.game.is_some())
     };
     trace(format!(
         "key {scan:#x}{} {} via {via} (sending: {sending})",
@@ -1215,22 +1377,40 @@ fn key(slot: &Mutex<Slot>, scan: u32, extended: bool, pressed: bool, via: &str) 
     // so the other computer types what is on this keyboard. Let go of
     // the key, it sends nothing, as it was never pressed over there.
     if !game && pressed && !ctrl && !win && !has(usage::LEFT_ALT) {
-        // SAFETY: plain queries.
-        let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None)) };
         match typed(slot, &held, scan, extended, layout) {
             Typed::Text(text) => {
                 send_input(slot, InputEvent::Text(text));
                 return true;
             }
+            Typed::Before(accent) => send_input(slot, InputEvent::Text(accent)),
             Typed::Dead => return true,
             Typed::Nothing => {}
         }
+    } else if !game && pressed && !usage.is_some_and(usage::is_modifier) {
+        // An accent doesn't wait for what is typed after a shortcut.
+        lock(slot).dead = None;
     }
     // Keys with no USB name (some laptops' own keys) do nothing anywhere.
     let Some(usage) = usage else { return true };
     if usage == usage::CAPS_LOCK && pressed && !has(usage) {
         let mut s = lock(slot);
         s.caps = !s.caps;
+    }
+    if usage == usage::RIGHT_ALT {
+        // Kept back until it is known what it is for: `settle_altgr`.
+        let mut s = lock(slot);
+        if pressed && !game && !s.held.has_key(usage) {
+            s.altgr.get_or_insert(false);
+            return true;
+        }
+        if !pressed && let Some(typed) = s.altgr.take() {
+            if typed {
+                return true;
+            }
+            // Pressed alone: so it is over there.
+            drop(s);
+            send_input(slot, InputEvent::Key { usage, pressed: true });
+        }
     }
     // Every key goes only to the other computer, Ctrl, Alt, Shift and Win
     // too: no shortcut works here while the window is in front. (Windows
@@ -1244,18 +1424,59 @@ fn key(slot: &Mutex<Slot>, scan: u32, extended: bool, pressed: bool, via: &str) 
 #[derive(Debug, PartialEq)]
 enum Typed {
     Text(String),
+    /// An accent that goes on nothing, before a key that goes as a key
+    /// (Enter, Backspace), as Windows types it.
+    Before(String),
     /// An accent, waiting for the next key.
     Dead,
     Nothing,
 }
 
+/// A key pressed, with what else was down.
+struct Stroke {
+    vk: u32,
+    scan: u32,
+    state: [u8; 256],
+}
+
+/// What a keyboard layout makes of keys: Windows' own, or a stand-in for
+/// tests.
+trait Layout {
+    /// The virtual key at `scan`, 0 for none.
+    fn vk(&self, scan: u32) -> u32;
+    /// What `key` types: how many UTF-16 units and the text, or less than
+    /// zero for an accent (dead key). Windows remembers an accent for the
+    /// next key if told to `remember`, and that key takes it.
+    fn translate(&self, key: &Stroke, remember: bool) -> (i32, String);
+}
+
+struct WindowsLayout(HKL);
+
+impl Layout for WindowsLayout {
+    fn vk(&self, scan: u32) -> u32 {
+        // SAFETY: a plain query.
+        unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, Some(self.0)) }
+    }
+
+    fn translate(&self, key: &Stroke, remember: bool) -> (i32, String) {
+        let mut buf = [0u16; 8];
+        // Flag 4: leaves Windows' own dead-key memory alone.
+        let flags = if remember { 0 } else { 4 };
+        // SAFETY: translates into a buffer of ours.
+        let n = unsafe { ToUnicodeEx(key.vk, key.scan, &key.state, &mut buf, flags, Some(self.0)) };
+        let len = if n < 0 { 1 } else { n.min(8) as usize };
+        (n, String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
 /// What the key at `scan` types with this computer's keyboard layout, the
 /// keys in `held` down: the way Windows itself turns keys into text, dead
 /// keys (accents) included.
-fn typed(slot: &Mutex<Slot>, held: &Held, scan: u32, extended: bool, layout: HKL) -> Typed {
+fn typed(slot: &Mutex<Slot>, held: &Held, scan: u32, extended: bool, layout: &dyn Layout) -> Typed {
     // The number pad types the same everywhere, and depends on Num Lock.
     if !extended && (0x47..=0x53).contains(&scan) {
-        return Typed::Nothing;
+        let dead = lock(slot).dead.take();
+        return dead.map_or(Typed::Nothing, |dead| Typed::Before(layout.translate(&dead, false).1));
     }
     let mut state = [0u8; 256];
     let down = |state: &mut [u8; 256], vk: VIRTUAL_KEY| state[usize::from(vk.0)] = 0x80;
@@ -1271,39 +1492,51 @@ fn typed(slot: &Mutex<Slot>, held: &Held, scan: u32, extended: bool, layout: HKL
     if lock(slot).caps {
         state[usize::from(VK_CAPITAL.0)] = 0x01;
     }
-    // SAFETY: plain queries and translations into buffers of ours.
-    unsafe {
-        let scan = scan | if extended { 0xE000 } else { 0 };
-        let vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, Some(layout));
-        if vk == 0 {
-            return Typed::Nothing;
-        }
-        let mut buf = [0u16; 8];
-        // Flag 4: leaves Windows' own dead-key memory alone.
-        let n = ToUnicodeEx(vk, scan, &state, &mut buf, 4, Some(layout));
-        let dead = lock(slot).dead.take();
-        if n < 0 {
-            if let Some((dvk, dscan, dstate)) = dead {
-                // Two accents: both, as Windows types them.
-                let mut first = [0u16; 8];
-                let _ = ToUnicodeEx(dvk, dscan, &dstate, &mut first, 4, Some(layout));
-                let mut out = String::from_utf16_lossy(&first[..1]);
-                out.push_str(&String::from_utf16_lossy(&buf[..1]));
-                return Typed::Text(out);
-            }
-            lock(slot).dead = Some((vk, scan, state));
+    let scan = scan | if extended { 0xE000 } else { 0 };
+    let vk = layout.vk(scan);
+    if vk == 0 {
+        return Typed::Nothing;
+    }
+    let key = Stroke { vk, scan, state };
+    let (n, alone) = layout.translate(&key, false);
+    // An accent waits through keys that type nothing: the Shift of the
+    // capital it goes on is one. Given to Windows with such a key, it
+    // would stay in Windows' memory and spoil what is typed after.
+    if n == 0 {
+        return Typed::Nothing;
+    }
+    let dead = lock(slot).dead.take();
+    let text = match (dead, n < 0) {
+        (None, true) => {
+            lock(slot).dead = Some(key);
             return Typed::Dead;
         }
-        let n = if let Some((dvk, dscan, dstate)) = dead {
+        // Two accents: both, as Windows types them.
+        (Some(dead), true) => layout.translate(&dead, false).1 + &alone,
+        (None, false) => alone,
+        (Some(dead), false) => {
             // The accent, then this key, through Windows' memory: it
             // makes "á" or, for keys without one, the accent and the key.
-            let _ = ToUnicodeEx(dvk, dscan, &dstate, &mut [0u16; 8], 0, Some(layout));
-            ToUnicodeEx(vk, scan, &state, &mut buf, 0, Some(layout))
-        } else {
-            n
-        };
-        let text = String::from_utf16_lossy(&buf[..n.clamp(0, 8) as usize]);
-        if n > 0 && text.chars().all(|c| !c.is_control()) { Typed::Text(text) } else { Typed::Nothing }
+            layout.translate(&dead, true);
+            let (n, text) = layout.translate(&key, true);
+            if n < 0 {
+                // Some layouts make another accent of the two. Windows
+                // keeps it: take it out again.
+                let space = Stroke { vk: u32::from(VK_SPACE.0), scan: 0x39, state: [0; 256] };
+                for _ in 0..4 {
+                    if layout.translate(&space, true).0 >= 0 {
+                        break;
+                    }
+                }
+            }
+            text
+        }
+    };
+    // Control characters are keys: Enter, Backspace, Tab, Esc.
+    match text.find(char::is_control) {
+        None => Typed::Text(text),
+        Some(0) => Typed::Nothing,
+        Some(end) => Typed::Before(text[..end].to_owned()),
     }
 }
 
@@ -1422,6 +1655,15 @@ impl Window {
         }
     }
 
+    /// The keyboard hook never saw `what` came to the window: it is gone.
+    /// Sets it again.
+    fn hook_again(&mut self, what: &str) {
+        trace(format!("the keyboard hook missed {what}: setting it again"));
+        if let Some(keys) = KeyThread::start(self.hwnd, self.slot.clone()) {
+            self.keys = Some(keys);
+        }
+    }
+
     /// A key that came to the window as a message, so the hook let it
     /// through and Windows saw it too.
     fn key_message(&mut self, scan: u32, extended: bool, pressed: bool) -> Option<LRESULT> {
@@ -1434,15 +1676,11 @@ impl Window {
             return None;
         }
         if pressed && sending {
-            // One the hook never saw: it is gone. Set it again, and keep
-            // Windows from acting on the Windows key when it's let go.
-            trace(format!("the keyboard hook missed key {scan:#x}: setting it again"));
+            // Keep Windows from acting on the Windows key when it's let go.
             if extended && matches!(scan, 0x5B | 0x5C) {
                 mask_windows_key();
             }
-            if let Some(keys) = KeyThread::start(self.hwnd, self.slot.clone()) {
-                self.keys = Some(keys);
-            }
+            self.hook_again("a key");
         }
         key(&self.slot, scan, extended, pressed, "window").then_some(LRESULT(0))
     }
@@ -1727,6 +1965,13 @@ impl Window {
             self.layout();
         }
         Ok(present)
+    }
+
+    /// Puts everything in the window where it goes, at its size and scale.
+    fn place(&self) {
+        self.layout();
+        self.notch.place();
+        self.stats.place();
     }
 
     /// Fits the picture in the window, keeping its shape.
@@ -2198,6 +2443,341 @@ mod tests {
         assert!(lock(&slot).game.is_none());
     }
 
+    /// A few keys of the Brazilian ABNT2 layout, with the memory for accents
+    /// Windows has: every key translated while it holds one gets it, and one
+    /// that types something takes it.
+    #[derive(Default)]
+    struct Abnt(RefCell<Option<char>>);
+
+    impl Layout for Abnt {
+        fn vk(&self, scan: u32) -> u32 {
+            scan
+        }
+
+        fn translate(&self, key: &Stroke, remember: bool) -> (i32, String) {
+            let shift = key.state[usize::from(VK_SHIFT.0)] != 0;
+            let alt_gr = key.state[usize::from(VK_RMENU.0)] != 0;
+            let c = match (key.scan, alt_gr) {
+                (0x10, true) => '/',
+                (_, true) => return (0, String::new()),
+                (0x1A, _) => '´',
+                (0x28, _) => '~',
+                (0x10, _) => 'q',
+                (0x12, _) => 'e',
+                (0x16, _) => 'u',
+                (0x1E, _) => 'a',
+                (0x22, _) => 'g',
+                (0x0E, _) => '\u{8}',
+                (0x0F, _) => '\t',
+                (0x1C, _) => '\r',
+                (0x39, _) => ' ',
+                _ => return (0, String::new()),
+            };
+            let c = if shift { c.to_ascii_uppercase() } else { c };
+            let dead = matches!(c, '´' | '~');
+            let before = *self.0.borrow();
+            if remember {
+                *self.0.borrow_mut() = (dead && before.is_none()).then_some(c);
+            }
+            let text = match (before, c) {
+                (None, c) => c.to_string(),
+                (Some('´'), 'a') => "á".into(),
+                (Some('´'), 'A') => "Á".into(),
+                (Some('´'), 'e') => "é".into(),
+                (Some('~'), 'a') => "ã".into(),
+                (Some(accent), ' ') => accent.to_string(),
+                (Some(accent), c) => format!("{accent}{c}"),
+            };
+            if dead && before.is_none() { (-1, text) } else { (text.chars().count() as i32, text) }
+        }
+    }
+
+    const SHIFT: u32 = 0x2A;
+    const CTRL: u32 = 0x1D;
+    const ALT_GR: u32 = 0xE038;
+    const LEFT_ARROW: u32 = 0xE04B;
+    const TAB: u32 = 0x0F;
+    const ACUTE: u32 = 0x1A;
+    const TILDE: u32 = 0x28;
+    const Q: u32 = 0x10;
+    const A: u32 = 0x1E;
+
+    /// A keyboard typing in front of a viewer, and what the other computer
+    /// gets.
+    struct Typist {
+        layout: Abnt,
+        slot: Mutex<Slot>,
+        got: mpsc::Receiver<InputEvent>,
+    }
+
+    impl Typist {
+        fn new() -> Self {
+            let (tx, got) = mpsc::channel();
+            let input: InputSink = Arc::new(move |e| tx.send(e).unwrap());
+            Typist { layout: Abnt::default(), slot: Mutex::new(Slot { input: Some(input), ..Default::default() }), got }
+        }
+
+        fn press(&self, scan: u32, pressed: bool) {
+            key_on(&self.layout, &self.slot, scan & 0xFF, scan > 0xFF, pressed, "test");
+        }
+
+        /// Presses `scan` with `with` held down around it.
+        fn tap(&self, with: &[u32], scan: u32) {
+            with.iter().for_each(|&k| self.press(k, true));
+            self.press(scan, true);
+            self.press(scan, false);
+            with.iter().rev().for_each(|&k| self.press(k, false));
+        }
+
+        fn events(&self) -> Vec<InputEvent> {
+            self.got.try_iter().collect()
+        }
+
+        /// Only the text, once no accent is left in Windows' memory.
+        fn text(&self) -> String {
+            assert_eq!(*self.layout.0.borrow(), None, "an accent left in Windows' memory");
+            let text = |e| if let InputEvent::Text(t) = e { Some(t) } else { None };
+            self.events().into_iter().filter_map(text).collect()
+        }
+    }
+
+    fn scan_key(scan: u32, pressed: bool) -> InputEvent {
+        InputEvent::Key { usage: usage_of(scan as u16).unwrap(), pressed }
+    }
+
+    fn text(t: &str) -> InputEvent {
+        InputEvent::Text(t.into())
+    }
+
+    #[test]
+    fn an_accented_capital_leaves_later_typing_alone() {
+        let t = Typist::new();
+        t.tap(&[], ACUTE);
+        t.tap(&[SHIFT], A);
+        for scan in [0x22, 0x16, A, 0x39, ACUTE, 0x12, 0x39, 0x22, A] {
+            t.tap(&[], scan);
+        }
+        assert_eq!(t.text(), "Água é ga");
+    }
+
+    #[test]
+    fn an_accent_waits_through_keys_that_type_nothing() {
+        let t = Typist::new();
+        // Arrows, F1, and a Ctrl, a Shift and an AltGr let go of again.
+        for scan in [LEFT_ARROW, 0x3B, CTRL, SHIFT, ALT_GR] {
+            t.tap(&[], ACUTE);
+            t.tap(&[], scan);
+            t.tap(&[], A);
+            assert_eq!(t.text(), "á", "{scan:#x}");
+        }
+        // The AltGr of a character it doesn't go on.
+        t.tap(&[], ACUTE);
+        t.tap(&[ALT_GR], Q);
+        t.tap(&[], A);
+        assert_eq!(t.text(), "´/a");
+    }
+
+    #[test]
+    fn accents_that_go_on_nothing_come_out_themselves() {
+        let t = Typist::new();
+        for (keys, want) in [(vec![ACUTE, ACUTE, A], "´´a"), (vec![ACUTE, TILDE, A], "´~a"), (vec![ACUTE, 0x39], "´")]
+        {
+            keys.iter().for_each(|&k| t.tap(&[], k));
+            assert_eq!(t.text(), want);
+        }
+        // Enter, Backspace and the number pad's 5 go as keys, after it.
+        for scan in [0x1C, 0x0E, 0x4C] {
+            t.tap(&[], ACUTE);
+            t.tap(&[], scan);
+            assert_eq!(t.events(), [text("´"), scan_key(scan, true), scan_key(scan, false)]);
+            t.tap(&[], A);
+            assert_eq!(t.text(), "a");
+        }
+        // A shortcut in between: gone.
+        t.tap(&[], ACUTE);
+        t.tap(&[CTRL], 0x2F);
+        t.tap(&[], A);
+        assert_eq!(t.text(), "a");
+    }
+
+    #[test]
+    fn altgr_text_goes_with_no_alt_held_down_over_there() {
+        let t = Typist::new();
+        // Held down, it repeats.
+        t.press(ALT_GR, true);
+        t.press(ALT_GR, true);
+        t.tap(&[], Q);
+        t.press(ALT_GR, true);
+        t.tap(&[], Q);
+        t.press(ALT_GR, false);
+        assert_eq!(t.events(), [text("/"), text("/")]);
+        t.tap(&[SHIFT, ALT_GR], Q);
+        t.tap(&[ALT_GR, SHIFT], Q);
+        let shifted = [scan_key(SHIFT, true), text("/"), scan_key(SHIFT, false)];
+        assert_eq!(t.events(), [shifted.clone(), shifted].concat());
+    }
+
+    #[test]
+    fn right_alt_still_works_shortcuts_clicks_and_menus() {
+        let t = Typist::new();
+        t.tap(&[ALT_GR], TAB);
+        let alt = |pressed| scan_key(ALT_GR, pressed);
+        assert_eq!(t.events(), [alt(true), scan_key(TAB, true), scan_key(TAB, false), alt(false)]);
+        // With Ctrl, before or after it.
+        t.tap(&[CTRL, ALT_GR], 0x53);
+        t.tap(&[ALT_GR, CTRL], 0x3B);
+        let (ctrl, f1) = (|p| scan_key(CTRL, p), |p| scan_key(0x3B, p));
+        let del = |p| scan_key(0x53, p);
+        assert_eq!(
+            t.events(),
+            [
+                [ctrl(true), alt(true), del(true), del(false), alt(false), ctrl(false)],
+                [alt(true), ctrl(true), f1(true), f1(false), ctrl(false), alt(false)],
+            ]
+            .concat()
+        );
+        // Alone, it opens a menu.
+        t.tap(&[], ALT_GR);
+        assert_eq!(t.events(), [alt(true), alt(false)]);
+        let click = |pressed| InputEvent::MouseButton { button: MouseButton::Left, pressed };
+        t.press(ALT_GR, true);
+        send_input(&t.slot, InputEvent::MouseTo { x: 1, y: 2 });
+        send_input(&t.slot, click(true));
+        send_input(&t.slot, click(false));
+        // Let go of for text, and held again for the next key.
+        t.tap(&[], Q);
+        t.tap(&[], TAB);
+        t.press(ALT_GR, false);
+        assert_eq!(
+            t.events(),
+            [
+                InputEvent::MouseTo { x: 1, y: 2 },
+                alt(true),
+                click(true),
+                click(false),
+                alt(false),
+                text("/"),
+                alt(true),
+                scan_key(TAB, true),
+                scan_key(TAB, false),
+                alt(false),
+            ]
+        );
+        assert!(lock(&t.slot).held.is_empty() && lock(&t.slot).altgr.is_none());
+    }
+
+    #[test]
+    fn right_alt_is_a_plain_key_in_a_game_and_forgotten_on_leaving() {
+        let t = Typist::new();
+        t.press(ALT_GR, true);
+        release_input(&t.slot);
+        t.press(ALT_GR, false);
+        assert_eq!(t.events(), []);
+        lock(&t.slot).game = Some(Arc::new(|| {}));
+        t.press(ALT_GR, true);
+        t.press(ALT_GR, true);
+        assert_eq!(t.events(), [scan_key(ALT_GR, true)]);
+        t.tap(&[], Q);
+        t.press(ALT_GR, false);
+        assert_eq!(t.events(), [scan_key(Q, true), scan_key(Q, false), scan_key(ALT_GR, false)]);
+        // Text a program types in the middle doesn't leave it down.
+        t.press(ALT_GR, true);
+        packet(&t.slot, u16::from(b'x'), true);
+        t.press(ALT_GR, true);
+        t.press(ALT_GR, false);
+        let alt = |pressed| scan_key(ALT_GR, pressed);
+        assert_eq!(t.events(), [alt(true), alt(false), text("x"), alt(true), alt(false)]);
+    }
+
+    #[test]
+    fn text_programs_type_goes_as_text_whole() {
+        let t = Typist::new();
+        for unit in "çA🙂é".encode_utf16() {
+            assert!(packet(&t.slot, unit, true));
+            assert!(packet(&t.slot, unit, false));
+        }
+        assert_eq!(t.events(), [text("ç"), text("A"), text("🙂"), text("é")]);
+        // Halves of characters whose other half never came.
+        for unit in [0xDE42, 0xD83D, 0xD83D, 0xDE42, 0xD83D, 0x41, 0xDE42] {
+            packet(&t.slot, unit, true);
+        }
+        assert_eq!(t.events(), [text("🙂"), text("A")]);
+        // Nothing to send it to: it stays on this computer.
+        lock(&t.slot).input = None;
+        assert!(!packet(&t.slot, 0x41, true));
+    }
+
+    /// The window of a viewer, never shown, on the test's own thread.
+    struct Hidden(HWND);
+
+    impl Hidden {
+        fn new(slot: Slot) -> Self {
+            // SAFETY: a window of this thread's, closed when dropped.
+            Hidden(unsafe { build("Otherdesk hidden test", false, Arc::new(Mutex::new(slot))) }.unwrap())
+        }
+
+        fn send(&self, msg: u32) {
+            use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+            // SAFETY: a message to our own window, on its thread.
+            unsafe { SendMessageW(self.0, msg, Some(WPARAM(0)), Some(LPARAM(0))) };
+        }
+    }
+
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            // SAFETY: our own window.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+            WINDOW.with(|w| w.borrow_mut().take());
+        }
+    }
+
+    #[test]
+    fn a_display_change_lays_the_window_out_again() {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let hidden = Hidden::new(Slot::default());
+        let picture = WINDOW.with(|w| {
+            let mut w = w.borrow_mut();
+            let w = w.as_mut().unwrap();
+            w.size = Some((400, 300));
+            w.picture
+        });
+        let full = main_screen();
+        let (fw, fh) = (full.right - full.left, full.bottom - full.top);
+        for msg in [WM_DISPLAYCHANGE, WM_DPICHANGED] {
+            let mut r = RECT::default();
+            // SAFETY: our own windows, never shown.
+            unsafe {
+                // As it was on a smaller screen.
+                MoveWindow(hidden.0, 0, 0, 200, 150, false).unwrap();
+                GetClientRect(picture, &mut r).unwrap();
+                assert_eq!((r.right, r.bottom), (200, 150));
+                hidden.send(msg);
+                GetWindowRect(hidden.0, &mut r).unwrap();
+                assert_eq!(r, full);
+                GetClientRect(picture, &mut r).unwrap();
+            }
+            let scale = (f64::from(fw) / 400.0).min(f64::from(fh) / 300.0);
+            let want = ((400.0 * scale).round() as i32, (300.0 * scale).round() as i32);
+            assert_eq!((r.right, r.bottom), want, "message {msg:#x}");
+        }
+    }
+
+    #[test]
+    fn leaving_the_desktop_lets_go_of_everything_outside_games_too() {
+        let (tx, rx) = mpsc::channel();
+        let mut slot = Slot { input: Some(Arc::new(move |e| tx.send(e).unwrap())), ..Default::default() };
+        slot.held.track(&scan_key(SHIFT, true));
+        slot.held.track(&InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+        let hidden = Hidden::new(slot);
+        hidden.send(WM_LEAVE_DESKTOP);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [scan_key(SHIFT, false), InputEvent::MouseButton { button: MouseButton::Left, pressed: false }]
+        );
+    }
+
     /// Brings a test viewer to the front, as a click on it would.
     fn to_front(hwnd: HWND) {
         // SAFETY: plain Win32 calls on our own window.
@@ -2379,15 +2959,84 @@ mod tests {
         }
     }
 
+    /// A keyboard layout for a test, taken away after unless the person
+    /// uses it too.
+    /// One at a time: Windows' memory of accents is the whole program's.
+    struct TestLayout {
+        layout: WindowsLayout,
+        ours: bool,
+        _alone: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TestLayout {
+        fn load(name: PCWSTR) -> Self {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                GetKeyboardLayoutList, KLF_NOTELLSHELL, LoadKeyboardLayoutW,
+            };
+            static ALONE: Mutex<()> = Mutex::new(());
+            let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut before = [HKL::default(); 64];
+            // SAFETY: a buffer of ours; loads without making it current.
+            unsafe {
+                let n = GetKeyboardLayoutList(Some(&mut before)) as usize;
+                let layout = LoadKeyboardLayoutW(name, KLF_NOTELLSHELL).unwrap();
+                TestLayout { ours: !before[..n].contains(&layout), layout: WindowsLayout(layout), _alone: alone }
+            }
+        }
+    }
+
+    impl Drop for TestLayout {
+        fn drop(&mut self) {
+            if self.ours {
+                // SAFETY: the layout loaded above, which nobody else uses.
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnloadKeyboardLayout(self.layout.0);
+                }
+            }
+        }
+    }
+
+    /// "Água é ga" with every key as pressed, Shift itself included:
+    /// `cargo test -p otherdesk-platform -- --ignored abnt`.
+    #[test]
+    #[ignore]
+    fn abnt_accented_capitals_leave_later_typing_alone() {
+        let layout = TestLayout::load(w!("00010416"));
+        let slot = Mutex::new(Slot::default());
+        let mut out = String::new();
+        // Acute, Shift, A (with Shift), g, u, a, space, acute, e, space, g, a.
+        for (scan, shift) in [
+            (0x1A, false),
+            (0x2A, false),
+            (0x1E, true),
+            (0x22, false),
+            (0x16, false),
+            (0x1E, false),
+            (0x39, false),
+            (0x1A, false),
+            (0x12, false),
+            (0x39, false),
+            (0x22, false),
+            (0x1E, false),
+        ] {
+            let mut held = Held::default();
+            if shift {
+                held.track(&InputEvent::Key { usage: usage::LEFT_SHIFT, pressed: true });
+            }
+            if let Typed::Text(t) = typed(&slot, &held, scan, false, &layout.layout) {
+                out.push_str(&t);
+            }
+        }
+        assert_eq!(out, "Água é ga");
+    }
+
     /// Types on the Brazilian ABNT2 layout, loaded for the test and taken
     /// away after. Ignored by default, since it loads a layout:
     /// `cargo test -p otherdesk-platform -- --ignored abnt`.
     #[test]
     #[ignore]
     fn abnt_keys_type_what_is_printed_on_them() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{KLF_NOTELLSHELL, LoadKeyboardLayoutW, UnloadKeyboardLayout};
-        // SAFETY: loads a layout without making it current, and unloads it.
-        let layout = unsafe { LoadKeyboardLayoutW(w!("00010416"), KLF_NOTELLSHELL) }.unwrap();
+        let layout = TestLayout::load(w!("00010416"));
         let slot = Mutex::new(Slot::default());
         let mut held = Held::default();
         let mut typing = |scan: u32, keys: &[u32]| {
@@ -2395,7 +3044,7 @@ mod tests {
             for &usage in keys {
                 held.track(&InputEvent::Key { usage, pressed: true });
             }
-            typed(&slot, &held, scan, false, layout)
+            typed(&slot, &held, scan, false, &layout.layout)
         };
         let text = |s: &str| Typed::Text(s.into());
         let results = [
@@ -2415,14 +3064,19 @@ mod tests {
             // AltGr.
             (typing(0x10, &[usage::RIGHT_ALT]), text("/")),
             (typing(0x02, &[usage::RIGHT_ALT]), text("¹")),
+            // Acute, then Enter, and then the number pad.
+            (typing(0x1A, &[]), Typed::Dead),
+            (typing(0x1C, &[]), Typed::Before("´".into())),
+            (typing(0x1A, &[]), Typed::Dead),
+            (typing(0x4C, &[]), Typed::Before("´".into())),
+            // Two accents, then a letter.
+            (typing(0x1A, &[]), Typed::Dead),
+            (typing(0x28, &[]), text("´~")),
+            (typing(0x1E, &[]), text("a")),
             // Keys that type nothing go as keys.
             (typing(0x1C, &[]), Typed::Nothing),
             (typing(0x3B, &[]), Typed::Nothing),
         ];
-        // SAFETY: the layout loaded above.
-        unsafe {
-            let _ = UnloadKeyboardLayout(layout);
-        }
         for (i, (got, want)) in results.into_iter().enumerate() {
             assert_eq!(got, want, "step {i}");
         }
@@ -2433,9 +3087,7 @@ mod tests {
     #[test]
     #[ignore]
     fn us_international_accents_type() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{KLF_NOTELLSHELL, LoadKeyboardLayoutW, UnloadKeyboardLayout};
-        // SAFETY: loads a layout without making it current, and unloads it.
-        let layout = unsafe { LoadKeyboardLayoutW(w!("00020409"), KLF_NOTELLSHELL) }.unwrap();
+        let layout = TestLayout::load(w!("00020409"));
         let slot = Mutex::new(Slot::default());
         let mut held = Held::default();
         let mut typing = |scan: u32, keys: &[u32]| {
@@ -2443,7 +3095,7 @@ mod tests {
             for &usage in keys {
                 held.track(&InputEvent::Key { usage, pressed: true });
             }
-            typed(&slot, &held, scan, false, layout)
+            typed(&slot, &held, scan, false, &layout.layout)
         };
         let text = |s: &str| Typed::Text(s.into());
         let results = [
@@ -2472,10 +3124,6 @@ mod tests {
             (typing(0x1E, &[usage::RIGHT_ALT]), text("á")),
             (typing(0x2E, &[usage::RIGHT_ALT]), text("©")),
         ];
-        // SAFETY: the layout loaded above.
-        unsafe {
-            let _ = UnloadKeyboardLayout(layout);
-        }
         for (i, (got, want)) in results.into_iter().enumerate() {
             assert_eq!(got, want, "step {i}");
         }

@@ -348,6 +348,9 @@ also allow it:
 The packets go to the whole local network, so both computers must be on the
 same one.
 
+While you watch a computer's screen, neither it nor its monitors go to sleep
+by themselves; when you stop, its own power settings apply again.
+
 ### How sharp, how fast
 
 On the computer you watch from, open **Screen & streaming** → **Streaming
