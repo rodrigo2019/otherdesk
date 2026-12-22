@@ -70,8 +70,14 @@ impl Outbox {
             let sent = match item {
                 Some(Item::Message(msg)) => write_message(&mut writer, &msg),
                 Some(Item::Copy(frame)) => write_frame(&mut writer, &frame),
-                // Said all there was to say.
-                None => return self.close(),
+                // Said all there was to say. The other computer hangs up once
+                // it has heard it, or `finish` does: closed both ways now,
+                // with something of the other's still arriving, the
+                // connection would be reset and the last word lost.
+                None => {
+                    let _ = self.tcp.shutdown(Shutdown::Write);
+                    return;
+                }
             };
             // Its reader thread cleans up.
             if sent.is_err() {
@@ -109,8 +115,9 @@ impl Outbox {
         self.more.notify_one();
     }
 
-    /// Sends `bye`, in place of whatever waits, then closes the connection:
-    /// at the latest [`LAST_WORD`] from now.
+    /// Sends `bye`, in place of whatever waits, and nothing after it. The
+    /// other computer closes the connection when it hears it; it is closed
+    /// here [`LAST_WORD`] from now if not.
     pub fn finish(self: &Arc<Self>, bye: Message) {
         {
             let mut queue = self.queue();
@@ -209,5 +216,23 @@ mod tests {
         outbox.finish(Message::Unpair);
         assert_eq!(read_message(&mut there.reader).unwrap(), Message::Unpair);
         assert!(read_message(&mut there.reader).unwrap_err().is_disconnect());
+    }
+
+    /// Closed right away, a connection where something is still arriving is
+    /// reset, and what was said last is lost with it.
+    #[test]
+    fn the_last_word_is_heard_while_the_other_side_talks() {
+        for _ in 0..20 {
+            let (here, mut there) = channels();
+            for _ in 0..50 {
+                write_message(&mut there.writer, &Message::Pong).unwrap();
+            }
+            let outbox = Outbox::start(here.writer).unwrap();
+            outbox.finish(Message::Unpair);
+            let _ = write_message(&mut there.writer, &Message::Pong);
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = write_message(&mut there.writer, &Message::Pong);
+            assert_eq!(read_message(&mut there.reader).unwrap(), Message::Unpair);
+        }
     }
 }
