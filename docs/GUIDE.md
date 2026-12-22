@@ -72,6 +72,26 @@ code derived from that handshake: a machine in the middle would produce a
 different code on each screen. Paired IDs are kept in `paired.json`; anything
 else that connects has to be paired before it can do anything.
 
+A computer asking to pair opens the window with its code. Only one is shown at
+a time: others wait until that one is confirmed or cancelled, so the code you
+are comparing never changes under you. One you just cancelled can ask again,
+but for five minutes that is only a line on the Overview, with **Show code**.
+Escape cancels. When pairing fails, the computer's row says why.
+
+**Unpair** and **Update it** ask first, saying what they do: unpairing makes
+both computers forget each other (one that isn't connected finds out the next
+time it tries), and updating can close Otherdesk there for a minute or two.
+
+### When a computer doesn't show up
+
+After ten seconds without finding any computer, the Overview lists what to
+check: that Otherdesk is running there, that both are on the same network,
+that no firewall is in the way and that both have the same version. With
+others around, **What to check** opens the same list. **Connect by address**
+there tries an address you type, such as `192.168.1.20` (add the port, as in
+`192.168.1.20:50000`, when the other computer shows another than 47480 under
+*This computer*).
+
 ## Over the internet
 
 Pair two computers once on the same local network; after that they can find
