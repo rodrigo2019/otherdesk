@@ -588,7 +588,7 @@ fn desktop_strip(p: &Palette, net: &Snapshot, paired: &[&Computer]) -> El {
 
 /// `row`, or while sharing is paused what it goes back to.
 fn paused_or(s: &Ui, p: &Palette, key: &str, label: &str, was_on: fn(&Shared) -> bool, row: impl FnOnce() -> El) -> El {
-    match &s.paused {
+    match s.paused() {
         Some(was) => paused_row(p, key, label, was_on(was)),
         None => row(),
     }
@@ -1738,7 +1738,7 @@ fn help_section(s: &Ui, p: &Palette) -> El {
                 title(p, "Logs"),
                 Some(caption(
                     p,
-                    "What Otherdesk did and what failed. They stay on this computer, without what you copy or type. Diagnostics are the last of them with your settings, leaving out names and addresses of computers.",
+                    "What Otherdesk did and what failed. They stay on this computer, without what you copy or type. Diagnostics are the last of them with your settings. Names and addresses of computers are taken out, but read them before you send them.",
                 )),
                 Some(actions),
             )],

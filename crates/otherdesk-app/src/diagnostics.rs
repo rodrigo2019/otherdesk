@@ -121,6 +121,12 @@ fn hidden(s: &Ui) -> Vec<(String, String)> {
     }
     let typed = crate::relay_as_typed(&s.relay.text);
     hidden.push((typed.to_owned(), "[relay]".into()));
+    // Computers that were in the window before, and aren't now.
+    for (name, stand_in) in log::names() {
+        if !hidden.iter().any(|(word, _)| *word == name) {
+            hidden.push((name, stand_in));
+        }
+    }
     for var in ["USERPROFILE", "HOME"] {
         if let Ok(folder) = std::env::var(var) {
             hidden.push((folder, "[home]".into()));
@@ -133,6 +139,12 @@ fn hidden(s: &Ui) -> Vec<(String, String)> {
 }
 
 fn conceal(text: &str, hidden: &[(String, String)]) -> String {
+    addresses_out(&words_out(text, hidden))
+}
+
+/// `text` with what stands in for each hidden word, which come longest
+/// first.
+pub fn words_out(text: &str, hidden: &[(String, String)]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut before: Option<char> = None;
@@ -153,7 +165,7 @@ fn conceal(text: &str, hidden: &[(String, String)]) -> String {
         before = Some(c);
         rest = &rest[c.len_utf8()..];
     }
-    addresses_out(&out)
+    out
 }
 
 /// `text` after `word`, in any case, when it starts with that whole word.

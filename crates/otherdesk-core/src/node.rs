@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,6 +19,7 @@ use otherdesk_proto::{
 use crate::clipboard::{Copied, Polled, SharedClipboard};
 use crate::discovery::{Discovery, Found, local_addresses};
 use crate::drives::{DriveState, Mount};
+use crate::files::Offered;
 use crate::identity::{DeviceId, Identity};
 use crate::internet::{Bind, Handlers, Internet, Path, Peer, Reach, Servers, Target};
 use crate::outbox::Outbox;
@@ -1088,14 +1089,14 @@ impl Inner {
     /// The screen host reads the paired computers and settings the
     /// person's Otherdesk keeps afresh at each connection.
     pub(crate) fn reload(&self) {
-        match PairedStore::load(&self.home) {
-            Ok(paired) => self.state().paired = paired,
-            Err(e) => eprintln!("otherdesk: can't read the paired computers: {e}"),
-        }
-        match Settings::load(&self.home) {
-            Ok(settings) => *lock(&self.settings) = settings,
-            Err(e) => eprintln!("otherdesk: can't read the settings: {e}"),
-        }
+        use crate::screen::Told;
+        // A live stream asks four times a second.
+        static TOLD: Mutex<[Told; 2]> = Mutex::new([Told::new(), Told::new()]);
+        let paired = PairedStore::load(&self.home).map(|paired| self.state().paired = paired);
+        let settings = Settings::load(&self.home).map(|settings| *lock(&self.settings) = settings);
+        let [of_paired, of_settings] = &mut *lock(&TOLD);
+        of_paired.say("read the paired computers", paired.err());
+        of_settings.say("read the settings", settings.err());
     }
 
     pub(crate) fn internet(&self) -> Option<Arc<Internet>> {
@@ -2350,54 +2351,40 @@ fn serve_update(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel) {
 /// Sends one file a paired computer is pasting, on the connection it opened
 /// for it, then closes it.
 fn serve_file(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel, offer: u64, index: u32, offset: u64) {
-    let opened = (|| -> std::result::Result<(File, u64), String> {
+    let opened = (|| -> std::result::Result<(File, Offered), String> {
         if !inner.state().paired.contains(&remote) {
             return Err("this computer isn't paired".into());
         }
         if !inner.settings().share_files {
             return Err("files are turned off on that computer".into());
         }
-        let path = inner
+        let offered = inner
             .clipboard
             .as_ref()
             .and_then(|c| c.offered(offer, index))
             .ok_or("that file is no longer on the clipboard")?;
-        let mut file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let size = file.metadata().map_err(|e| e.to_string())?.len();
-        if offset > size {
-            return Err("the file got smaller".into());
+        let file = offered.open()?;
+        if offset > offered.size() {
+            return Err("the file isn't that long".into());
         }
-        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-        Ok((file, size - offset))
+        Ok((file, offered))
     })();
-    let (file, len) = match opened {
+    let (mut file, offered) = match opened {
         Ok(o) => o,
         Err(e) => {
             let _ = write_message(&mut ch.writer, &Message::FileError(e));
             return;
         }
     };
+    let len = offered.size() - offset;
     if write_message(&mut ch.writer, &Message::FileStart { len }).is_err() {
         return;
     }
     // Explorer may pause between reads (asking whether to replace a file,
     // say): give it time.
     let _ = ch.reader.tcp().set_write_timeout(Some(FILE_TIMEOUT));
-    let mut file = file.take(len);
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if ch.writer.write_all(&buf[..n]).is_err() {
-                    return;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            // Sending fewer bytes than promised tells the other side.
-            Err(_) => break,
-        }
-    }
+    // If this fails, fewer bytes than promised tell the other side.
+    let _ = crate::files::send(&mut file, &offered, offset, &mut ch.writer);
     let _ = ch.writer.flush();
     ch.writer.shutdown();
 }

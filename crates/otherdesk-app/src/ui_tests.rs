@@ -198,3 +198,15 @@ fn a_row_of_choices_is_one_tab_stop() {
     let after = w.presented_focus_key().map(str::to_owned);
     assert!(!after.as_deref().is_some_and(|k| k.starts_with("seg")), "{after:?}");
 }
+
+#[test]
+fn what_is_shared_never_shows_as_paused() {
+    let mut w = window(crate::scene_paused);
+    assert!(shows(&w, "Screen and file sharing is paused."));
+    // The pause is still remembered, but something is shared.
+    w.update(|s, _| s.net.as_mut().unwrap().settings.share_screen = true);
+    w.frame(0.0);
+    assert!(!shows(&w, "sharing is paused"));
+    click(&mut w, "screen");
+    assert!(!shows(&w, "It turns on again when you resume"));
+}

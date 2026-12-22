@@ -96,7 +96,8 @@ struct Ui {
     pairing: pairing::Queue,
     /// What was pressed and asks to be sure first.
     confirm: Option<Confirm>,
-    /// What was shared before sharing was paused; `None` when it isn't.
+    /// What was shared before sharing was paused, as last heard. Shown
+    /// through [`Ui::paused`].
     paused: Option<Shared>,
     /// What the tray shows.
     tray: tray::State,
@@ -200,7 +201,7 @@ impl Ui {
         let now = tray::State {
             running: net.is_some() && self.failed.is_none(),
             failed: self.failed.is_some(),
-            paused: self.paused.is_some(),
+            paused: self.paused().is_some(),
             watched_by: net.map(|n| n.watched_by.clone()).unwrap_or_default(),
             browsed_by: net.map(|n| n.browsed_by.clone()).unwrap_or_default(),
         };
@@ -208,6 +209,13 @@ impl Ui {
             tray::update(&now);
             self.tray = now;
         }
+    }
+
+    /// What a pause turned off, while it is off: the settings say what is
+    /// shared, whatever became of the pause.
+    fn paused(&self) -> Option<&Shared> {
+        let shares = self.net.as_ref().is_some_and(|net| paused::shares(&net.settings));
+        self.paused.as_ref().filter(|_| !shares)
     }
 
     /// Shares again what was shared before the pause.
@@ -604,7 +612,7 @@ fn scene_empty(s: &mut Ui) {
 }
 
 fn scene_couldnt_start(s: &mut Ui) {
-    s.failed = Some("another copy of Otherdesk is already running on this computer. It may be `otherdesk run` in a terminal. Quit it, then try again".into());
+    s.failed = Some("another copy of Otherdesk is already running on this computer. It may be `otherdesk run` in a terminal, or an Otherdesk started as administrator, with a tray icon of its own. Quit it, then try again".into());
 }
 
 fn scene_computers(s: &mut Ui) {

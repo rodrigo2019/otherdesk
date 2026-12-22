@@ -91,16 +91,29 @@ fn why(e: &windows::core::Error) -> &'static str {
     }
 }
 
-/// Which of the monitors there are now, by name and place, to capture
-/// after `wanted`: the same one or, once it was `away` for long, the main
-/// one.
-fn still_there(now: &[(GdiName, RECT)], wanted: &GdiName, away: Duration) -> windows::core::Result<usize> {
-    match now.iter().position(|(name, _)| name == wanted) {
-        Some(i) => Ok(i),
-        None if now.is_empty() => Err(DXGI_ERROR_NOT_FOUND.into()),
-        None if away < GONE_AFTER => Err(DXGI_ERROR_ACCESS_LOST.into()),
-        None => Ok(main_of(now.iter().map(|(_, r)| r))),
+/// Which of the monitors there are at `time`, by name and place, to
+/// capture after `wanted`: the same one or, once it was away for long, the
+/// main one. `away_since` is kept from one look to the next. While there
+/// are no monitors at all it doesn't count: they may come back one by one.
+fn still_there(
+    now: &[(GdiName, RECT)],
+    wanted: &GdiName,
+    away_since: &mut Option<Instant>,
+    time: Instant,
+) -> windows::core::Result<usize> {
+    let since = away_since.take();
+    if let Some(i) = now.iter().position(|(name, _)| name == wanted) {
+        return Ok(i);
     }
+    if now.is_empty() {
+        return Err(DXGI_ERROR_NOT_FOUND.into());
+    }
+    let since = since.unwrap_or(time);
+    if time.duration_since(since) < GONE_AFTER {
+        *away_since = Some(since);
+        return Err(DXGI_ERROR_ACCESS_LOST.into());
+    }
+    Ok(main_of(now.iter().map(|(_, r)| r)))
 }
 
 /// Which of the monitors at these places is the main one.
@@ -160,7 +173,8 @@ pub(crate) struct DesktopCapture {
     /// Until when the monitor is still switching to the mode chosen for
     /// the watcher: not "locked" while its picture is away for that.
     settling: Option<Instant>,
-    /// Since when the monitor captured isn't among those there are.
+    /// Since when the monitor captured isn't among those there are, while
+    /// there are any.
     away_since: Option<Instant>,
     /// Why there is no picture, once it was tried again.
     unavailable: Option<&'static str>,
@@ -302,9 +316,7 @@ impl DesktopCapture {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             let mut all = outputs(&factory);
             let now: Vec<(GdiName, RECT)> = all.iter().map(|(_, o, r)| (gdi_name(o), *r)).collect();
-            let away = self.away_since.get_or_insert_with(Instant::now).elapsed();
-            let showing = still_there(&now, &self.gdi_name, away)?;
-            self.away_since = None;
+            let showing = still_there(&now, &self.gdi_name, &mut self.away_since, Instant::now())?;
             let (adapter, output, _) = all.swap_remove(showing);
             // Only a device of the monitor's own adapter can capture it.
             let ours = self.device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()?.GetDesc()).map(|d| d.AdapterLuid);
@@ -1377,7 +1389,8 @@ mod tests {
         let at = |left| RECT { left, top: 0, right: left + 1920, bottom: 1080 };
         let (left, main, right) = (named("left"), named("main"), named("right"));
         let now = [(left, at(-1920)), (main, at(0)), (right, at(1920))];
-        let after = |now, wanted, away| still_there(now, wanted, away).map_err(|e| why(&e));
+        let time = Instant::now() + GONE_AFTER;
+        let after = |now, wanted, away| still_there(now, wanted, &mut Some(time - away), time).map_err(|e| why(&e));
         let moment = Duration::from_millis(500);
         assert_eq!(after(&now, &right, moment), Ok(2));
         // Away for a moment, it may come back.
@@ -1388,6 +1401,28 @@ mod tests {
         // While Windows moves the others, none may be at the corner yet.
         assert_eq!(after(&now[2..], &main, GONE_AFTER), Ok(0));
         assert_eq!(after(&[], &main, GONE_AFTER), Err(NO_MONITOR));
+    }
+
+    #[test]
+    fn a_monitor_back_after_the_main_one_is_waited_for() {
+        let at = |left| RECT { left, top: 0, right: left + 1920, bottom: 1080 };
+        let (main, right) = (named("main"), named("right"));
+        let both = [(main, at(0)), (right, at(1920))];
+        let start = Instant::now();
+        let mut since = None;
+        let mut look = |now: &[_], ms| {
+            still_there(now, &right, &mut since, start + Duration::from_millis(ms)).map_err(|e| why(&e))
+        };
+        // All off for a while, then back one by one.
+        assert_eq!(look(&both[..1], 0), Err(NO_PICTURE));
+        assert_eq!(look(&[], 500), Err(NO_MONITOR));
+        assert_eq!(look(&[], 60_000), Err(NO_MONITOR));
+        assert_eq!(look(&both[..1], 60_500), Err(NO_PICTURE), "the main one came back first");
+        assert_eq!(look(&both, 61_000), Ok(1));
+        // Only the main one comes back.
+        assert_eq!(look(&[], 70_000), Err(NO_MONITOR));
+        assert_eq!(look(&both[..1], 80_000), Err(NO_PICTURE));
+        assert_eq!(look(&both[..1], 82_000), Ok(0));
     }
 
     #[test]
@@ -1510,7 +1545,8 @@ mod tests {
         assert!(frame.width >= 640 && frame.height >= 480, "{frame:?}");
         assert!(frame.bgra.iter().any(|&b| b != 0), "the screen came out all black");
         // Here rather than in a test of its own: one duplication per monitor
-        // and program. The monitor is gone, and what was known of it.
+        // and program, which is why a new stream waits for the one before.
+        // The monitor is gone, and what was known of it.
         let (name, showing, monitors) = (capture.gdi_name, capture.showing, capture.monitors());
         capture.gdi_name = named("gone");
         capture.showing = 7;
