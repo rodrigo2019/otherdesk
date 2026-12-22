@@ -6,7 +6,11 @@ use std::sync::atomic::AtomicU64;
 #[derive(Default)]
 struct Player {
     enabled: bool,
-    unavailable: bool,
+    /// This computer never plays sound.
+    unsupported: bool,
+    /// When its sound output last couldn't be opened: none plugged in,
+    /// say. Tried again after a while.
+    failed_at: Option<Instant>,
     separate: bool,
     speakers: Option<(Box<dyn SoundPlayer>, SoundDecoder)>,
     socket: Option<TcpStream>,
@@ -14,15 +18,24 @@ struct Player {
 
 impl Player {
     fn play(&mut self, screens: &dyn Screens, packet: &[u8]) {
-        if !self.enabled || self.unavailable {
+        if !self.enabled || self.unsupported {
             return;
         }
         if self.speakers.is_none() {
+            if self.failed_at.is_some_and(|t| t.elapsed() < SOUND_RETRY_AFTER) {
+                return;
+            }
             match screens.speakers().and_then(|s| Ok((s, SoundDecoder::new()?))) {
-                Ok(pair) => self.speakers = Some(pair),
+                Ok(pair) => {
+                    self.speakers = Some(pair);
+                    self.failed_at = None;
+                }
                 Err(e) => {
-                    eprintln!("otherdesk: can't play remote sound: {e}");
-                    self.unavailable = true;
+                    if self.failed_at.is_none() {
+                        eprintln!("otherdesk: can't play remote sound: {e}");
+                    }
+                    self.unsupported = matches!(e, PlatformError::Unsupported);
+                    self.failed_at = Some(Instant::now());
                     return;
                 }
             }
@@ -57,6 +70,8 @@ impl Playback {
         player.enabled = shared;
         if !shared || !listening {
             player.speakers = None;
+            // Turned on again, it is tried right away.
+            player.failed_at = None;
         }
     }
 
@@ -127,4 +142,38 @@ fn open(inner: &Inner, peer: DeviceId, route: Route, target: Target, serial: u64
     }
     ch.reader.tcp().set_read_timeout(None)?;
     Ok(ch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otherdesk_platform::MemoryScreens;
+
+    #[test]
+    fn sound_plays_once_an_output_that_was_missing_is_there() {
+        let screens = MemoryScreens::new();
+        screens.plug_speakers(false);
+        let packet = SoundEncoder::new().unwrap().encode(&[0.5; SOUND_FRAME]).unwrap();
+        let playback = Playback::default();
+        playback.set_shared(true, true);
+        playback.inline(&screens, &packet);
+        screens.plug_speakers(true);
+        // Not tried for every packet, a hundred a second.
+        playback.inline(&screens, &packet);
+        assert!(screens.heard().is_empty());
+        playback.player.lock().unwrap().failed_at = Instant::now().checked_sub(SOUND_RETRY_AFTER);
+        playback.inline(&screens, &packet);
+        assert_eq!(screens.heard().len(), SOUND_FRAME);
+
+        // Muted and heard again, without waiting.
+        screens.plug_speakers(false);
+        playback.set_shared(true, false);
+        playback.set_shared(true, true);
+        playback.inline(&screens, &packet);
+        screens.plug_speakers(true);
+        playback.set_shared(true, false);
+        playback.set_shared(true, true);
+        playback.inline(&screens, &packet);
+        assert_eq!(screens.heard().len(), 2 * SOUND_FRAME);
+    }
 }
