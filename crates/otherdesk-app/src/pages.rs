@@ -4,12 +4,12 @@
 use std::net::IpAddr;
 
 use otherdesk_core::{
-    Acceleration, Adaptive, Chroma, Computer, DriveState, Engine, FrameRate, InternetStatus, Link, N0_SERVERS,
-    PROTOCOL_VERSION, Quality, RemoteUpdate, Settings, Snapshot, Status, StreamProfile, StreamQuality, StreamSettings,
-    Streaming, UpdateReply, VideoCodec, Wake, megabits, millis,
+    Acceleration, Adaptive, Chroma, Computer, DeviceId, DriveState, Engine, FrameRate, InternetStatus, Link,
+    N0_SERVERS, PROTOCOL_VERSION, Quality, RemoteUpdate, Settings, Snapshot, Status, StreamProfile, StreamQuality,
+    StreamSettings, Streaming, UpdateReply, VideoCodec, Wake, megabits, millis,
 };
 use otherdesk_update::{Download, is_newer};
-use rune::{Align, Color, El, col, el, icon, row, text, text_input};
+use rune::{Align, Color, El, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
 use crate::shell::Page as Tab;
@@ -18,7 +18,7 @@ use crate::widgets::{
     Act, Kind, Presence, act, button, button_with, caption, choice_row, computer_tile, group, heading, item, live_line,
     presence, section, segmented, signal_meter, switch_row, title,
 };
-use crate::{Service, Ui};
+use crate::{Service, Ui, diagnostics, log};
 
 type Page = (Option<String>, Vec<El>);
 
@@ -162,7 +162,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
             &format!("wake/{key}"),
             "Wake up",
             Kind::Secondary,
-            act(move |s, _| s.with_node(|n| n.wake(id))),
+            act(move |s, _| s.with_node_apart(move |n| n.wake(id))),
         ));
     }
     match versions.offer {
@@ -198,7 +198,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
             if is_letter(path) { format!("Open {path}") } else { "Open files".to_owned() }.as_str(),
             Some(&icons::FOLDER_OPEN),
             Kind::Secondary,
-            act(move |s, _| s.with_node(|n| n.show_drive(id))),
+            act(move |s, _| s.with_node_apart(move |n| n.show_drive(id))),
         ));
     }
     actions = actions.child(button(
@@ -206,7 +206,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
         &format!("unpair/{key}"),
         "Unpair",
         Kind::Quiet,
-        act(move |s, _| s.with_node(|n| n.unpair(id))),
+        act(move |s, _| s.with_node_apart(move |n| n.unpair(id))),
     ));
 
     item(
@@ -335,7 +335,7 @@ fn nearby_row(p: &Palette, c: &Computer) -> El {
                 &format!("pair/{key}"),
                 "Pair",
                 Kind::Primary,
-                act(move |s, _| s.with_node(|n| n.pair(id))),
+                act(move |s, _| s.with_node_apart(move |n| n.pair(id))),
             )),
         )
     };
@@ -346,6 +346,16 @@ fn nearby_row(p: &Palette, c: &Computer) -> El {
         Some(line),
         action,
     )
+}
+
+/// Gives `computer` a desktop, one however often it's asked for.
+fn make_desktop(s: &mut Ui, computer: DeviceId) {
+    s.with_node(move |n| {
+        if n.snapshot().desktops.iter().any(|d| d.computer == Some(computer)) {
+            return Ok(());
+        }
+        n.make_desktop(computer).map(|_| ())
+    });
 }
 
 /// This computer's virtual desktops as small screens, side by side. One that
@@ -413,7 +423,7 @@ fn desktop_strip(p: &Palette, net: &Snapshot, paired: &[&Computer]) -> El {
                     .focusable(true)
                     .w(w)
                     .gap(8.0)
-                    .on_press_tx(move |s: &mut Ui, _| s.with_node(|n| n.make_desktop(computer).map(|_| ())))
+                    .on_press_tx(move |s: &mut Ui, _| make_desktop(s, computer))
                     .child(
                         el().key("screen")
                             .size(w, h)
@@ -444,7 +454,7 @@ pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
         "Let paired computers see this screen",
         None,
         shared,
-        act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))),
+        act(move |s, _| s.with_node(move |n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))),
     )];
     if shared {
         let sound = net.settings.share_sound;
@@ -454,7 +464,7 @@ pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
             "Let them hear this computer's sound",
             Some(caption(p, "What plays on its speakers, while they see its screen.")),
             sound,
-            act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_sound: !sound, ..n.settings() }))),
+            act(move |s, _| s.with_node(move |n| n.set_settings(Settings { share_sound: !sound, ..n.settings() }))),
         ));
     }
     if !net.watched_by.is_empty() {
@@ -723,7 +733,10 @@ fn desktops_section(p: &Palette, net: &Snapshot) -> El {
                                 &format!("desktop/remove/{key}"),
                                 "Remove desktop",
                                 Kind::Quiet,
-                                act(move |s, _| s.with_node(|n| n.remove_desktop(&id))),
+                                act(move |s, _| {
+                                    let id = id.clone();
+                                    s.with_node(move |n| n.remove_desktop(&id));
+                                }),
                             ),
                         )
                     }
@@ -734,7 +747,7 @@ fn desktops_section(p: &Palette, net: &Snapshot) -> El {
                             &format!("desktop/make/{key}"),
                             "Make a desktop",
                             Kind::Secondary,
-                            act(move |s, _| s.with_node(|n| n.make_desktop(computer).map(|_| ()))),
+                            act(move |s, _| make_desktop(s, computer)),
                         ),
                     ),
                 };
@@ -766,14 +779,20 @@ fn desktops_section(p: &Palette, net: &Snapshot) -> El {
             let id = d.id.clone();
             options.push(("Normal".into(), d.computer.is_none(), {
                 let id = id.clone();
-                act(move |s, _| s.with_node(|n| n.set_desktop(&id, None)))
+                act(move |s, _| {
+                    let id = id.clone();
+                    s.with_node(move |n| n.set_desktop(&id, None));
+                })
             }));
             for c in &paired {
                 let (id, computer) = (id.clone(), c.id);
                 options.push((
                     c.name.clone(),
                     d.computer == Some(computer),
-                    act(move |s, _| s.with_node(|n| n.set_desktop(&id, Some(computer)))),
+                    act(move |s, _| {
+                        let id = id.clone();
+                        s.with_node(move |n| n.set_desktop(&id, Some(computer)));
+                    }),
                 ));
             }
             let name = if d.current { format!("{} · You're here", d.name) } else { d.name.clone() };
@@ -784,9 +803,10 @@ fn desktops_section(p: &Palette, net: &Snapshot) -> El {
 }
 
 // Read the latest settings when pressed: sound and stats can also change in the viewer.
-fn change_stream(change: impl Fn(&mut StreamSettings) + 'static) -> Act {
+fn change_stream(change: impl Fn(&mut StreamSettings) + Clone + Send + 'static) -> Act {
     act(move |s, _| {
-        s.with_node(|n| {
+        let change = change.clone();
+        s.with_node(move |n| {
             let mut now = n.settings();
             change(&mut now.stream);
             n.set_settings(now)
@@ -794,7 +814,7 @@ fn change_stream(change: impl Fn(&mut StreamSettings) + 'static) -> Act {
     })
 }
 
-fn choices<T: Copy + Eq + 'static, const N: usize>(
+fn choices<T: Copy + Eq + Send + 'static, const N: usize>(
     current: T,
     options: [(&str, T); N],
     apply: fn(&mut StreamSettings, T),
@@ -1074,7 +1094,7 @@ pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
         "Share files and folders",
         None,
         files_on,
-        act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_files: !files_on, ..n.settings() }))),
+        act(move |s, _| s.with_node(move |n| n.set_settings(Settings { share_files: !files_on, ..n.settings() }))),
     )];
     if files_on {
         const LIMITS: [(&str, Option<u64>); 4] =
@@ -1085,7 +1105,9 @@ pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
                 (
                     label.to_owned(),
                     settings.max_files_bytes == max,
-                    act(move |s, _| s.with_node(|n| n.set_settings(Settings { max_files_bytes: max, ..n.settings() }))),
+                    act(move |s, _| {
+                        s.with_node(move |n| n.set_settings(Settings { max_files_bytes: max, ..n.settings() }))
+                    }),
                 )
             })
             .collect();
@@ -1117,7 +1139,7 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
         "Let paired computers open this computer's files",
         warning,
         shared,
-        act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_drives: !shared, ..n.settings() }))),
+        act(move |s, _| s.with_node(move |n| n.set_settings(Settings { share_drives: !shared, ..n.settings() }))),
     )];
     if !net.browsed_by.is_empty() {
         rows.push(live_line(
@@ -1150,7 +1172,7 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
                             "Open",
                             Some(&icons::FOLDER_OPEN),
                             Kind::Secondary,
-                            act(move |s, _| s.with_node(|n| n.show_drive(computer))),
+                            act(move |s, _| s.with_node_apart(move |n| n.show_drive(computer))),
                         )),
                     ),
                     Some(DriveState::Failed(why)) => {
@@ -1163,7 +1185,7 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
                                 &format!("drive/retry/{key}"),
                                 "Try again",
                                 Kind::Secondary,
-                                act(move |s, _| s.with_node(|n| n.show_drive(computer))),
+                                act(move |s, _| s.with_node_apart(move |n| n.show_drive(computer))),
                             )),
                         )
                     }
@@ -1241,7 +1263,12 @@ pub fn this_computer(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     ];
     (
         Some("How other computers running Otherdesk see this one.".into()),
-        vec![section("me", None, group(p, "me", fields)), internet_section(s, p, net), updates_section(s, p)],
+        vec![
+            section("me", None, group(p, "me", fields)),
+            internet_section(s, p, net),
+            updates_section(s, p),
+            help_section(s, p),
+        ],
     )
 }
 
@@ -1478,6 +1505,47 @@ fn updates_section(s: &Ui, p: &Palette) -> El {
             )],
         ),
     )
+}
+
+/// What to look at, or send to someone who helps, when something fails.
+fn help_section(s: &Ui, p: &Palette) -> El {
+    let actions =
+        row().gap(4.0).center_y().child(button(p, "help/logs", "Open logs", Kind::Quiet, act(open_logs))).child(
+            button(
+                p,
+                "help/copy",
+                if s.copied { "Copied" } else { "Copy diagnostics" },
+                Kind::Secondary,
+                act(|s, tx| tx.copy_then(diagnostics::report(s), |s: &mut Ui, done, _| s.copied = done.is_ok())),
+            ),
+        );
+    section(
+        "help",
+        Some(heading(p, "help", "If something goes wrong", None)),
+        group(
+            p,
+            "help",
+            vec![item(
+                "help/logs-row",
+                None,
+                title(p, "Logs"),
+                Some(caption(
+                    p,
+                    "What Otherdesk did and what failed. They stay on this computer, without what you copy or type. Diagnostics are the last of them with your settings, leaving out names and addresses of computers.",
+                )),
+                Some(actions),
+            )],
+        ),
+    )
+}
+
+/// Shows the folder with the logs.
+pub fn open_logs(s: &mut Ui, tx: &mut Tx) {
+    if let Some(dir) = log::dir()
+        && let Err(e) = tx.open_path(dir)
+    {
+        s.error = Some(format!("Couldn't open the logs: {e}. They are in {}.", dir.display()));
+    }
 }
 
 /// Whether a computer's files are shown as a drive letter, like `Z:`,
