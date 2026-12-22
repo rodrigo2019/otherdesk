@@ -34,6 +34,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Requests the computer whose files they are works on at once.
 const WORKERS: usize = 8;
+/// How long a request may wait for its turn. The other computer gives up on
+/// it after [`CALL_TIMEOUT`], and says it failed: it must not be done later.
+const MAX_WAIT: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() * 3 / 4);
 /// Most files one connection may hold open.
 const MAX_OPEN: usize = 10_000;
 /// Most bytes one read answers with; Explorer asks for far less.
@@ -402,7 +405,7 @@ impl DriveSource for DriveClient {
 /// Answers a paired computer's file requests on the connection it opened
 /// for them, until it closes it or may no longer.
 pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel) {
-    let allowed = |inner: &Inner| inner.settings().share_drives && inner.state().paired.contains(&remote);
+    let allowed = move |inner: &Inner| inner.settings().share_drives && inner.state().paired.contains(&remote);
     let Some(name) = inner.state().paired.get(&remote).map(|p| p.name.clone()) else {
         let _ = write_message(&mut ch.writer, &Message::DrivesError("this computer isn't paired".into()));
         return ch.writer.shutdown();
@@ -421,17 +424,44 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel) {
 
     let _ = ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT));
     let _ = ch.reader.tcp().set_write_timeout(Some(CALL_TIMEOUT));
+    let local = Local::default();
+    let served = inner.clone();
+    answer(ch, move || allowed(&served), move |op, data| local.run(op, data));
+    inner.state().browsers.retain(|(s, _)| *s != serial);
+    inner.changed();
+}
+
+/// Answers the requests that come over `ch` with `run`, until it closes or
+/// they are no longer `allowed`. What still waits then is not done: the
+/// other computer was told it failed.
+fn answer(
+    ch: Channel,
+    allowed: impl Fn() -> bool + Send + Sync + 'static,
+    run: impl Fn(FsOp, &[u8]) -> Answer + Send + Sync + 'static,
+) {
     let writer = Arc::new(Mutex::new(ch.writer));
-    let local = Arc::new(Local::default());
-    let (tx, rx) = mpsc::channel::<(FsRequest, Vec<u8>)>();
+    let (run, allowed) = (Arc::new(run), Arc::new(allowed));
+    let over = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<(FsRequest, Vec<u8>, Instant)>();
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..WORKERS {
-        let (rx, writer, local) = (rx.clone(), writer.clone(), local.clone());
+        let (rx, writer) = (rx.clone(), writer.clone());
+        let (run, allowed, over) = (run.clone(), allowed.clone(), over.clone());
         spawn("otherdesk-drives-work", move || {
             loop {
                 let next = lock(&rx).recv();
-                let Ok((request, data)) = next else { return };
-                let answer = local.run(request.op, &data);
+                let Ok((request, data, at)) = next else { return };
+                if over.load(Ordering::SeqCst) {
+                    return;
+                }
+                if !allowed() {
+                    return lock(&writer).shutdown();
+                }
+                let answer = if at.elapsed() < MAX_WAIT {
+                    run(request.op, &data)
+                } else {
+                    Err(FsError::Other("that computer is too busy".into()))
+                };
                 let mut w = lock(&writer);
                 if reply(&mut *w, request.id, answer).is_err() {
                     w.shutdown();
@@ -440,18 +470,25 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel) {
         });
     }
     let mut reader = ch.reader;
-    while let Ok(request) = read_fs_request(&mut reader) {
-        if !allowed(inner) {
+    while let Ok((request, data)) = read_fs_request(&mut reader) {
+        if !allowed() {
             break;
         }
-        if tx.send(request).is_err() {
+        // Not in turn with the others: they may all wait for a disk that
+        // doesn't answer, and this asks about the connection only.
+        if request.op == FsOp::Ping {
+            if reply(&mut *lock(&writer), request.id, Ok((FsOk::Done, Vec::new()))).is_err() {
+                break;
+            }
+            continue;
+        }
+        if tx.send((request, data, Instant::now())).is_err() {
             break;
         }
     }
+    over.store(true, Ordering::SeqCst);
     drop(tx);
     lock(&writer).shutdown();
-    inner.state().browsers.retain(|(s, _)| *s != serial);
-    inner.changed();
 }
 
 /// Answers request `id`. An answer too large to send becomes an error: the
@@ -964,11 +1001,18 @@ fn list(path: &str) -> Result<Vec<FsInfo>, FsError> {
         return Ok(DRIVES.all(A_LOOK).into_iter().map(shown).collect());
     }
     let dir = if path.contains('/') { file_path(path)? } else { DRIVES.get(path)?.root };
+    entries(fs::read_dir(&dir).map_err(fs_error)?)
+}
+
+/// What is in a folder, as `found` in it. All of it or an error: whoever
+/// copies the folder would take a part for the whole. (And Windows may give
+/// the same error for as long as it is asked to go on.)
+fn entries(found: impl Iterator<Item = io::Result<fs::DirEntry>>) -> Result<Vec<FsInfo>, FsError> {
     let computers = otherdesk_platform::shown_computers_folder();
     let computers = computers.and_then(|c| Some((c.file_name()?.to_owned(), otherdesk_platform::file_id(&c)?)));
     let mut out = Vec::new();
-    for entry in fs::read_dir(&dir).map_err(fs_error)? {
-        let Ok(entry) = entry else { continue };
+    for entry in found {
+        let entry = entry.map_err(fs_error)?;
         // A name that isn't valid Unicode couldn't be asked for again.
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
         let Ok(own) = entry.metadata() else { continue };
@@ -1361,6 +1405,126 @@ mod tests {
         assert!(matches!(answer, Err(FsError::Other(_))));
     }
 
+    /// Two ends of a connection for drives: ours, and the other computer's.
+    fn connected() -> (Channel, Channel) {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (node(ha.path(), "desk-a", None), node(hb.path(), "desk-b", None));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let theirs = b.0.clone();
+        let other = std::thread::spawn(move || secure::accept(listener.accept().unwrap().0, &theirs.me).unwrap());
+        let ours = secure::connect(tcp, &a.0.me).unwrap();
+        (ours, other.join().unwrap())
+    }
+
+    /// Requests that all wait, until `go` is dropped, for a disk that
+    /// doesn't answer: how many started, to look at.
+    struct Stuck {
+        started: Arc<AtomicU64>,
+        allowed: Arc<AtomicBool>,
+        go: mpsc::Sender<()>,
+        serving: std::thread::JoinHandle<()>,
+        ch: Channel,
+    }
+
+    impl Stuck {
+        fn new() -> Self {
+            let (ch, theirs) = connected();
+            let (go, wait) = mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            let (started, allowed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(true)));
+            let (count, may) = (started.clone(), allowed.clone());
+            let serving = std::thread::spawn(move || {
+                answer(
+                    theirs,
+                    move || may.load(Ordering::SeqCst),
+                    move |op, _| {
+                        if op != FsOp::Ping {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            let _ = lock(&wait).recv();
+                        }
+                        Ok((FsOk::Done, Vec::new()))
+                    },
+                );
+            });
+            Stuck { started, allowed, go, serving, ch }
+        }
+
+        fn ask(&mut self, id: u64, op: FsOp) {
+            write_fs_request(&mut self.ch.writer, &FsRequest { id, op }, &[]).unwrap();
+        }
+
+        /// Asks for more than are answered at once.
+        fn fill(&mut self) {
+            for id in 0..WORKERS as u64 + 5 {
+                self.ask(id, FsOp::Delete { path: "C/x".into(), dir: false });
+            }
+            wait_for("all workers to be busy", || self.started.load(Ordering::SeqCst) == WORKERS as u64);
+        }
+
+        /// How many ran in the end, once the disk answers again.
+        fn ran(self) -> u64 {
+            drop(self.go);
+            // More of them would have by now.
+            std::thread::sleep(Duration::from_millis(300));
+            self.started.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn what_waits_is_not_done_once_the_connection_is_over() {
+        let mut stuck = Stuck::new();
+        stuck.fill();
+        let _ = stuck.ch.reader.tcp().shutdown(std::net::Shutdown::Both);
+        wait_for("the end of it", || stuck.serving.is_finished());
+        assert_eq!(stuck.ran(), WORKERS as u64, "the other computer was told the rest failed");
+    }
+
+    #[test]
+    fn what_waits_is_not_done_once_it_is_no_longer_allowed() {
+        let mut stuck = Stuck::new();
+        stuck.fill();
+        stuck.allowed.store(false, Ordering::SeqCst);
+        assert_eq!(stuck.ran(), WORKERS as u64);
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_keeps_no_ping_waiting() {
+        let mut stuck = Stuck::new();
+        stuck.fill();
+        stuck.ask(99, FsOp::Ping);
+        let _ = stuck.ch.reader.tcp().set_read_timeout(Some(Duration::from_secs(5)));
+        let (reply, _) = read_fs_reply(&mut stuck.ch.reader).expect("an answer to the ping");
+        assert_eq!(reply, FsReply { id: 99, result: Ok(FsOk::Done) });
+        stuck.ran();
+    }
+
+    #[test]
+    fn a_folder_that_stops_half_way_is_not_shown_as_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        let read = || fs::read_dir(dir.path()).unwrap();
+        assert_eq!(entries(read()).unwrap().len(), 1);
+        let broken = read().chain([Err(io::Error::other("the disk went away"))]);
+        assert!(matches!(entries(broken), Err(FsError::Other(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_is_not_replaced_by_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, kept) = (dir.path().join("new.txt"), dir.path().join("kept.txt"));
+        fs::write(&new, b"new").unwrap();
+        fs::write(&kept, b"kept").unwrap();
+        otherdesk_platform::set_attributes(&kept, 0x1).unwrap();
+        let root = wire(dir.path());
+        let rename = FsOp::Rename { from: format!("{root}/new.txt"), to: format!("{root}/kept.txt"), replace: true };
+        let answer = Local::default().run(rename, &[]);
+        let after = fs::read(&kept).unwrap();
+        otherdesk_platform::set_attributes(&kept, 0x80).unwrap();
+        assert_eq!((answer.err(), after.as_slice()), (Some(FsError::Denied), &b"kept"[..]));
+    }
+
     #[test]
     fn a_folder_too_large_to_send_is_an_error() {
         let name = "n".repeat(1 << 20);
@@ -1508,6 +1672,29 @@ mod tests {
         assert!(fs::metadata(there("log.txt")).unwrap().permissions().readonly());
         assert!(fs::write(here("log.txt"), b"no").is_err(), "read-only stays read-only");
 
+        // Renamed while others have it open: they go on with it, and not
+        // with what takes its old name.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const DELETE: u32 = 0x0001_0000;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            fs::write(here("first.txt"), b"first").unwrap();
+            let mut reading = File::open(here("first.txt")).unwrap();
+            let deleting = OpenOptions::new()
+                .access_mode(DELETE)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(here("first.txt"))
+                .unwrap();
+            fs::rename(here("first.txt"), here("renamed.txt")).unwrap();
+            fs::write(here("first.txt"), b"another").unwrap();
+            let mut got = String::new();
+            reading.read_to_string(&mut got).unwrap();
+            assert_eq!(got, "first");
+            drop((reading, deleting));
+            wait_for("the renamed one to go", || !there("renamed.txt").exists());
+            assert_eq!(fs::read(there("first.txt")).unwrap(), b"another");
+        }
+
         // Changes there show up here.
         fs::write(there("later.txt"), b"new").unwrap();
         std::thread::sleep(Duration::from_millis(3500));
@@ -1532,6 +1719,13 @@ mod tests {
         // for its entry next to This PC to open.
         assert!(fs::read_dir(gone).map_or(true, |mut d| d.next().is_none()), "{letter} is empty");
         assert!(!otherdesk_platform::shows_other_computer(gone), "{letter} is unmounted");
+        // It takes nothing, and the drive comes back in its place.
+        assert!(fs::create_dir_all(gone.join("C").join("backup")).is_err(), "made on this computer");
+        assert!(fs::write(gone.join("backup.txt"), b"lost").is_err(), "written on this computer");
+        share_drives(&b, true);
+        wait_for("the drive to be back", || drive_of(&a, &b) == Some(DriveState::Ready(letter.clone())));
+        share_drives(&b, false);
+        wait_for("the drive to go again", || drive_of(&a, &b).is_none());
 
         // Unpaired, nothing is left of it.
         a.unpair(b.id()).unwrap();
@@ -1729,6 +1923,8 @@ mod tests {
             }
             assert!(!doomed.exists(), "{way}: the folder itself is gone");
         }
+        drop(drive);
+        otherdesk_platform::system_drive_mounter().unwrap().forget("LINKS-TEST");
     }
 
     /// This computer's files as if another's.
