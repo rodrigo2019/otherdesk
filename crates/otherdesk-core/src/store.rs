@@ -14,9 +14,10 @@ use crate::identity::DeviceId;
 pub struct PairedComputer {
     /// The name it last told us.
     pub name: String,
-    /// Where it listened when last connected, latest first: where to find
-    /// its screen host while it isn't connected (locked out, or nobody
-    /// signed in), and where to send Wake-on-LAN packets.
+    /// Where it listened when last connected, latest first: where to dial
+    /// it again when discovery doesn't see it, where to find its screen host
+    /// while it isn't connected (locked out, or nobody signed in), and where
+    /// to send Wake-on-LAN packets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addrs: Vec<SocketAddr>,
     /// Its network adapters' hardware addresses, to wake it up.
@@ -85,6 +86,14 @@ impl PairedStore {
         entry.addrs.retain(|a| *a != addr);
         entry.addrs.insert(0, addr);
         entry.addrs.truncate(ADDRS_KEPT);
+        self.save()
+    }
+
+    /// Has a paired computer listen at `addrs` before, and nowhere else.
+    #[cfg(test)]
+    pub fn set_addrs(&mut self, id: &DeviceId, addrs: Vec<SocketAddr>) -> Result<()> {
+        let Some(entry) = self.computers.get_mut(&id.to_hex()) else { return Ok(()) };
+        entry.addrs = addrs;
         self.save()
     }
 

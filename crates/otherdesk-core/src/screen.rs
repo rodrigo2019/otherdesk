@@ -206,7 +206,7 @@ mod tests {
     use super::*;
     use crate::node::Status;
     use crate::node::tests::status_of;
-    use crate::node::tests::{pair, wait_for};
+    use crate::node::tests::{not_redialed, pair, wait_for};
     use crate::node::{Node, NodeConfig};
     use crate::settings::Settings;
     use otherdesk_platform::{Frame, InputEvent, MemoryDesktops, MemoryScreens, MemoryViewer, MouseButton, Shortcut};
@@ -629,6 +629,7 @@ mod tests {
             SCREEN_PORTS.lock().unwrap().push((host.id, addr.port()));
             a.0.state().paired.insert(host.id, host.name.clone()).unwrap();
             a.0.state().paired.remember_addr(&host.id, addr).unwrap();
+            not_redialed(&a, host.id);
             a.set_desktop(&desks.id(1), Some(host.id)).unwrap();
             desks.switch_to(1);
             listener.set_nonblocking(true).unwrap();
@@ -1213,6 +1214,7 @@ mod tests {
         SCREEN_PORTS.lock().unwrap().push((id, addr.port()));
         a.0.state().paired.insert(id, old.name.clone()).unwrap();
         a.0.state().paired.remember_addr(&id, addr).unwrap();
+        not_redialed(&a, id);
         let host = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -1826,6 +1828,7 @@ mod tests {
         SCREEN_PORTS.lock().unwrap().push((host.id, addr.port()));
         a.0.state().paired.insert(host.id, host.name.clone()).unwrap();
         a.0.state().paired.remember_addr(&host.id, addr).unwrap();
+        not_redialed(&a, host.id);
         a.set_desktop(&desks.id(1), Some(host.id)).unwrap();
         desks.switch_to(1);
         let (tcp, _) = listener.accept().unwrap();

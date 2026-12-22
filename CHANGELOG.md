@@ -17,6 +17,11 @@ What people using the app see of each version is in
 
 - The relay's certificate may also come from an authority this Windows trusts, such as the company's whose proxy inspects HTTPS. What paired computers send each other stays encrypted end to end, inside.
 
+### Fixed
+
+- After a restart, Otherdesk reconnects by itself to a paired computer that automatic discovery doesn't see, such as across a VPN or between subnets, at the last local network addresses it kept for it. Before, someone had to connect by address again. These addresses are tried every 15 seconds at most. While Otherdesk can go over the internet, that is tried first, so old addresses don't hold it up.
+- A computer connected over the internet is also tried at those addresses, and moves to the local network when it answers there.
+
 ## [0.7.0] - 2026-12-21
 
 ### Security
