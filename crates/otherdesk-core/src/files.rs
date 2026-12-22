@@ -24,6 +24,14 @@ impl Listing {
     pub fn bytes(&self) -> u64 {
         self.entries.iter().map(|e| e.size).sum()
     }
+
+    /// What to tell other computers, and what to give them for it.
+    pub fn offer(self) -> (Vec<FileEntry>, Vec<Offered>) {
+        let offered = self.entries.iter().zip(self.paths);
+        let offered = offered.map(|(e, path)| Offered { path, dir: e.dir, size: e.size, modified: e.modified });
+        let offered = offered.collect();
+        (self.entries, offered)
+    }
 }
 
 /// Lists what was copied, folders before what is in them. Links to folders
@@ -46,7 +54,7 @@ fn add(path: &Path, rel: String, out: &mut Listing) -> Result<(), String> {
         return Err(format!("more than {MAX_ENTRIES} files and folders"));
     }
     let Ok(meta) = fs::metadata(path) else { return Ok(()) };
-    let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    let modified = modified(&meta);
     if meta.is_dir() {
         out.entries.push(FileEntry { path: rel.clone(), dir: true, size: 0, modified });
         out.paths.push(path.to_owned());
@@ -66,6 +74,30 @@ fn add(path: &Path, rel: String, out: &mut Listing) -> Result<(), String> {
         out.paths.push(path.to_owned());
     }
     Ok(())
+}
+
+/// A file offered to other computers, as it was when it was copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Offered {
+    path: PathBuf,
+    dir: bool,
+    size: u64,
+    modified: Option<u64>,
+}
+
+impl Offered {
+    /// Where the file is, if it is still what was offered. The other
+    /// computer was told its size, and would paste only that much of it.
+    pub fn unchanged(self) -> Option<PathBuf> {
+        let meta = fs::metadata(&self.path).ok()?;
+        let same = !self.dir && !meta.is_dir() && meta.len() == self.size && modified(&meta) == self.modified;
+        same.then_some(self.path)
+    }
+}
+
+/// When a file was last changed, in milliseconds since 1970.
+fn modified(meta: &fs::Metadata) -> Option<u64> {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64)
 }
 
 /// Turns the list another computer sent into files to paste, renaming what

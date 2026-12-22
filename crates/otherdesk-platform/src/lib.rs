@@ -21,7 +21,7 @@ mod sound;
 #[cfg(windows)]
 mod win32;
 
-pub use clipboard::{ClipData, Clipboard, FileSource, Image, MemoryClipboard, VirtualFile, system_clipboard};
+pub use clipboard::{ClipData, Clipboard, FileSource, FilesPut, Image, MemoryClipboard, VirtualFile, system_clipboard};
 pub use desktops::{Desktop, DesktopEditor, DesktopId, Desktops, MemoryDesktops, system_desktops};
 pub use drives::{
     DriveMounter, DriveSource, MountedDrive, can_delete, disk_space, drive_label, local_drives, set_attributes,
