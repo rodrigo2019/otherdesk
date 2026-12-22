@@ -156,7 +156,7 @@ pub fn causes(p: &Palette) -> El {
     col()
         .key("causes")
         .role("list")
-        .label("What to check")
+        .label("Reasons a computer may not show")
         .w_full()
         .px(16.0)
         .py(14.0)

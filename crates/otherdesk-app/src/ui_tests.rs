@@ -60,7 +60,7 @@ fn the_pairing_dialog_holds_the_window_until_it_is_answered() {
     assert!(!shows(&w, "107 556"), "one code at a time");
     assert!(shows(&w, "1 more computer wants to pair"));
     // A key pressed as it appears confirms nothing.
-    assert_eq!(w.presented_focus_key().as_deref(), Some("code"));
+    assert_eq!(w.presented_focus_key(), Some("code"));
     // The pages stay behind it.
     let mut ui_page = None;
     w.update(|s, tx| {
@@ -105,10 +105,10 @@ fn unpairing_and_updating_ask_first() {
     let (unpair, update) = (format!("unpair/{}", hex(0x62)), format!("update/{}", hex(0x62)));
     click(&mut w, &unpair);
     assert!(shows(&w, "Both computers forget each other"));
-    assert_eq!(w.presented_focus_key().as_deref(), Some("confirm/cancel"));
+    assert_eq!(w.presented_focus_key(), Some("confirm/cancel"));
     press(&mut w, Key::Escape);
     assert!(!shows(&w, "forget each other"));
-    assert_eq!(w.presented_focus_key().as_deref(), Some(unpair.as_str()));
+    assert_eq!(w.presented_focus_key(), Some(unpair.as_str()));
     // A computer that isn't connected can't be told now.
     click(&mut w, &format!("unpair/{}", hex(0x51)));
     assert!(shows(&w, "finds out the next time"));
