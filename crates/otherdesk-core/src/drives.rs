@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use otherdesk_platform::{DriveSource, MountedDrive};
 use otherdesk_proto::{
-    FsError, FsInfo, FsOk, FsOp, FsReply, FsRequest, Message, PROTOCOL_VERSION, read_fs_reply, read_fs_request,
-    read_message, write_fs_reply, write_fs_request, write_message,
+    FsError, FsInfo, FsOk, FsOp, FsReply, FsRequest, Message, PROTOCOL_VERSION, ProtoError, read_fs_reply,
+    read_fs_request, read_message, write_fs_reply, write_fs_request, write_message,
 };
 
 use crate::identity::DeviceId;
@@ -38,6 +38,15 @@ const WORKERS: usize = 8;
 const MAX_OPEN: usize = 10_000;
 /// Most bytes one read answers with; Explorer asks for far less.
 const MAX_READ: u32 = 16 << 20;
+/// How long to wait before connecting again to drives whose connection was
+/// lost, or couldn't be made: longer each time, and then the last.
+const AGAIN: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
 /// Marks a link in [`FsInfo::attributes`] (Windows'
 /// `FILE_ATTRIBUTE_REPARSE_POINT`): a junction, symlink or mounted volume.
 /// The rest of its details are those of what it points to.
@@ -60,6 +69,9 @@ pub enum DriveState {
 pub(crate) struct Mount {
     /// The connection they came with: a newer one replaces them.
     pub(crate) serial: u64,
+    /// Which try at showing them this is: an older one's outcome is not
+    /// for here.
+    attempt: u64,
     pub(crate) state: DriveState,
     drive: Option<Box<dyn MountedDrive>>,
 }
@@ -75,7 +87,10 @@ pub(crate) fn offered(inner: &Arc<Inner>, peer: DeviceId, serial: u64, open: boo
     if !open {
         return forget(inner, peer, None);
     }
-    let Some(mounter) = inner.mounter.clone() else { return };
+    if inner.mounter.is_none() {
+        return;
+    }
+    let attempt = inner.next_serial.fetch_add(1, Ordering::SeqCst);
     let (name, replaced) = {
         let mut st = inner.state();
         let Some(session) = st.sessions.get(&peer).filter(|s| s.serial == serial && s.phase == Phase::Connected) else {
@@ -86,35 +101,101 @@ pub(crate) fn offered(inner: &Arc<Inner>, peer: DeviceId, serial: u64, open: boo
         if st.mounts.get(&peer).is_some_and(|m| m.serial == serial && !matches!(m.state, DriveState::Failed(_))) {
             return;
         }
-        let replaced = st.mounts.insert(peer, Mount { serial, state: DriveState::Opening, drive: None });
+        let replaced = st.mounts.insert(peer, Mount { serial, attempt, state: DriveState::Opening, drive: None });
         (name, replaced)
     };
     // Unmounting waits for operations under way: not with the state locked.
     drop(replaced);
     inner.changed();
+    show(inner, peer, name, attempt, false);
+}
+
+/// Connects to a paired computer's drives and shows them, as try `attempt`.
+/// Goes on trying to connect until something else takes its place; `lost`
+/// drives start with a wait.
+fn show(inner: &Arc<Inner>, peer: DeviceId, name: String, attempt: u64, lost: bool) {
     let weak = Arc::downgrade(inner);
     spawn("otherdesk-mount", move || {
-        let Some(inner) = weak.upgrade() else { return };
-        let result = DriveClient::connect(&inner, peer)
-            .and_then(|client| mounter.mount(&name, client).map_err(|e| e.to_string()));
-        let mut stale = None;
-        {
-            let mut st = inner.state();
-            match st.mounts.get_mut(&peer) {
-                Some(m) if m.serial == serial && m.state == DriveState::Opening => match result {
-                    Ok(drive) => {
-                        m.state = DriveState::Ready(drive.path());
-                        m.drive = Some(drive);
-                    }
-                    Err(e) => m.state = DriveState::Failed(e),
-                },
-                // Taken back, or the connection changed, meanwhile.
-                _ => stale = result.ok(),
-            }
+        let mut waits = AGAIN.into_iter().chain(std::iter::repeat(AGAIN[AGAIN.len() - 1]));
+        if lost {
+            std::thread::sleep(waits.next().expect("goes on forever"));
         }
-        drop(stale);
-        inner.changed();
+        loop {
+            let Some(inner) = weak.upgrade() else { return };
+            let current = |st: &crate::node::State| st.mounts.get(&peer).is_some_and(|m| m.attempt == attempt);
+            let Some(mounter) = inner.mounter.clone().filter(|_| current(&inner.state())) else { return };
+            let client = DriveClient::connect(&inner, peer);
+            // Only connecting is tried again: what keeps drives from being
+            // shown here (WinFsp missing, say) doesn't pass by itself.
+            let again = client.is_err();
+            let result = client.and_then(|client| {
+                let drive = mounter.mount(&name, client.clone()).map_err(|e| e.to_string())?;
+                Ok((drive, client))
+            });
+            let mut stale = None;
+            let mut shown = None;
+            let changed = {
+                let mut st = inner.state();
+                match st.mounts.get_mut(&peer).filter(|m| m.attempt == attempt) {
+                    Some(m) => {
+                        let state = match result {
+                            Ok((drive, client)) => {
+                                let path = drive.path();
+                                m.drive = Some(drive);
+                                shown = Some(client);
+                                DriveState::Ready(path)
+                            }
+                            Err(e) => DriveState::Failed(e),
+                        };
+                        let changed = m.state != state;
+                        m.state = state;
+                        changed
+                    }
+                    // Taken back, or the connection changed, meanwhile.
+                    None => {
+                        stale = result.ok();
+                        false
+                    }
+                }
+            };
+            drop(stale);
+            if changed {
+                inner.changed();
+            }
+            if let Some(client) = shown {
+                let weak = weak.clone();
+                client.when_closed(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        lost_connection(&inner, peer, attempt);
+                    }
+                });
+                return;
+            }
+            if !again {
+                return;
+            }
+            drop(inner);
+            std::thread::sleep(waits.next().expect("goes on forever"));
+        }
     });
+}
+
+/// The connection to drives shown here by try `attempt` closed: they go,
+/// and come back once there is a new one. When the computer itself is gone,
+/// [`forget`] follows.
+fn lost_connection(inner: &Arc<Inner>, peer: DeviceId, attempt: u64) {
+    let next = inner.next_serial.fetch_add(1, Ordering::SeqCst);
+    let (drive, name) = {
+        let mut st = inner.state();
+        let Some(name) = st.sessions.get(&peer).map(|s| s.name.clone()) else { return };
+        let Some(m) = st.mounts.get_mut(&peer).filter(|m| m.attempt == attempt) else { return };
+        m.attempt = next;
+        m.state = DriveState::Opening;
+        (m.drive.take(), name)
+    };
+    drop(drive);
+    inner.changed();
+    show(inner, peer, name, next, true);
 }
 
 /// Removes a paired computer's drives from here: all of them, or only
@@ -154,6 +235,8 @@ pub(crate) fn forget_all(inner: &Inner) {
 /// A connection to another computer's drives.
 pub(crate) struct DriveClient {
     writer: Mutex<SecureWriter>,
+    /// The connection itself, to close it while someone is writing to it.
+    tcp: TcpStream,
     shared: Arc<Waiting>,
     next: AtomicU64,
 }
@@ -166,6 +249,8 @@ type Reply = (Result<FsOk, FsError>, Vec<u8>);
 struct Waiting {
     replies: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
     closed: AtomicBool,
+    /// What to do once the connection closes.
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Waiting {
@@ -173,6 +258,16 @@ impl Waiting {
         self.closed.store(true, Ordering::SeqCst);
         // Dropping the senders wakes everyone still waiting.
         lock(&self.replies).clear();
+    }
+
+    /// Runs what was to be done once closed, if it is, and only once.
+    fn closed(&self) {
+        if self.closed.load(Ordering::SeqCst) {
+            let then = lock(&self.then).take();
+            if let Some(then) = then {
+                then();
+            }
+        }
     }
 }
 
@@ -209,9 +304,16 @@ impl DriveClient {
         let _ = ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT));
         let _ = ch.reader.tcp().set_write_timeout(Some(CALL_TIMEOUT));
 
+        Self::over(ch).map_err(|e| e.to_string())
+    }
+
+    /// Sends requests over `ch`, a connection to another computer's drives.
+    fn over(ch: Channel) -> io::Result<Arc<DriveClient>> {
         let shared = Arc::new(Waiting::default());
+        let tcp = ch.reader.tcp().try_clone()?;
         let client =
-            Arc::new(DriveClient { writer: Mutex::new(ch.writer), shared: shared.clone(), next: AtomicU64::new(1) });
+            DriveClient { writer: Mutex::new(ch.writer), tcp, shared: shared.clone(), next: AtomicU64::new(1) };
+        let client = Arc::new(client);
         let mut reader = ch.reader;
         spawn("otherdesk-drives-in", move || {
             while let Ok((reply, data)) = read_fs_reply(&mut reader) {
@@ -220,10 +322,18 @@ impl DriveClient {
                 }
             }
             shared.close();
+            shared.closed();
         });
         let weak = Arc::downgrade(&client);
         spawn("otherdesk-drives-ping", move || ping_loop(weak));
         Ok(client)
+    }
+
+    /// Runs `then` when the connection closes, however it does, or now if it
+    /// has.
+    fn when_closed(&self, then: impl FnOnce() + Send + 'static) {
+        *lock(&self.shared.then) = Some(Box::new(then));
+        self.shared.closed();
     }
 }
 
@@ -235,15 +345,14 @@ fn ping_loop(client: Weak<DriveClient>) {
             return;
         }
         if client.call(FsOp::Ping, &[]).is_err() {
-            lock(&client.writer).shutdown();
-            return;
+            return client.close();
         }
     }
 }
 
 impl Drop for DriveClient {
     fn drop(&mut self) {
-        lock(&self.writer).shutdown();
+        self.close();
     }
 }
 
@@ -256,16 +365,19 @@ impl DriveSource for DriveClient {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         lock(&self.shared.replies).insert(id, tx);
-        let sent = {
-            let mut w = lock(&self.writer);
-            let sent = write_fs_request(&mut *w, &FsRequest { id, op }, data);
-            if sent.is_err() {
-                w.shutdown();
-            }
-            sent
-        };
-        if sent.is_err() {
+        // Closed since we looked: nobody would answer.
+        if self.shared.closed.load(Ordering::SeqCst) {
             lock(&self.shared.replies).remove(&id);
+            return Err(lost());
+        }
+        let sent = write_fs_request(&mut *lock(&self.writer), &FsRequest { id, op }, data);
+        if let Err(e) = sent {
+            lock(&self.shared.replies).remove(&id);
+            // Nothing was sent of a request that is too large.
+            if let ProtoError::TooLarge(_) = e {
+                return Err(FsError::Other(e.to_string()));
+            }
+            self.close();
             return Err(lost());
         }
         match rx.recv_timeout(CALL_TIMEOUT) {
@@ -276,6 +388,12 @@ impl DriveSource for DriveClient {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(lost()),
         }
+    }
+
+    fn close(&self) {
+        self.shared.close();
+        // Wakes the reader, and a writer the other computer keeps waiting.
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -313,12 +431,9 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel) {
             loop {
                 let next = lock(&rx).recv();
                 let Ok((request, data)) = next else { return };
-                let (result, out) = match local.run(request.op, &data) {
-                    Ok((ok, out)) => (Ok(ok), out),
-                    Err(e) => (Err(e), Vec::new()),
-                };
+                let answer = local.run(request.op, &data);
                 let mut w = lock(&writer);
-                if write_fs_reply(&mut *w, &FsReply { id: request.id, result }, &out).is_err() {
+                if reply(&mut *w, request.id, answer).is_err() {
                     w.shutdown();
                 }
             }
@@ -337,6 +452,23 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel) {
     lock(&writer).shutdown();
     inner.state().browsers.retain(|(s, _)| *s != serial);
     inner.changed();
+}
+
+/// Answers request `id`. An answer too large to send becomes an error: the
+/// folder with a million files doesn't open, and everything else goes on.
+fn reply(w: &mut impl io::Write, id: u64, answer: Answer) -> Result<(), ProtoError> {
+    let (result, data) = match answer {
+        Ok((ok, data)) => (Ok(ok), data),
+        Err(e) => (Err(e), Vec::new()),
+    };
+    match write_fs_reply(w, &FsReply { id, result }, &data) {
+        // Found out before anything was sent.
+        Err(ProtoError::TooLarge(_)) => {
+            let error = FsError::Other("there is too much in that folder to show it from here".into());
+            write_fs_reply(w, &FsReply { id, result: Err(error) }, &[])
+        }
+        sent => sent,
+    }
 }
 
 /// This computer's files, as one connection uses them.
@@ -993,6 +1125,65 @@ mod tests {
         a.pair_address(addr(&b));
         wait_for("B's drives to come back", || matches!(drive_of(&a, &b), Some(DriveState::Ready(_))));
         assert_eq!(mounter.mounted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drives_come_back_when_only_their_connection_closes() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mounter = Arc::new(FakeMounter::default());
+        let a = node(ha.path(), "desk-a", Some(mounter.clone()));
+        let b = node(hb.path(), "desk-b", None);
+        share_drives(&b, true);
+        pair(&a, &b);
+        let ready = || drive_of(&a, &b) == Some(DriveState::Ready("Z:".into()));
+        wait_for("B's drives to show on A", ready);
+        let source = lock(&mounter.sources)[0].clone();
+        assert!(source.call(FsOp::Ping, &[]).is_ok());
+
+        // As when the network drops it, or the other computer does.
+        source.close();
+        assert!(source.call(FsOp::Ping, &[]).is_err());
+        wait_for("A to notice", || !ready() || lock(&mounter.sources).len() > 1);
+        wait_for("B's drives to come back", || ready() && lock(&mounter.sources).len() > 1);
+        assert_eq!(mounter.mounted.load(Ordering::SeqCst), 1, "in place of the ones that went");
+        let source = lock(&mounter.sources)[1].clone();
+        assert!(source.call(FsOp::Ping, &[]).is_ok());
+    }
+
+    #[test]
+    fn closing_ends_calls_that_wait() {
+        // A computer that takes requests and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (node(ha.path(), "desk-a", None), node(hb.path(), "desk-b", None));
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let theirs = b.0.clone();
+        let other = std::thread::spawn(move || secure::accept(listener.accept().unwrap().0, &theirs.me).unwrap());
+        let ch = secure::connect(tcp, &a.0.me).unwrap();
+        let _other = other.join().unwrap();
+        let client = DriveClient::over(ch).unwrap();
+        let waiting = client.clone();
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || drop(done.send(waiting.call(FsOp::Ping, &[]))));
+        while lock(&client.shared.replies).is_empty() {
+            std::thread::yield_now();
+        }
+        client.close();
+        let answer = result.recv_timeout(Duration::from_secs(5)).expect("not to wait for the answer");
+        assert!(matches!(answer, Err(FsError::Other(_))));
+    }
+
+    #[test]
+    fn a_folder_too_large_to_send_is_an_error() {
+        let name = "n".repeat(1 << 20);
+        let entries = (0..70).map(|_| folder(name.clone())).collect();
+        let mut sent = Vec::new();
+        reply(&mut sent, 7, Ok((FsOk::List(entries), Vec::new()))).unwrap();
+        reply(&mut sent, 8, Ok((FsOk::Done, Vec::new()))).unwrap();
+        let mut sent = &sent[..];
+        let (refused, _) = read_fs_reply(&mut sent).unwrap();
+        assert!(matches!(refused, FsReply { id: 7, result: Err(FsError::Other(_)) }));
+        assert_eq!(read_fs_reply(&mut sent).unwrap().0, FsReply { id: 8, result: Ok(FsOk::Done) });
     }
 
     #[test]
