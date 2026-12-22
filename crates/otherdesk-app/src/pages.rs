@@ -5,8 +5,8 @@ use std::net::IpAddr;
 
 use otherdesk_core::{
     Acceleration, Adaptive, Chroma, Computer, DeviceId, DriveState, Engine, FrameRate, InternetStatus, Link,
-    N0_SERVERS, PROTOCOL_VERSION, Quality, RemoteUpdate, Settings, Snapshot, Status, StreamProfile, StreamQuality,
-    StreamSettings, Streaming, UpdateReply, VideoCodec, Wake, megabits, millis,
+    N0_SERVERS, PROTOCOL_VERSION, Problem, Quality, RemoteUpdate, Settings, Snapshot, Status, StreamProfile,
+    StreamQuality, StreamSettings, Streaming, UpdateReply, VideoCodec, Wake, megabits, millis,
 };
 use otherdesk_update::{Download, is_newer};
 use rune::{Align, Color, El, Tx, col, el, icon, row, text, text_input};
@@ -18,7 +18,7 @@ use crate::widgets::{
     Act, Kind, Presence, act, button, button_with, caption, choice_row, computer_tile, group, heading, item, live_line,
     presence, section, segmented, signal_meter, switch_row, title,
 };
-use crate::{Service, Ui, diagnostics, log};
+use crate::{Confirm, Service, Ui, diagnostics, find, log, sentence};
 
 type Page = (Option<String>, Vec<El>);
 
@@ -28,7 +28,7 @@ fn note(p: &Palette, key: &str, words: &str) -> El {
 
 // Overview
 
-pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+pub fn overview(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     let mut sections = Vec::new();
     let paired: Vec<&Computer> = net.computers.iter().filter(|c| c.status.is_paired()).collect();
 
@@ -40,7 +40,7 @@ pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
         ));
     }
 
-    let mut rows: Vec<El> = paired.iter().map(|c| paired_row(p, net, c)).collect();
+    let mut rows: Vec<El> = paired.iter().map(|c| paired_row(s, p, net, c)).collect();
     // A paired computer that isn't here may be on another network: say why
     // it isn't reached there, when that is something to set here.
     if paired.iter().any(|c| c.status != Status::Connected && c.addresses.is_empty())
@@ -56,7 +56,7 @@ pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
                 "internet/open",
                 if net.me.internet == InternetStatus::Off { "Turn on…" } else { "See why" },
                 Kind::Secondary,
-                act(|s, _| s.page = Tab::ThisComputer),
+                act(|s, _| s.go(Tab::ThisComputer)),
             )),
         ));
     }
@@ -70,32 +70,54 @@ pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
         },
     ));
 
-    let nearby: Vec<El> = net
+    let mut nearby: Vec<El> = net
         .computers
         .iter()
-        .filter(|c| matches!(c.status, Status::Found | Status::Connecting))
+        .filter(|c| matches!(c.status, Status::Found | Status::Connecting) || s.pairing.is_quiet(c.id))
         .map(|c| nearby_row(p, c))
         .collect();
-    sections.push(section(
-        "nearby",
-        Some(heading(p, "nearby", "On this network", None)),
-        if nearby.is_empty() { group(p, "nearby", vec![searching(p)]) } else { group(p, "nearby", nearby) },
-    ));
+    let none = nearby.is_empty();
+    if none {
+        nearby.push(find::searching(p, s.find.looked_long));
+    }
+    // Nothing at all to work with yet: say what may be in the way. Else it's
+    // there for whoever misses one.
+    if s.find.looked_long {
+        if none && paired.is_empty() {
+            nearby.extend([find::causes(p), find::by_address(s, p, net)]);
+        } else {
+            nearby.push(find_help(s, p));
+            if s.find.open {
+                nearby.extend([find::causes(p), find::by_address(s, p, net)]);
+            }
+        }
+    }
+    sections.push(section("nearby", Some(heading(p, "nearby", "On this network", None)), group(p, "nearby", nearby)));
 
     (Some("Turn a virtual desktop into another computer.".into()), sections)
 }
 
-fn searching(p: &Palette) -> El {
+fn find_help(s: &Ui, p: &Palette) -> El {
+    let open = s.find.open;
     item(
-        "searching",
-        Some(el().size(32.0, 32.0).center().child(icon(&icons::WIFI, 18.0).color(p.text3)).a11y_hidden()),
-        caption(p, "Looking for other computers running Otherdesk…"),
+        "find",
         None,
+        caption(p, "Not seeing a computer you expect?"),
         None,
+        Some(
+            button(
+                p,
+                "find/help",
+                if open { "Hide" } else { "What to check" },
+                Kind::Quiet,
+                act(move |s, _| s.find.open = !open),
+            )
+            .expanded(open),
+        ),
     )
 }
 
-fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
+fn paired_row(s: &Ui, p: &Palette, net: &Snapshot, c: &Computer) -> El {
     let id = c.id;
     let key = id.to_hex();
     let (state, words) = match c.status {
@@ -145,6 +167,11 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
             p.text3,
         ));
     }
+    // Off or away is usual, and its line says so already; what its version
+    // means is said above.
+    if let Some(problem @ (Problem::NotSaved(_) | Problem::DifferentComputer | Problem::Failed(_))) = &c.problem {
+        more.push((sentence(&problem.to_string()), p.amber));
+    }
     let line = if more.is_empty() {
         line
     } else {
@@ -173,7 +200,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
                 &format!("update/{key}"),
                 "Update it",
                 kind,
-                act(move |s, _| s.update_remote(id)),
+                act(move |s, tx| ask_first(s, tx, Confirm::Update(id))),
             ));
         }
         Offer::UpdateThisOne => {
@@ -183,7 +210,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
                 "Update this one",
                 Kind::Primary,
                 act(|s, _| {
-                    s.page = Tab::ThisComputer;
+                    s.go(Tab::ThisComputer);
                     if let Some(updates) = &s.updates {
                         updates.check_now();
                     }
@@ -206,16 +233,99 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
         &format!("unpair/{key}"),
         "Unpair",
         Kind::Quiet,
-        act(move |s, _| s.with_node_apart(move |n| n.unpair(id))),
+        act(move |s, tx| ask_first(s, tx, Confirm::Unpair(id))),
     ));
 
-    item(
+    let row = item(
         &format!("computer/{key}"),
         Some(computer_tile(p, c.status == Status::Connected)),
         text(c.name.clone()).font(ty::STRONG).color(p.text).truncate(),
         Some(line),
         Some(actions),
-    )
+    );
+    match s.confirm {
+        Some(confirm @ (Confirm::Unpair(asked) | Confirm::Update(asked))) if asked == id => {
+            col().key(format!("computer/{key}/asks")).w_full().child(row).child(confirm_strip(p, c, confirm))
+        }
+        _ => row,
+    }
+}
+
+/// Asks under the computer's row whether to do `what`. Focus goes to the
+/// answer that changes nothing.
+fn ask_first(s: &mut Ui, tx: &mut Tx, what: Confirm) {
+    s.error = None;
+    s.confirm = Some(what);
+    tx.focus_when_shown("confirm/cancel", true);
+}
+
+fn confirm_strip(p: &Palette, c: &Computer, what: Confirm) -> El {
+    let (id, key, name) = (c.id, c.id.to_hex(), &c.name);
+    let (words, yes, trigger) = match what {
+        Confirm::Unpair(_) if c.status == Status::Connected => (
+            format!(
+                "Unpair {name}? Both computers forget each other. To connect them again, you pair them with a new code."
+            ),
+            "Unpair",
+            format!("unpair/{key}"),
+        ),
+        Confirm::Unpair(_) => (
+            format!(
+                "Unpair {name}? This computer forgets it now, and {name} finds out the next time it tries to connect. To connect them again, you pair them with a new code."
+            ),
+            "Unpair",
+            format!("unpair/{key}"),
+        ),
+        Confirm::Update(_) => (
+            format!(
+                "Update Otherdesk on {name}? It can close there for a minute or two, ending what is open between the two computers. Windows may ask whoever is there to allow it."
+            ),
+            "Update it",
+            format!("update/{key}"),
+        ),
+    };
+    let back = trigger.clone();
+    col()
+        .key("confirm")
+        .role("alertdialog")
+        .label(words.clone())
+        .w_full()
+        .pl(60.0)
+        .pr(16.0)
+        .pb(14.0)
+        .gap(10.0)
+        .on_escape(move |s: &mut Ui, tx| {
+            s.confirm = None;
+            tx.focus(back.clone(), true);
+        })
+        .child(text(words).w_full().wrap().font(ty::BODY).color(p.text))
+        .child(
+            row()
+                .gap(8.0)
+                .child(button(
+                    p,
+                    "confirm/yes",
+                    yes,
+                    Kind::Primary,
+                    act(move |s, _| {
+                        s.confirm = None;
+                        match what {
+                            Confirm::Unpair(_) => s.with_node_apart(move |n| n.unpair(id)),
+                            Confirm::Update(_) => s.update_remote(id),
+                        }
+                    }),
+                ))
+                .child(button(
+                    p,
+                    "confirm/cancel",
+                    "Cancel",
+                    Kind::Secondary,
+                    act(move |s, tx| {
+                        s.confirm = None;
+                        tx.focus(trigger.clone(), false);
+                    }),
+                )),
+        )
 }
 
 /// What a paired computer's Otherdesk is to this one's, and what to do.
@@ -317,27 +427,59 @@ fn versions(c: &Computer) -> Versions {
 fn nearby_row(p: &Palette, c: &Computer) -> El {
     let id = c.id;
     let key = id.to_hex();
-    let (line, action) = if c.status == Status::Connecting {
-        (
+    let words = |words: String, color: Color| text(words).w_full().wrap().font(ty::CAPTION).color(color);
+    let (line, action) = match (c.status, &c.problem) {
+        (Status::Connecting, _) => (
             row()
                 .gap(7.0)
                 .center_y()
                 .child(presence(p, Presence::Reaching))
                 .child(text("Connecting…").font(ty::CAPTION).color(p.text2)),
-            None,
-        )
-    } else {
-        let addr = c.addresses.first().map(|a| a.ip().to_string()).unwrap_or_default();
-        (
-            row().child(text(addr).font(ty::CAPTION).color(p.text2)),
             Some(button(
                 p,
-                &format!("pair/{key}"),
-                "Pair",
-                Kind::Primary,
-                act(move |s, _| s.with_node_apart(move |n| n.pair(id))),
+                &format!("pair/cancel/{key}"),
+                "Cancel",
+                Kind::Quiet,
+                act(move |s, _| s.decline_pairing(id)),
             )),
-        )
+        ),
+        // Declined a moment ago: it doesn't take the window over.
+        (Status::Pairing { .. }, _) => (
+            words("Wants to pair again. You declined it a moment ago.".into(), p.text2),
+            Some(
+                row()
+                    .gap(4.0)
+                    .child(button(
+                        p,
+                        &format!("pair/show/{key}"),
+                        "Show code",
+                        Kind::Secondary,
+                        act(move |s, _| s.pairing.show(id)),
+                    ))
+                    .child(button(
+                        p,
+                        &format!("pair/decline/{key}"),
+                        "Decline",
+                        Kind::Quiet,
+                        act(move |s, _| s.decline_pairing(id)),
+                    )),
+            ),
+        ),
+        // Pressing Pair can't help until one of the two is updated.
+        (_, Some(problem @ Problem::Incompatible { .. })) => (words(sentence(&problem.to_string()), p.amber), None),
+        (_, problem) => {
+            let addr = c.addresses.first().map(|a| a.ip().to_string()).unwrap_or_default();
+            let line = match problem {
+                Some(problem) => words(format!("Couldn't pair: {problem}."), p.amber),
+                None => words(addr, p.text2),
+            };
+            let label = if problem.is_some() { "Try again" } else { "Pair" };
+            let pair = act(move |s, _| {
+                s.pairing.want(id, std::time::Instant::now());
+                s.with_node_apart(move |n| n.pair(id));
+            });
+            (line, Some(button(p, &format!("pair/{key}"), label, Kind::Primary, pair)))
+        }
     };
     item(
         &format!("computer/{key}"),
@@ -1332,7 +1474,14 @@ fn internet_section(s: &Ui, p: &Palette, net: &Snapshot) -> El {
                 s.set_internet(Some(N0_SERVERS.into()));
             }),
         ),
-        ("Your own relay".into(), via == Via::Own, act(|s, _| s.use_own_relay())),
+        (
+            "Your own relay".into(),
+            via == Via::Own,
+            act(|s, tx| {
+                s.own_relay = true;
+                tx.focus_when_shown("internet/relay", false);
+            }),
+        ),
     ];
     let about = match via {
         Via::Off => "Paired computers are reached on the local network only.",
@@ -1376,6 +1525,19 @@ fn internet_section(s: &Ui, p: &Palette, net: &Snapshot) -> El {
                 line.child(button(p, "internet/use", "Use this relay", Kind::Primary, act(|s, _| s.use_own_relay())));
         }
         rows.push(line);
+        // Choosing it changes nothing by itself.
+        let still = match setting {
+            None => {
+                Some("Nothing has changed yet: this computer stays off the internet until you use a relay's address.")
+            }
+            Some(N0_SERVERS) => {
+                Some("Nothing has changed yet: the public servers stay in use until you use a relay's address.")
+            }
+            Some(_) => None,
+        };
+        if let Some(words) = still {
+            rows.push(item("internet/still", None, caption(p, words).role("status"), None, None));
+        }
     }
 
     let server = match setting {

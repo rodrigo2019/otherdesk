@@ -19,11 +19,13 @@
 
 mod diagnostics;
 mod engine;
+mod find;
 mod home_lock;
 mod icons;
 mod launch;
 mod log;
 mod pages;
+mod pairing;
 mod shell;
 mod theme;
 mod tray;
@@ -39,13 +41,14 @@ use std::time::{Duration, Instant};
 use otherdesk_core::{
     Acceleration, Adaptive, Chroma, ClipboardActivity, Computer, Copied, DesktopId, DesktopView, DeviceId, DriveState,
     Engine as VideoEngine, Error, FrameRate, InternetStatus, Latency, Link, Me, N0_SERVERS, Node, PairingCode,
-    PeerVersion, RemoteUpdate, Settings, Snapshot, Status, StreamProfile, StreamQuality, Streaming, UpdateReply,
-    VideoCodec, VideoFormat, Wake,
+    PeerVersion, Problem, RemoteUpdate, Settings, Snapshot, Status, StreamProfile, StreamQuality, Streaming,
+    UpdateReply, VideoCodec, VideoFormat, Wake,
 };
 use otherdesk_update::{Download, Release, State as UpdateState, Updates};
 use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Pixels, TextEdit, Titlebar, Tx, WindowBackdrop, WindowOptions};
 
 use engine::Engine;
+use find::{Find, Trying};
 use launch::Launch;
 use shell::{Page, TITLEBAR_HEIGHT};
 
@@ -87,8 +90,21 @@ struct Ui {
     notes: Option<whats_new::Release>,
     /// "Copy diagnostics" was just pressed.
     copied: bool,
+    /// Who is asking to pair.
+    pairing: pairing::Queue,
+    /// What was pressed and asks to be sure first.
+    confirm: Option<Confirm>,
+    /// Finding computers that don't show by themselves.
+    find: Find,
     /// A sample scene (`--scene`, `--snap`): nothing it does is saved.
     sample: bool,
+}
+
+/// What one press shouldn't do: its row asks first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Confirm {
+    Unpair(DeviceId),
+    Update(DeviceId),
 }
 
 /// The Windows service that shows this computer's lock and sign-in screens
@@ -132,8 +148,61 @@ impl Ui {
             whats_new: false,
             notes: whats_new::notes_for(whats_new::VERSION),
             copied: false,
+            pairing: pairing::Queue::default(),
+            confirm: None,
+            find: Find::default(),
             sample: Launch::read(std::env::args_os().skip(1)).sample,
         }
+    }
+
+    /// Opens `page`, leaving behind what the last one said and asked.
+    fn go(&mut self, page: Page) {
+        self.page = page;
+        self.error = None;
+        self.confirm = None;
+        self.copied = false;
+        self.own_relay = false;
+        if self.whats_new {
+            whats_new::close(self);
+        }
+    }
+
+    fn is_pairing(&self) -> bool {
+        self.net.as_ref().is_some_and(|net| self.pairing.asking(net).is_some())
+    }
+
+    /// Shows Otherdesk as it is now. Says whether to open the window.
+    fn follow(&mut self, net: Snapshot) -> bool {
+        self.find.see(self.net.as_ref(), &net);
+        let open = self.pairing.see(&net, Instant::now());
+        // Nothing left to be sure about.
+        if let Some(Confirm::Unpair(id) | Confirm::Update(id)) = self.confirm
+            && !net.computers.iter().any(|c| c.id == id && c.status.is_paired())
+        {
+            self.confirm = None;
+        }
+        self.net = Some(net);
+        open
+    }
+
+    /// "Codes match": confirms the code that was on the screen, and no
+    /// other one that took its place since.
+    fn confirm_pairing(&mut self, id: DeviceId, shown: PairingCode) {
+        self.with_node_apart(move |n| {
+            let same = |c: &Computer| c.id == id && matches!(c.status, Status::Pairing { code, .. } if code == shown);
+            if n.snapshot().computers.iter().any(same) {
+                n.confirm(id);
+            }
+            Ok(())
+        });
+    }
+
+    fn decline_pairing(&mut self, id: DeviceId) {
+        self.pairing.decline(id, Instant::now());
+        self.with_node_apart(move |n| {
+            n.reject(id);
+            Ok(())
+        });
     }
 
     /// "Restart to update": starts the downloaded setup and quits, so it can
@@ -181,14 +250,17 @@ impl Ui {
     /// goes, so what comes of it isn't an error of the window's.
     fn update_remote(&mut self, id: DeviceId) {
         self.with_node_apart(move |n| {
+            // Its row says why it couldn't be asked.
             let _ = n.update_remote(id);
             Ok(())
         });
     }
 
     /// Changes something in Otherdesk, off the window's thread and after
-    /// the changes asked before. The window follows once it's done.
+    /// the changes asked before. The window follows once it's done. What
+    /// went wrong before is over.
     fn with_node(&mut self, f: impl FnOnce(&Node) -> Result<(), Error> + Send + 'static) {
+        self.error = None;
         if let Some(engine) = &self.engine {
             engine.ask(f);
         }
@@ -196,6 +268,7 @@ impl Ui {
 
     /// The same for what can take long, or mustn't wait for what does.
     fn with_node_apart(&mut self, f: impl FnOnce(&Node) -> Result<(), Error> + Send + 'static) {
+        self.error = None;
         if let Some(engine) = &self.engine {
             engine.ask_apart(f);
         }
@@ -208,13 +281,21 @@ impl Ui {
         self.with_node(|n| n.set_settings(Settings { internet: server, ..n.settings() }));
     }
 
-    /// "Your own relay": through the address typed, once there is one.
-    /// Until then nothing else is used in its place.
+    /// "Use this relay": through the address typed. Choosing "Your own
+    /// relay" alone changes nothing yet.
     fn use_own_relay(&mut self) {
-        self.own_relay = true;
         let typed = self.relay.text.trim().to_owned();
-        self.set_internet((!typed.is_empty()).then_some(typed));
+        if !typed.is_empty() {
+            self.set_internet(Some(typed));
+        }
     }
+}
+
+/// `words` as a sentence: with a capital and a full stop.
+fn sentence(words: &str) -> String {
+    let mut chars = words.trim().trim_end_matches('.').chars();
+    let first = chars.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+    format!("{first}{}.", chars.as_str())
 }
 
 /// The relay's address as people type it: `https://` and the last `/` are
@@ -249,15 +330,15 @@ fn change_service(install: bool) -> Result<(), String> {
 
 /// Ctrl/Cmd+W closes the window (Otherdesk stays in the tray), Ctrl/Cmd+Q
 /// quits, Ctrl/Cmd+1 to 5 open the pages in the sidebar's order, Escape
-/// closes What's New.
+/// closes What's New. The pairing dialog hears its own Escape.
 fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Command('w') => tx.close_window(),
         Key::Command('q') => tx.quit(),
         Key::Command(c @ '1'..='5') => {
-            s.page = Page::ALL[c as usize - '1' as usize];
-            if s.whats_new {
-                whats_new::close(s);
+            // Not from under a code being compared.
+            if !s.is_pairing() {
+                s.go(Page::ALL[c as usize - '1' as usize]);
             }
         }
         Key::Escape if s.whats_new => whats_new::close(s),
@@ -361,9 +442,17 @@ fn spec() -> AppSpec<Ui> {
         on_key: Some(on_key),
         scenes: &[
             ("empty", scene_empty),
+            ("nothing-found", scene_nothing_found),
+            ("connecting-by-address", scene_connecting_by_address),
             ("couldnt-start", scene_couldnt_start),
             ("computers", scene_computers),
             ("pairing", scene_pairing),
+            ("pairing-queue", scene_pairing_queue),
+            ("pairing-declined", scene_pairing_declined),
+            ("pairing-failed", scene_pairing_failed),
+            ("confirm-unpair", scene_confirm_unpair),
+            ("confirm-update", scene_confirm_update),
+            ("error", scene_error),
             ("screen", scene_screen),
             ("screen-advanced", scene_screen_advanced),
             ("screen-details", scene_screen_details),
@@ -374,6 +463,7 @@ fn spec() -> AppSpec<Ui> {
             ("this-computer", scene_this_computer),
             ("internet-off", scene_internet_off),
             ("internet-relay", scene_internet_relay),
+            ("internet-relay-new", scene_internet_relay_new),
             ("internet-away", scene_internet_away),
             ("other-versions", scene_other_versions),
             ("update-ready", scene_update_ready),
@@ -583,7 +673,72 @@ fn scene_pairing(s: &mut Ui) {
     if let Some(net) = &mut s.net {
         net.computers[2].status =
             Status::Pairing { code: PairingCode(482_913), confirmed_here: false, confirmed_there: true };
+        s.pairing.see(net, Instant::now());
     }
+}
+
+/// Another computer asks while the first one's code is being compared.
+fn scene_pairing_queue(s: &mut Ui) {
+    scene_pairing(s);
+    if let Some(net) = &mut s.net {
+        net.computers[3].status =
+            Status::Pairing { code: PairingCode(107_556), confirmed_here: false, confirmed_there: false };
+        s.pairing.see(net, Instant::now());
+    }
+}
+
+/// A computer that was just declined asks again.
+fn scene_pairing_declined(s: &mut Ui) {
+    scene_computers(s);
+    if let Some(net) = &mut s.net {
+        s.pairing.decline(net.computers[3].id, Instant::now());
+        net.computers[3].status =
+            Status::Pairing { code: PairingCode(107_556), confirmed_here: false, confirmed_there: false };
+        s.pairing.see(net, Instant::now());
+    }
+}
+
+/// Computers that couldn't be paired with, and why.
+fn scene_pairing_failed(s: &mut Ui) {
+    scene_computers(s);
+    if let Some(net) = &mut s.net {
+        net.computers[3].problem = Some(Problem::Unreachable);
+        net.computers[4] = Computer {
+            problem: Some(Problem::Incompatible { protocol: otherdesk_core::PROTOCOL_VERSION - 1 }),
+            ..sample("WORKSTATION", 0x84, "192.168.100.52", Status::Found)
+        };
+    }
+}
+
+fn scene_nothing_found(s: &mut Ui) {
+    scene_empty(s);
+    s.find.looked_long = true;
+}
+
+/// An address that didn't answer, with other computers around.
+fn scene_connecting_by_address(s: &mut Ui) {
+    scene_computers(s);
+    s.find.looked_long = true;
+    s.find.open = true;
+    s.find.address = TextEdit::new("192.168.1.20");
+    s.find.trying = Trying::Failed(
+        "Nothing answers at 192.168.1.20. Check the address, that Otherdesk is running there, and its firewall.".into(),
+    );
+}
+
+fn scene_confirm_unpair(s: &mut Ui) {
+    scene_computers(s);
+    s.confirm = Some(Confirm::Unpair(DeviceId([0x51; 32])));
+}
+
+fn scene_confirm_update(s: &mut Ui) {
+    scene_other_versions(s);
+    s.confirm = Some(Confirm::Update(DeviceId([0x62; 32])));
+}
+
+fn scene_error(s: &mut Ui) {
+    scene_computers(s);
+    s.error = Some(sentence("that computer isn't on the network right now"));
 }
 
 fn scene_screen(s: &mut Ui) {
@@ -685,12 +840,17 @@ fn scene_internet_off(s: &mut Ui) {
 /// in its place.
 fn scene_internet_relay(s: &mut Ui) {
     scene_this_computer(s);
-    s.own_relay = true;
     s.relay = TextEdit::new("relay.example.com");
     if let Some(net) = &mut s.net {
         net.settings.internet = Some("https://relay.example.org/".into());
         net.me.internet = InternetStatus::Unreachable("can't reach relay.example.org".into());
     }
+}
+
+/// "Your own relay" chosen, and no address in use yet.
+fn scene_internet_relay_new(s: &mut Ui) {
+    scene_this_computer(s);
+    s.own_relay = true;
 }
 
 /// The internet on, and a paired computer that never said how to reach it

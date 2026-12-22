@@ -15,6 +15,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::identity::{DeviceId, Identity};
 use crate::{Error, Result};
@@ -53,15 +54,22 @@ pub struct Channel {
 
 /// Runs the handshake as the side that dialed.
 pub fn connect(tcp: TcpStream, me: &Identity) -> Result<Channel> {
-    handshake(tcp, me, true)
+    handshake(tcp, me, true, None)
 }
 
 /// Runs the handshake as the side that was dialed.
 pub fn accept(tcp: TcpStream, me: &Identity) -> Result<Channel> {
-    handshake(tcp, me, false)
+    handshake(tcp, me, false, None)
 }
 
-fn handshake(mut tcp: TcpStream, me: &Identity, initiator: bool) -> Result<Channel> {
+/// [`connect`] or [`accept`], where everything read has to arrive by
+/// `deadline`, however slowly it trickles in: until
+/// [`SecureReader::no_deadline`].
+pub(crate) fn set_up(tcp: TcpStream, me: &Identity, dialed: bool, deadline: Instant) -> Result<Channel> {
+    handshake(tcp, me, dialed, Some(deadline))
+}
+
+fn handshake(mut tcp: TcpStream, me: &Identity, initiator: bool, deadline: Option<Instant>) -> Result<Channel> {
     let builder = snow::Builder::new(NOISE_PARAMS.parse()?).local_private_key(me.private_key())?.prologue(PROLOGUE)?;
     let mut hs = if initiator { builder.build_initiator()? } else { builder.build_responder()? };
     let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
@@ -73,7 +81,7 @@ fn handshake(mut tcp: TcpStream, me: &Identity, initiator: bool) -> Result<Chann
             let n = hs.write_message(&[], &mut buf)?;
             write_chunk(&mut tcp, &buf[..n])?;
         } else {
-            let n = read_chunk(&mut tcp, &mut buf)?;
+            let n = read_chunk(&mut tcp, &mut buf, deadline)?;
             hs.read_message(&buf[..n], &mut payload)?;
         }
     }
@@ -91,6 +99,7 @@ fn handshake(mut tcp: TcpStream, me: &Identity, initiator: bool) -> Result<Chann
         buf: Vec::new(),
         pos: 0,
         cipher: vec![0u8; MAX_NOISE_MESSAGE],
+        deadline,
     };
     let writer = SecureWriter { tcp, noise, nonce: 0, buf: Vec::with_capacity(MAX_PLAINTEXT) };
     Ok(Channel { remote, code, reader, writer })
@@ -104,12 +113,32 @@ fn write_chunk(tcp: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     tcp.write_all(&frame)
 }
 
-fn read_chunk(tcp: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+fn read_chunk(tcp: &mut TcpStream, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
     let mut len = [0u8; 2];
-    tcp.read_exact(&mut len)?;
+    read_whole(tcp, &mut len, deadline)?;
     let len = u16::from_be_bytes(len) as usize;
-    tcp.read_exact(&mut buf[..len])?;
+    read_whole(tcp, &mut buf[..len], deadline)?;
     Ok(len)
+}
+
+/// Fills `buf`, by `deadline` if there is one. The socket's own timeout
+/// alone starts over with every byte that arrives.
+fn read_whole(tcp: &mut TcpStream, mut buf: &mut [u8], deadline: Option<Instant>) -> io::Result<()> {
+    let Some(deadline) = deadline else { return tcp.read_exact(buf) };
+    while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        tcp.set_read_timeout(Some(left))?;
+        match tcp.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn crypto_error(e: snow::Error) -> io::Error {
@@ -124,18 +153,25 @@ pub struct SecureReader {
     buf: Vec<u8>,
     pos: usize,
     cipher: Vec<u8>,
+    deadline: Option<Instant>,
 }
 
 impl SecureReader {
     pub fn tcp(&self) -> &TcpStream {
         &self.tcp
     }
+
+    /// The connection is set up: from now on each read may take `timeout`.
+    pub(crate) fn no_deadline(&mut self, timeout: Duration) -> io::Result<()> {
+        self.deadline = None;
+        self.tcp.set_read_timeout(Some(timeout))
+    }
 }
 
 impl Read for SecureReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.pos == self.buf.len() {
-            let n = read_chunk(&mut self.tcp, &mut self.cipher)?;
+            let n = read_chunk(&mut self.tcp, &mut self.cipher, self.deadline)?;
             self.buf.resize(MAX_NOISE_MESSAGE, 0);
             let plain = self.noise.read_message(self.nonce, &self.cipher[..n], &mut self.buf).map_err(crypto_error)?;
             self.nonce += 1;
@@ -168,6 +204,10 @@ impl SecureWriter {
         self.nonce += 1;
         self.buf.clear();
         write_chunk(&mut self.tcp, &cipher[..n])
+    }
+
+    pub(crate) fn tcp(&self) -> &TcpStream {
+        &self.tcp
     }
 
     /// Closes the connection both ways; a thread blocked reading it wakes up.
@@ -227,6 +267,29 @@ mod tests {
         assert_eq!(ch.remote, b_id);
         assert_eq!(server_saw, a_id);
         assert_eq!(ch.code, server_code);
+    }
+
+    #[test]
+    fn a_handshake_that_trickles_in_ends_at_its_deadline() {
+        let (_da, a) = identity("a");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut slow = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        std::thread::spawn(move || {
+            // One byte at a time, each well within any timeout.
+            while slow.write_all(&[0]).is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        // The length of a message that takes minutes to arrive that way.
+        let start = Instant::now();
+        let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
+        let mut reading = tcp.try_clone().unwrap();
+        let deadline = start + Duration::from_millis(400);
+        assert!(read_whole(&mut reading, &mut buf, Some(deadline)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        assert!(set_up(tcp, &a, false, Instant::now()).is_err());
     }
 
     #[test]
