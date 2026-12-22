@@ -102,7 +102,8 @@ impl Engine {
                     Err(home_lock::InUse) if Instant::now() < until => std::thread::sleep(Duration::from_millis(200)),
                     Err(home_lock::InUse) => {
                         return Err("another copy of Otherdesk is already running on this computer. It may be \
-                                    `otherdesk run` in a terminal. Quit it, then try again"
+                                    `otherdesk run` in a terminal, or an Otherdesk started as administrator, \
+                                    with a tray icon of its own. Quit it, then try again"
                             .into());
                     }
                 }
@@ -119,7 +120,7 @@ impl Engine {
         // Paused when it last ran: still paused, whatever was left on.
         let paused = paused::now(&self.0.home)
             .map_err(Error::from)
-            .and_then(|paused| if paused.is_some() { paused::pause(&self.0.home, &node) } else { Ok(None) });
+            .and_then(|paused| paused.map(|_| paused::pause(&self.0.home, &node)).transpose());
         let paused = match paused {
             Ok(paused) => paused,
             Err(e) => {
@@ -132,6 +133,7 @@ impl Engine {
         // The relay in use shows where it is typed.
         let relay = node.settings().internet.filter(|server| server != N0_SERVERS);
         let net = node.snapshot();
+        log::know(&net);
         self.handle().update(move |s: &mut Ui, _| {
             if let Some(relay) = relay {
                 s.relay = TextEdit::new(crate::relay_as_typed(&relay));
@@ -157,17 +159,29 @@ impl Engine {
     }
 
     /// Stops sharing the screen and files, or shares again what was shared.
+    /// When it can't, the window opens and says so, also when it was asked in
+    /// the tray: nobody should think a screen is hidden that isn't.
     pub fn pause(&self, pause: bool) {
         let (home, handle) = (self.0.home.clone(), self.handle());
         self.ask(move |node| {
-            let done = if pause { paused::pause(&home, node) } else { paused::resume(&home, node) };
-            // Also when it failed: halfway, it is paused.
+            let done = if pause { paused::pause(&home, node).map(|_| ()) } else { paused::resume(&home, node) };
+            let failed = done.err().map(|e| {
+                log::note(&format!("couldn't {} sharing: {e}", if pause { "pause" } else { "resume" }));
+                paused::failed(pause, paused::shares(&node.settings()), &e)
+            });
+            let open = failed.is_some().then(|| handle.clone());
             let now = paused::now(&home).ok().flatten();
             handle.update(move |s: &mut Ui, _| {
                 s.paused = now;
+                if failed.is_some() {
+                    s.error = failed;
+                }
                 s.update_tray();
             });
-            done.map(|_| ())
+            if let Some(window) = open {
+                window.open();
+            }
+            Ok(())
         });
     }
 
@@ -224,7 +238,7 @@ impl Engine {
     fn updater(&self) -> Updater {
         let handle = Mutex::new(self.handle());
         let updates = self.0.updates.clone();
-        Arc::new(move |who: &str| {
+        Arc::new(move |_: &str| {
             let handle = locked(&handle).clone();
             let current = otherdesk_core::VERSION.to_owned();
             let asked = updates.update_now(move |started| match started {
@@ -239,7 +253,7 @@ impl Engine {
                 Ok(None) => UpdateReply::UpToDate { version: current },
                 Err(e) => UpdateReply::Refused(e.to_string()),
             };
-            log::note(&format!("{who} asked for the newest Otherdesk: {reply:?}"));
+            log::note(&format!("the answer to a computer asking for the newest Otherdesk: {reply:?}"));
             reply
         })
     }
@@ -251,6 +265,7 @@ fn follow(node: &Node, changes: &Receiver<()>, handle: &AppHandle<Ui>) {
     while changes.recv().is_ok() {
         while changes.try_recv().is_ok() {}
         let net = node.snapshot();
+        log::know(&net);
         let window = handle.clone();
         handle.update_if(move |s: &mut Ui, _| {
             let changed = s.net.as_ref() != Some(&net);
