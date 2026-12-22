@@ -67,10 +67,25 @@ and ids are left out. Read it before you send it.
 Each computer makes a key pair the first time it runs (in
 `%APPDATA%\Otherdesk` on Windows); the public key is its ID. Connections use
 the [Noise](https://noiseprotocol.org) XX handshake, so everything after it is
-encrypted and both sides know which key they are talking to. Pairing compares a
-code derived from that handshake: a machine in the middle would produce a
-different code on each screen. Paired IDs are kept in `paired.json`; anything
-else that connects has to be paired before it can do anything.
+encrypted and both sides know which key they are talking to.
+
+Pairing compares a 6-digit code. Before either screen shows it, the two
+computers exchange random numbers, new ones each time: the computer that was
+connected to first commits to its number (it sends a hash of it), then the other
+one sends its own, and only then is the first number revealed and checked. The
+code is drawn from the handshake and both numbers. A machine in the middle would
+have a different handshake with each computer, and can't try out codes until two
+match, as every number is settled before the others are known: it is left with
+one chance in a million each time you compare. If anything doesn't check out,
+the connection ends and no code is shown. This is the exchange Bluetooth uses for
+the same purpose (*Numeric Comparison*, in the
+[Bluetooth Core Specification](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host/security-manager-specification.html),
+Vol 3, Part H, 2.3.5.6.2).
+
+Paired IDs are kept in `paired.json`; anything else that connects has to be
+paired before it can do anything. Computers paired by an older Otherdesk stay
+paired: only new pairings go through this. Both computers have to speak
+protocol 17 to connect to each other.
 
 ## Over the internet
 

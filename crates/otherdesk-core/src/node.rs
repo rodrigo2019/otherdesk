@@ -22,9 +22,10 @@ use crate::drives::{DriveState, Mount};
 use crate::identity::{DeviceId, Identity};
 use crate::internet::{Bind, Handlers, Internet, Path, Peer, Reach, Servers, Target};
 use crate::outbox::Outbox;
+use crate::pairing::{self, PairingCode};
 use crate::problem::Problem;
 use crate::quality::{Latency, Quality, RoundTrips, Streaming};
-use crate::secure::{self, PairingCode, SecureReader, SecureWriter};
+use crate::secure::{self, SecureReader, SecureWriter};
 use crate::settings::{Settings, StreamSettings};
 use crate::slots::{Slot, Slots};
 use crate::store::PairedStore;
@@ -485,7 +486,6 @@ pub(crate) struct Session {
     /// Who dialed: decides which connection survives when both dial at once.
     initiator: DeviceId,
     outbox: Arc<Outbox>,
-    code: PairingCode,
     pub(crate) phase: Phase,
     /// How it is reached: where it listens, for fetching the files it
     /// offers, opening its drives and showing its screen.
@@ -505,7 +505,12 @@ pub(crate) enum Route {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Phase {
-    Pairing { here: bool, there: bool },
+    /// Both have the code ([`pairing::agree`]); who confirmed it.
+    Pairing {
+        code: PairingCode,
+        here: bool,
+        there: bool,
+    },
     Connected,
 }
 
@@ -643,11 +648,11 @@ impl Node {
                         .or_else(|| paired.map(|p| p.name.clone()))
                         .or_else(|| found.map(|f| f.name.clone()))
                         .unwrap_or_else(|| id.short());
-                    let status = match session.map(|s| (s.phase, s.code)) {
-                        Some((Phase::Pairing { here, there }, code)) => {
+                    let status = match session.map(|s| s.phase) {
+                        Some(Phase::Pairing { code, here, there }) => {
                             Status::Pairing { code, confirmed_here: here, confirmed_there: there }
                         }
-                        Some((Phase::Connected, _)) => Status::Connected,
+                        Some(Phase::Connected) => Status::Connected,
                         // Dialed again in the background: it stays where it is.
                         None if paired.is_some() => Status::Paired,
                         None if st.dialing.contains_key(&id) => Status::Connecting,
@@ -827,10 +832,10 @@ impl Node {
             let Some(session) = st.sessions.get_mut(&id) else {
                 return;
             };
-            let Phase::Pairing { there, .. } = session.phase else {
+            let Phase::Pairing { code, there, .. } = session.phase else {
                 return;
             };
-            session.phase = Phase::Pairing { here: true, there };
+            session.phase = Phase::Pairing { code, here: true, there };
             let outbox = session.outbox.clone();
             // With the lock held: the other computer's confirmation may
             // arrive now, and what paired computers say comes after this.
@@ -1780,7 +1785,9 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, origin: Origin) -> Result<
     }
     write_message(&mut ch.writer, &hello(inner, trusted_here))?;
     let first = read_message_within(&mut ch.reader, || MAX_STRANGER_FRAME_BYTES)?;
-    ch.reader.no_deadline(HANDSHAKE_TIMEOUT)?;
+    if !matches!(first, Message::Hello { .. }) {
+        ch.reader.no_deadline(HANDSHAKE_TIMEOUT)?;
+    }
     let (name, trusted_there, port) = match first {
         // The screen host only shows the screen, and updates Otherdesk.
         msg if inner.screen_host && !matches!(msg, Message::Watch { .. } | Message::Listen(_) | Message::Update) => {
@@ -1845,15 +1852,17 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, origin: Origin) -> Result<
         }
         _ => return Err(Error::Protocol),
     };
+    // Before any of this connection shows, and still by the deadline.
+    let code = if trusted_here && trusted_there { None } else { Some(pairing::agree(&mut ch, dialed)?) };
+    ch.reader.no_deadline(IDLE_TIMEOUT)?;
     let route = if internet { Route::Internet } else { Route::Lan(SocketAddr::new(remote_ip, port)) };
     // It waits to be paired with from here on, for as long as people take:
     // in a place for that, not in one for connections being set up.
     let mut asking = None;
-    if !dialed && !(trusted_here && trusted_there) {
+    if !dialed && code.is_some() {
         asking = Some(inner.asking.take(remote_ip).ok_or(Error::Handshake("too many computers want to pair"))?);
     }
     drop(place);
-    ch.reader.tcp().set_read_timeout(Some(IDLE_TIMEOUT))?;
 
     let serial = inner.next_serial.fetch_add(1, Ordering::SeqCst);
     let initiator = if dialed { inner.me.id } else { remote };
@@ -1882,15 +1891,11 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, origin: Origin) -> Result<
             }
             existing.outbox.close();
         }
-        if trusted_here && trusted_there {
+        if code.is_none() {
             st.back_from_update(&remote, gone, Instant::now());
         }
         st.problems.remove(&remote);
-        let phase = if trusted_here && trusted_there {
-            // Said where it is done; and it is tried again.
-            let _ = remember(&mut st, remote, name.clone(), route);
-            Phase::Connected
-        } else {
+        let phase = if let Some(code) = code {
             // One side forgot the other: start over on both.
             if trusted_here {
                 names_gone = Some(names_of(&st, remote));
@@ -1898,14 +1903,17 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, origin: Origin) -> Result<
                     eprintln!("otherdesk: could not save that a computer is no longer paired: {e}");
                 }
             }
-            Phase::Pairing { here: false, there: false }
+            Phase::Pairing { code, here: false, there: false }
+        } else {
+            // Said where it is done; and it is tried again.
+            let _ = remember(&mut st, remote, name.clone(), route);
+            Phase::Connected
         };
         let mut session = Session {
             serial,
             name: name.clone(),
             initiator,
             outbox: outbox.clone(),
-            code: ch.code,
             phase,
             route,
             round_trips: RoundTrips::default(),
@@ -2019,8 +2027,8 @@ fn read_loop(
                         return Ok(());
                     };
                     match session.phase {
-                        Phase::Pairing { here, .. } => {
-                            session.phase = Phase::Pairing { here, there: true };
+                        Phase::Pairing { code, here, .. } => {
+                            session.phase = Phase::Pairing { code, here, there: true };
                             if here {
                                 complete_pairing(&mut st, remote);
                             }
@@ -2117,6 +2125,8 @@ fn read_loop(
                     Err(e) => eprintln!("otherdesk: could not paste {what} from {name}: {e}"),
                 }
             }
+            // The code is settled: there is no other one on this connection.
+            Message::PairCommit(_) | Message::PairNonce(_) => return Err(Error::Protocol),
             // Input and focus come in later steps; the rest only start a
             // connection or belong to file transfers.
             Message::Hello { .. }
@@ -2638,6 +2648,13 @@ pub(crate) mod tests {
         Message::Hello { version, name: "desk-b".into(), trusted, port: 1, app: None }
     }
 
+    /// Says hello as a computer that isn't paired, and agrees on the code.
+    fn asks_to_pair(ch: &mut secure::Channel, dialed: bool) -> PairingCode {
+        write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, false)).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
+        pairing::agree(ch, dialed).unwrap()
+    }
+
     /// Reads until the last thing said before the connection closed.
     fn last_said(ch: &mut secure::Channel) -> Option<Message> {
         std::iter::from_fn(|| read_message(&mut ch.reader).ok()).last()
@@ -2705,8 +2722,142 @@ pub(crate) mod tests {
         a.reject(b.id);
         assert_eq!(status_of(&a, b.id), Some(Status::Found));
         write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, false)).unwrap();
+        pairing::agree(&mut ch, false).unwrap();
         assert_eq!(last_said(&mut ch), Some(Message::PairReject));
         assert_eq!((status_of(&a, b.id), problem_with(&a, b.id)), (Some(Status::Found), None));
+    }
+
+    #[test]
+    fn there_is_no_code_until_it_is_agreed_on() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let asked: Arc<Mutex<Vec<DeviceId>>> = Arc::default();
+        let heard = asked.clone();
+        let config = NodeConfig {
+            name: "desk-a".into(),
+            home: ha.path().to_owned(),
+            port: Some(0),
+            discovery: false,
+            local_only: true,
+            clipboard: None,
+            screens: None,
+            desktops: None,
+            mounter: None,
+            updater: None,
+        };
+        let a = Node::start(config, move |e| {
+            if let Event::PairingRequested { id, .. } = e {
+                lock(&heard).push(id);
+            }
+        })
+        .unwrap();
+        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        let nothing_shows = || {
+            std::thread::sleep(Duration::from_millis(200));
+            a.confirm(b.id);
+            assert_eq!(status_of(&a, b.id), None);
+            assert!(lock(&asked).is_empty());
+            assert!(!a.0.state().paired.contains(&b.id));
+        };
+
+        // Confirmed instead of agreed on: hung up on.
+        let mut ch = secure::connect(TcpStream::connect(addr(&a)).unwrap(), &b).unwrap();
+        write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, false)).unwrap();
+        write_message(&mut ch.writer, &Message::PairConfirm).unwrap();
+        assert!(matches!(last_said(&mut ch), Some(Message::PairCommit(_))));
+        nothing_shows();
+
+        // Step by step.
+        let mut ch = secure::connect(TcpStream::connect(addr(&a)).unwrap(), &b).unwrap();
+        write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, false)).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::PairCommit(_)));
+        nothing_shows();
+        write_message(&mut ch.writer, &Message::PairNonce([1; 32])).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::PairNonce(_)));
+        wait_for("the code", || code_of(&a, b.id).is_some());
+        wait_for("it to be asked about", || *lock(&asked) == [b.id]);
+
+        // It isn't drawn again: that ends the connection.
+        write_message(&mut ch.writer, &Message::PairNonce([2; 32])).unwrap();
+        last_said(&mut ch);
+        wait_for("it to end", || status_of(&a, b.id).is_none());
+    }
+
+    #[test]
+    fn a_computer_whose_code_does_not_check_out_is_not_paired_with() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let (b, listener, at) = stand_in(hb.path(), "desk-b");
+        sees(&a, b.id, at, PROTOCOL_VERSION);
+        a.pair(b.id).unwrap();
+        let mut ch = secure::accept(listener.accept().unwrap().0, &b).unwrap();
+        write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, false)).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { .. }));
+        write_message(&mut ch.writer, &Message::PairCommit([1; 32])).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::PairNonce(_)));
+        write_message(&mut ch.writer, &Message::PairNonce([1; 32])).unwrap();
+        assert_eq!(last_said(&mut ch), None);
+        wait_for("why", || matches!(problem_with(&a, b.id), Some(Problem::Failed(_))));
+        assert_eq!(status_of(&a, b.id), Some(Status::Found));
+    }
+
+    #[test]
+    fn saying_it_is_paired_already_does_not_pair_a_computer() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        let mut ch = secure::connect(TcpStream::connect(addr(&a)).unwrap(), &b).unwrap();
+        write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, true)).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { trusted: false, .. }));
+        let code = pairing::agree(&mut ch, true).unwrap();
+        wait_for("the code", || code_of(&a, b.id) == Some(code));
+        assert!(!a.0.state().paired.contains(&b.id));
+    }
+
+    /// What 0.6.2 left in `paired.json` still pairs the two: they connect
+    /// with no code.
+    #[test]
+    fn computers_paired_before_the_code_was_agreed_on_this_way_stay_paired() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        let saved = format!(
+            r#"{{ "{}": {{ "name": "desk-b", "addrs": ["127.0.0.1:1"], "macs": [[1, 2, 3, 4, 5, 6]] }} }}"#,
+            b.id.to_hex()
+        );
+        std::fs::write(ha.path().join("paired.json"), saved).unwrap();
+        let a = node(ha.path(), "desk-a");
+        assert_eq!(status_of(&a, b.id), Some(Status::Paired));
+        let mut ch = secure::connect(TcpStream::connect(addr(&a)).unwrap(), &b).unwrap();
+        write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, true)).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Hello { trusted: true, .. }));
+        assert_eq!(read_message(&mut ch.reader).unwrap(), Message::Ping);
+        assert_eq!(status_of(&a, b.id), Some(Status::Connected));
+    }
+
+    #[test]
+    fn other_versions_are_told_apart_before_any_code_whoever_dials() {
+        for version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = node(ha.path(), "desk-a");
+            let (b, listener, at) = stand_in(hb.path(), "desk-b");
+            let incompatible = Some(Problem::Incompatible { protocol: version });
+            for a_dials in [true, false] {
+                // It announced this version, so it is worth a try.
+                sees(&a, b.id, at, PROTOCOL_VERSION);
+                assert_eq!(problem_with(&a, b.id), None);
+                let mut ch = if a_dials {
+                    a.pair(b.id).unwrap();
+                    secure::accept(listener.accept().unwrap().0, &b).unwrap()
+                } else {
+                    secure::connect(TcpStream::connect(addr(&a)).unwrap(), &b).unwrap()
+                };
+                write_message(&mut ch.writer, &says_hello(version, false)).unwrap();
+                // It hears this one's version too, and nothing it may not know.
+                let last = last_said(&mut ch);
+                assert!(matches!(last, Some(Message::Hello { version: PROTOCOL_VERSION, .. })), "{last:?}");
+                wait_for("its version", || problem_with(&a, b.id) == incompatible);
+            }
+        }
     }
 
     #[test]
@@ -2729,11 +2880,11 @@ pub(crate) mod tests {
             a.pair(b_id).unwrap();
             assert_eq!(problem_with(&a, b_id), None, "tried again: nothing to say yet");
             let mut ch = secure::accept(listener.accept().unwrap().0, &b).unwrap();
-            write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, false)).unwrap();
-            wait_for("the code", || code_of(&a, b_id).is_some());
+            let code = asks_to_pair(&mut ch, false);
+            wait_for("the code", || code_of(&a, b_id) == Some(code));
             if let Some(bye) = bye {
                 write_message(&mut ch.writer, &bye).unwrap();
-                assert!(last_said(&mut ch).is_some());
+                last_said(&mut ch);
             }
             ch.writer.shutdown();
             wait_for("why it ended", || problem_with(&a, b_id) == Some(problem.clone()));
@@ -3460,40 +3611,44 @@ pub(crate) mod tests {
     /// connect, still answers.
     #[test]
     fn a_computer_on_another_version_can_still_be_asked_to_update() {
-        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let a = node(ha.path(), "desk-a");
-        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
-        let b_id = b.id;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let b_addr = listener.local_addr().unwrap();
-        {
-            let mut st = a.0.state();
-            st.paired.insert(b_id, "desk-b".into()).unwrap();
-            st.paired.remember_addr(&b_id, b_addr).unwrap();
+        for theirs in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = node(ha.path(), "desk-a");
+            let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+            let b_id = b.id;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b_addr = listener.local_addr().unwrap();
+            {
+                let mut st = a.0.state();
+                st.paired.insert(b_id, "desk-b".into()).unwrap();
+                st.paired.remember_addr(&b_id, b_addr).unwrap();
+            }
+            let other_version = std::thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                let mut ch = secure::accept(tcp, &b).unwrap();
+                let hello = Message::Hello {
+                    version: theirs,
+                    name: "desk-b".into(),
+                    trusted: true,
+                    port: 1,
+                    app: Some("9.0.0".into()),
+                };
+                write_message(&mut ch.writer, &hello).unwrap();
+                assert_eq!(read_message(&mut ch.reader).unwrap(), Message::Update);
+                let reply = UpdateReply::UpToDate { version: "9.0.0".into() };
+                write_message(&mut ch.writer, &Message::Updating(reply)).unwrap();
+            });
+            let reply = a.update_remote(b_id).unwrap();
+            other_version.join().unwrap();
+            assert_eq!(reply, UpdateReply::UpToDate { version: "9.0.0".into() });
+            let b = computer(&a, b_id);
+            let version = b.version.unwrap();
+            assert_eq!(
+                (version.protocol, version.app.as_deref(), version.compatible()),
+                (theirs, Some("9.0.0"), false)
+            );
+            assert_eq!(b.update, RemoteUpdate::Answered(reply));
         }
-        let newer = PROTOCOL_VERSION + 1;
-        let other_version = std::thread::spawn(move || {
-            let (tcp, _) = listener.accept().unwrap();
-            let mut ch = secure::accept(tcp, &b).unwrap();
-            let hello = Message::Hello {
-                version: newer,
-                name: "desk-b".into(),
-                trusted: true,
-                port: 1,
-                app: Some("9.0.0".into()),
-            };
-            write_message(&mut ch.writer, &hello).unwrap();
-            assert_eq!(read_message(&mut ch.reader).unwrap(), Message::Update);
-            let reply = UpdateReply::UpToDate { version: "9.0.0".into() };
-            write_message(&mut ch.writer, &Message::Updating(reply)).unwrap();
-        });
-        let reply = a.update_remote(b_id).unwrap();
-        other_version.join().unwrap();
-        assert_eq!(reply, UpdateReply::UpToDate { version: "9.0.0".into() });
-        let b = computer(&a, b_id);
-        let version = b.version.unwrap();
-        assert_eq!((version.protocol, version.app.as_deref(), version.compatible()), (newer, Some("9.0.0"), false));
-        assert_eq!(b.update, RemoteUpdate::Answered(reply));
     }
 
     #[test]
@@ -3647,8 +3802,8 @@ pub(crate) mod tests {
         for pairing in [false, true] {
             let mut ch = secure::connect(TcpStream::connect(addr(&a)).unwrap(), &b).unwrap();
             if pairing {
-                write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, false)).unwrap();
-                wait_for("the code", || code_of(&a, b.id).is_some());
+                let code = asks_to_pair(&mut ch, true);
+                wait_for("the code", || code_of(&a, b.id) == Some(code));
             }
             let len = u32::try_from(MAX_STRANGER_FRAME_BYTES + 1).unwrap();
             ch.writer.write_all(&len.to_be_bytes()).unwrap();
@@ -3687,7 +3842,7 @@ pub(crate) mod tests {
             let home = tempfile::tempdir().unwrap();
             let id = Identity::load_or_create(home.path(), "x".into()).unwrap();
             let mut ch = secure::connect(TcpStream::connect(addr(&a)).unwrap(), &id).unwrap();
-            write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, false)).unwrap();
+            asks_to_pair(&mut ch, true);
             ch
         };
         let mut waiting: Vec<_> = (0..MOST_ASKING.0).map(|_| asks()).collect();
