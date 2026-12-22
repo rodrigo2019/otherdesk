@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,6 +19,7 @@ use otherdesk_proto::{
 use crate::clipboard::{Copied, Polled, SharedClipboard};
 use crate::discovery::{Discovery, Found, local_addresses};
 use crate::drives::{DriveState, Mount};
+use crate::files::Offered;
 use crate::identity::{DeviceId, Identity};
 use crate::internet::{Bind, Handlers, Internet, Path, Peer, Reach, Servers, Target};
 use crate::outbox::Outbox;
@@ -471,12 +472,19 @@ struct FoundComputer {
 }
 
 /// A computer being dialed.
+#[derive(Clone)]
 struct Dial {
     /// Only the dial with this number takes the mark away.
     number: u64,
     /// The person cancelled it, or unpaired the computer: whatever answers
     /// is hung up on.
     cancelled: Arc<AtomicBool>,
+}
+
+impl Dial {
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
 }
 
 pub(crate) struct Session {
@@ -849,13 +857,14 @@ impl Node {
     /// Declines a pairing request, or cancels one we started, even while
     /// it is still being dialed.
     pub fn reject(&self, id: DeviceId) {
-        let session = {
+        {
             let mut st = self.0.state();
             st.cancel_dial(&id);
-            st.sessions.remove(&id)
-        };
-        if let Some(s) = session {
-            s.outbox.finish(Message::PairReject);
+            // With the lock held: without a session, whoever reads the
+            // connection gives up on it.
+            if let Some(s) = st.sessions.remove(&id) {
+                s.outbox.finish(Message::PairReject);
+            }
         }
         self.0.changed();
     }
@@ -865,16 +874,16 @@ impl Node {
     /// couldn't be saved (which is tried again meanwhile), and the computer
     /// may be paired again after a restart.
     pub fn unpair(&self, id: DeviceId) -> Result<()> {
-        let (session, names, saved) = {
+        let (names, saved) = {
             let mut st = self.0.state();
             let names = names_of(&st, id);
             st.cancel_dial(&id);
             let saved = st.forget(&id);
-            (st.sessions.remove(&id), names, saved)
+            if let Some(s) = st.sessions.remove(&id) {
+                s.outbox.finish(Message::Unpair);
+            }
+            (names, saved)
         };
-        if let Some(s) = session {
-            s.outbox.finish(Message::Unpair);
-        }
         self.0.untie_desktops(id);
         // Removing its drives waits for what is being read from them.
         let inner = self.0.clone();
@@ -1317,8 +1326,8 @@ struct Origin<'a> {
     expected: Option<DeviceId>,
     /// It came over the internet.
     internet: bool,
-    /// Of one dialed: set once it is no longer wanted.
-    cancelled: Option<&'a AtomicBool>,
+    /// The dial it was opened for, which may be called off.
+    dial: Option<&'a Dial>,
     /// The place it takes until it proves to be a paired computer's.
     place: Option<Slot>,
 }
@@ -1612,12 +1621,11 @@ fn on_found(inner: &Arc<Inner>, found: Found) {
 /// Tries each address in turn on a background thread; the first where `id`
 /// (or anyone, with `None`) answers becomes the connection.
 fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
-    let number = inner.next_serial.fetch_add(1, Ordering::SeqCst);
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let this = Dial { number: inner.next_serial.fetch_add(1, Ordering::SeqCst), cancelled: Arc::default() };
     if let Some(id) = id {
         let shows = {
             let mut st = inner.state();
-            st.dialing.insert(id, Dial { number, cancelled: cancelled.clone() });
+            st.dialing.insert(id, this.clone());
             !st.paired.contains(&id)
         };
         // A paired computer dialed again looks the same meanwhile.
@@ -1627,7 +1635,7 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
     }
     let inner = inner.clone();
     spawn("otherdesk-dial", move || {
-        let over = || cancelled.load(Ordering::SeqCst) || inner.stopped.load(Ordering::SeqCst);
+        let over = || this.cancelled() || inner.stopped.load(Ordering::SeqCst);
         let mut connected = false;
         let mut problem = Problem::Unreachable;
         for addr in &addrs {
@@ -1638,8 +1646,8 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
             // network's 192.168.0.x, a computer that took its address since,
             // or ourselves); then try the next.
             let tried = TcpStream::connect_timeout(addr, CONNECT_TIMEOUT).map_err(Error::from).and_then(|tcp| {
-                let cancelled = Some(&*cancelled);
-                run_connection(&inner, tcp, Origin { dialed: true, expected: id, cancelled, ..Default::default() })
+                let dial = Some(&this);
+                run_connection(&inner, tcp, Origin { dialed: true, expected: id, dial, ..Default::default() })
             });
             match tried {
                 Ok(()) => {
@@ -1654,7 +1662,7 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
             && !connected
             && !over()
         {
-            match dial_online(&inner, id, &cancelled) {
+            match dial_online(&inner, id, &this) {
                 Ok(()) => connected = true,
                 Err(online) => problem = problem.or(online),
             }
@@ -1669,7 +1677,7 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
         if let Some(id) = id {
             let mut st = inner.state();
             let mut shows = failed.is_some_and(|problem| st.failed(id, problem));
-            if st.dialing.get(&id).is_some_and(|dial| dial.number == number) {
+            if st.dialing.get(&id).is_some_and(|dial| dial.number == this.number) {
                 st.dialing.remove(&id);
                 shows |= !st.paired.contains(&id);
             }
@@ -1709,14 +1717,9 @@ fn dial_lan(inner: &Arc<Inner>, id: DeviceId, addrs: Vec<SocketAddr>) {
 /// it never said, or answers there that it doesn't know this computer, the
 /// two say it at their meeting point first, if it waits there. `Ok` once
 /// they connected, however that ended.
-fn dial_online(inner: &Arc<Inner>, id: DeviceId, cancelled: &AtomicBool) -> std::result::Result<(), Problem> {
-    let answered = || Origin {
-        dialed: true,
-        expected: Some(id),
-        internet: true,
-        cancelled: Some(cancelled),
-        ..Default::default()
-    };
+fn dial_online(inner: &Arc<Inner>, id: DeviceId, dial: &Dial) -> std::result::Result<(), Problem> {
+    let answered =
+        || Origin { dialed: true, expected: Some(id), internet: true, dial: Some(dial), ..Default::default() };
     let mut problem = Problem::Unreachable;
     if inner.internet().is_none() {
         return Err(problem);
@@ -1758,7 +1761,7 @@ fn dial_online(inner: &Arc<Inner>, id: DeviceId, cancelled: &AtomicBool) -> std:
 /// (or a computer other than the one expected answered); once it has, it
 /// returns `Ok` however it ends.
 fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, origin: Origin) -> Result<()> {
-    let Origin { dialed, expected, internet, cancelled, mut place } = origin;
+    let Origin { dialed, expected, internet, dial, mut place } = origin;
     let deadline = Instant::now() + SETUP_TIMEOUT;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -1864,12 +1867,18 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, origin: Origin) -> Result<
         // Unpaired here since this side said hello, or cancelled: this
         // connection doesn't bring it back.
         let unpaired = trusted_here && !st.paired.contains(&remote);
-        if unpaired || cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        if unpaired || dial.is_some_and(Dial::cancelled) {
             drop(st);
-            hang_up(&outbox, &mut ch.reader, if unpaired { Message::Unpair } else { Message::PairReject });
+            outbox.finish(if unpaired { Message::Unpair } else { Message::PairReject });
             return Err(Error::Cancelled);
         }
-        st.dialing.remove(&remote);
+        // Only the dial this is: another one still under way may yet reach
+        // the computer, and has to hear when it is called off.
+        if let Some(dial) = dial
+            && st.dialing.get(&remote).is_some_and(|under_way| under_way.number == dial.number)
+        {
+            st.dialing.remove(&remote);
+        }
         let gone = !st.sessions.contains_key(&remote);
         if let Some(existing) = st.sessions.get(&remote) {
             // On the local network now, connected over the internet before:
@@ -1930,7 +1939,7 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, origin: Origin) -> Result<
     // leaving; all of them just close the connection.
     let _ = read_loop(inner, remote, serial, &outbox, &mut ch.reader, asking);
 
-    outbox.close();
+    outbox.unread();
     {
         let mut st = inner.state();
         if st.sessions.get(&remote).is_some_and(|s| s.serial == serial)
@@ -1945,20 +1954,8 @@ fn run_connection(inner: &Arc<Inner>, tcp: TcpStream, origin: Origin) -> Result<
     Ok(())
 }
 
-/// Says a last `bye` on a connection no one reads, and closes it once the
-/// other side has: closed at once, what is on its way there may be lost.
-fn hang_up(outbox: &Outbox, reader: &mut SecureReader, bye: Message) {
-    outbox.send(bye);
-    let _ = reader.tcp().set_read_timeout(Some(Duration::from_secs(1)));
-    for _ in 0..8 {
-        if read_message_within(reader, || MAX_STRANGER_FRAME_BYTES).is_err() {
-            break;
-        }
-    }
-}
-
 /// A connection's outbox, closed when the thread running the connection is
-/// done with it, whichever way.
+/// done with it, whichever way, or once a last word is said.
 struct Closing(Arc<Outbox>);
 
 impl std::ops::Deref for Closing {
@@ -1971,7 +1968,7 @@ impl std::ops::Deref for Closing {
 
 impl Drop for Closing {
     fn drop(&mut self) {
-        self.0.close();
+        self.0.unread();
     }
 }
 
@@ -2273,54 +2270,40 @@ fn serve_update(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel) {
 /// Sends one file a paired computer is pasting, on the connection it opened
 /// for it, then closes it.
 fn serve_file(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel, offer: u64, index: u32, offset: u64) {
-    let opened = (|| -> std::result::Result<(File, u64), String> {
+    let opened = (|| -> std::result::Result<(File, Offered), String> {
         if !inner.state().paired.contains(&remote) {
             return Err("this computer isn't paired".into());
         }
         if !inner.settings().share_files {
             return Err("files are turned off on that computer".into());
         }
-        let path = inner
+        let offered = inner
             .clipboard
             .as_ref()
             .and_then(|c| c.offered(offer, index))
             .ok_or("that file is no longer on the clipboard")?;
-        let mut file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let size = file.metadata().map_err(|e| e.to_string())?.len();
-        if offset > size {
-            return Err("the file got smaller".into());
+        let file = offered.open()?;
+        if offset > offered.size() {
+            return Err("the file isn't that long".into());
         }
-        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-        Ok((file, size - offset))
+        Ok((file, offered))
     })();
-    let (file, len) = match opened {
+    let (mut file, offered) = match opened {
         Ok(o) => o,
         Err(e) => {
             let _ = write_message(&mut ch.writer, &Message::FileError(e));
             return;
         }
     };
+    let len = offered.size() - offset;
     if write_message(&mut ch.writer, &Message::FileStart { len }).is_err() {
         return;
     }
     // Explorer may pause between reads (asking whether to replace a file,
     // say): give it time.
     let _ = ch.reader.tcp().set_write_timeout(Some(FILE_TIMEOUT));
-    let mut file = file.take(len);
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if ch.writer.write_all(&buf[..n]).is_err() {
-                    return;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            // Sending fewer bytes than promised tells the other side.
-            Err(_) => break,
-        }
-    }
+    // If this fails, fewer bytes than promised tell the other side.
+    let _ = crate::files::send(&mut file, &offered, offset, &mut ch.writer);
     let _ = ch.writer.flush();
     ch.writer.shutdown();
 }
@@ -3629,6 +3612,58 @@ pub(crate) mod tests {
         a.unpair(b.id).unwrap();
         assert_eq!(status_of(&a, b.id), None);
         assert!(start.elapsed() < HANDSHAKE_TIMEOUT / 2, "{:?}", start.elapsed());
+    }
+
+    /// What it says meanwhile is that of a stranger already, and may be too
+    /// much of one: it hears all the same that it was unpaired.
+    #[test]
+    fn an_unpaired_computer_still_sending_hears_that_it_was() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        a.0.state().paired.insert(b.id, "desk-b".into()).unwrap();
+        let mut ch = secure::connect(TcpStream::connect(addr(&a)).unwrap(), &b).unwrap();
+        write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, true)).unwrap();
+        wait_for("it to connect", || status_of(&a, b.id) == Some(Status::Connected));
+        let copy = |letters| Message::Clipboard(otherdesk_proto::ClipboardContent::Text("x".repeat(letters)));
+        a.0.state().sessions[&b.id].outbox.send_copy(Arc::new(encode_frame(&copy(16 << 20)).unwrap()));
+        std::thread::sleep(Duration::from_millis(200));
+        a.unpair(b.id).unwrap();
+        write_message(&mut ch.writer, &copy(2 * MAX_STRANGER_FRAME_BYTES)).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(last_said(&mut ch), Some(Message::Unpair));
+    }
+
+    /// Both dial at once, and the other one's connection is there first: the
+    /// dial from here is still under way, and still can be called off.
+    #[test]
+    fn a_dial_still_under_way_is_called_off_when_the_other_computer_connected_first() {
+        for paired in [false, true] {
+            let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = node(ha.path(), "desk-a");
+            let (b, listener, at) = stand_in(hb.path(), "desk-b");
+            if paired {
+                a.0.state().paired.insert(b.id, "desk-b".into()).unwrap();
+            }
+            dial(&a.0, Some(b.id), vec![at]);
+            let (dialed, _) = listener.accept().unwrap();
+
+            let mut first = secure::connect(TcpStream::connect(addr(&a)).unwrap(), &b).unwrap();
+            write_message(&mut first.writer, &says_hello(PROTOCOL_VERSION, paired)).unwrap();
+            wait_for("the first connection", || a.0.state().sessions.contains_key(&b.id));
+            if paired {
+                a.unpair(b.id).unwrap();
+            } else {
+                a.reject(b.id);
+            }
+            assert!(last_said(&mut first).is_some());
+
+            let mut ch = secure::accept(dialed, &b).unwrap();
+            write_message(&mut ch.writer, &says_hello(PROTOCOL_VERSION, paired)).unwrap();
+            ch.reader.tcp().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert_eq!(last_said(&mut ch), Some(Message::PairReject), "paired: {paired}");
+            assert!(!a.0.state().sessions.contains_key(&b.id));
+        }
     }
 
     #[test]

@@ -4,7 +4,6 @@
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -200,15 +199,11 @@ impl SharedClipboard {
         Ok(())
     }
 
-    /// File `index` of an offer, if it is still offered and still what it
-    /// was when it was copied.
-    pub fn offered(&self, offer: u64, index: u32) -> Option<PathBuf> {
-        let file = {
-            let offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
-            let (_, files) = offers.iter().find(|(id, _)| *id == offer)?;
-            files.get(index as usize)?.clone()
-        };
-        file.unchanged()
+    /// File `index` of an offer, if it is still offered.
+    pub fn offered(&self, offer: u64, index: u32) -> Option<Offered> {
+        let offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, files) = offers.iter().find(|(id, _)| *id == offer)?;
+        files.get(index as usize).cloned()
     }
 
     #[cfg(test)]
@@ -380,15 +375,15 @@ mod tests {
         };
         let (five, first) = size(copy(&on));
         assert_eq!(five, 5);
-        assert_eq!(shared.offered(first, 0), Some(file.clone()));
+        let opens = |offer| shared.offered(offer, 0).unwrap().open().is_ok();
+        assert!(opens(first));
 
         // Changed since: no longer what was offered, until it is copied again.
         std::fs::write(&file, b"second, longer").unwrap();
-        assert_eq!(shared.offered(first, 0), None, "it would be cut short");
+        assert!(!opens(first), "it would be cut short");
         let (longer, second) = size(copy(&on));
         assert_eq!(longer, 14);
-        assert_eq!(shared.offered(second, 0), Some(file.clone()));
-        assert_eq!(shared.offered(first, 0), None);
+        assert!(opens(second) && !opens(first));
 
         // Too large, then allowed: copying it again is enough.
         let small = Settings { max_files_bytes: Some(1), ..Settings::default() };

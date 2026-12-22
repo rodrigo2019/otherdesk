@@ -3,10 +3,11 @@
 //! other computer is to take it.
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use otherdesk_proto::{Message, write_frame, write_message};
 
@@ -15,18 +16,43 @@ use crate::secure::SecureWriter;
 /// Messages waiting to be sent, at most: a computer that lets more pile up
 /// isn't reading them, and is hung up on.
 const MOST_WAITING: usize = 256;
-/// How long a last message may take to go before the connection is closed
-/// anyway.
-const LAST_WORD: Duration = Duration::from_secs(3);
+/// A last message may take as long as it needs while something still goes out
+/// (it waits for a copy being sent), and this long once nothing does. Then
+/// the connection is closed anyway.
+const LAST_WORD_STUCK: Duration = Duration::from_secs(10);
+/// And this long in all.
+const LAST_WORD: Duration = Duration::from_secs(120);
 
 /// The sending side of a connection. Nothing here ever waits for the
 /// network, so all of it may be called with other locks held.
 pub(crate) struct Outbox {
     queue: Mutex<Queue>,
     more: Condvar,
+    /// Goes up with every piece written.
+    written: AtomicU64,
     /// The same connection as the writer's, to close it without waiting for
     /// what is being written.
     tcp: TcpStream,
+}
+
+/// Counts the pieces that go out, big messages being many.
+struct Counted<'a> {
+    writer: &'a mut SecureWriter,
+    written: &'a AtomicU64,
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = self.writer.write(data)?;
+        self.written.fetch_add(1, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()?;
+        self.written.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -47,7 +73,8 @@ impl Outbox {
     /// Sends on `writer` from now on, until closed.
     pub fn start(writer: SecureWriter) -> io::Result<Arc<Outbox>> {
         let tcp = writer.tcp().try_clone()?;
-        let outbox = Arc::new(Outbox { queue: Mutex::default(), more: Condvar::new(), tcp });
+        let outbox =
+            Arc::new(Outbox { queue: Mutex::default(), more: Condvar::new(), written: AtomicU64::new(0), tcp });
         let sending = outbox.clone();
         std::thread::Builder::new().name("otherdesk-send".into()).spawn(move || sending.run(writer))?;
         Ok(outbox)
@@ -58,6 +85,7 @@ impl Outbox {
     }
 
     fn run(&self, mut writer: SecureWriter) {
+        let mut writer = Counted { writer: &mut writer, written: &self.written };
         loop {
             let item = {
                 let waits = |q: &mut Queue| q.waiting.is_empty() && !q.finishing && !q.closed;
@@ -115,10 +143,15 @@ impl Outbox {
         self.more.notify_one();
     }
 
-    /// Sends `bye`, in place of whatever waits, and nothing after it. The
-    /// other computer closes the connection when it hears it; it is closed
-    /// here [`LAST_WORD`] from now if not.
+    /// Sends `bye`, after what is being sent and in place of whatever waits,
+    /// and nothing after it. The other computer closes the connection when it
+    /// hears it; if not, it is closed here once nothing goes out any more
+    /// ([`LAST_WORD_STUCK`]), or takes too long ([`LAST_WORD`]).
     pub fn finish(self: &Arc<Self>, bye: Message) {
+        self.finish_within(bye, LAST_WORD_STUCK, LAST_WORD);
+    }
+
+    fn finish_within(self: &Arc<Self>, bye: Message, stuck: Duration, most: Duration) {
         {
             let mut queue = self.queue();
             if queue.finishing || queue.closed {
@@ -131,10 +164,29 @@ impl Outbox {
         }
         let outbox = self.clone();
         let late = move || {
-            std::thread::sleep(LAST_WORD);
+            let start = Instant::now();
+            let mut last = (outbox.written.load(Ordering::Relaxed), start);
+            while last.1.elapsed() < stuck && start.elapsed() < most {
+                std::thread::sleep(stuck / 20);
+                if outbox.queue().closed {
+                    return;
+                }
+                let written = outbox.written.load(Ordering::Relaxed);
+                if written != last.0 {
+                    last = (written, Instant::now());
+                }
+            }
             outbox.close();
         };
         if std::thread::Builder::new().name("otherdesk-bye".into()).spawn(late).is_err() {
+            self.close();
+        }
+    }
+
+    /// No one reads the connection any more: closes it, unless a last word
+    /// is on its way, which closes it itself ([`Outbox::finish`]).
+    pub fn unread(&self) {
+        if !self.queue().finishing {
             self.close();
         }
     }
@@ -154,8 +206,8 @@ mod tests {
     use crate::identity::Identity;
     use crate::secure::{self, Channel};
     use otherdesk_proto::read_message;
+    use std::io::Read;
     use std::net::TcpListener;
-    use std::time::Instant;
 
     fn channels() -> (Channel, Channel) {
         let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -188,15 +240,42 @@ mod tests {
         outbox.send_copy(Arc::new(vec![1]));
         outbox.send_copy(Arc::new(vec![2]));
         assert_eq!(outbox.queue().waiting.len(), 3, "only the last copy");
-        outbox.finish(Message::Unpair);
+        outbox.finish_within(Message::Unpair, Duration::from_millis(500), LAST_WORD);
         assert!(!outbox.send(Message::Ping));
         assert!(start.elapsed() < Duration::from_secs(1));
+        // No one reading it doesn't close it: the last word may still go.
+        outbox.unread();
+        assert!(!outbox.queue().closed);
 
         // And the connection is closed soon, said or not.
         while !outbox.queue().closed {
-            assert!(start.elapsed() < LAST_WORD * 3);
+            assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_last_word_does_not_wait_for_ever_for_a_computer_that_reads_slowly() {
+        let (outbox, mut there) = stuck();
+        let start = Instant::now();
+        let most = Duration::from_secs(2);
+        // Something goes out all the time.
+        outbox.finish_within(Message::Unpair, most * 10, most);
+        let mut some = vec![0; 64 << 10];
+        while !outbox.queue().closed {
+            let _ = there.reader.read_exact(&mut some);
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(start.elapsed() < most * 5);
+        }
+        assert!(start.elapsed() >= most);
+    }
+
+    #[test]
+    fn a_connection_no_one_reads_is_closed() {
+        let (here, _there) = channels();
+        let outbox = Outbox::start(here.writer).unwrap();
+        outbox.unread();
+        assert!(outbox.queue().closed);
     }
 
     #[test]
@@ -216,6 +295,27 @@ mod tests {
         outbox.finish(Message::Unpair);
         assert_eq!(read_message(&mut there.reader).unwrap(), Message::Unpair);
         assert!(read_message(&mut there.reader).unwrap_err().is_disconnect());
+    }
+
+    /// A copy on its way when the last word comes goes out whole, however
+    /// slow the other computer takes it, and the last word after it.
+    #[test]
+    fn the_last_word_waits_for_a_slow_copy() {
+        let (here, mut there) = channels();
+        let outbox = Outbox::start(here.writer).unwrap();
+        outbox.send_copy(Arc::new(vec![0; 16 << 20]));
+        while !outbox.queue().waiting.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        outbox.finish(Message::Unpair);
+        let start = Instant::now();
+        let mut some = vec![0; 1 << 20];
+        for _ in 0..16 {
+            std::thread::sleep(Duration::from_millis(300));
+            there.reader.read_exact(&mut some).unwrap();
+        }
+        assert!(start.elapsed() > Duration::from_secs(4));
+        assert_eq!(read_message(&mut there.reader).unwrap(), Message::Unpair);
     }
 
     /// Closed right away, a connection where something is still arriving is
