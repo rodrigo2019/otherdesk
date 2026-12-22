@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use otherdesk_platform::{DriveSource, MountedDrive};
@@ -491,7 +491,7 @@ impl Local {
             FsOp::Stat { path } => ok(FsOk::Info(stat(&path)?)),
             FsOp::List { path } => ok(FsOk::List(list(&path)?)),
             FsOp::Open { path, write, create } => {
-                let local = file_path(&path)?;
+                let local = if create { new_path(&path)? } else { file_path(&path)? };
                 if !create && fs::metadata(&local).map_err(fs_error)?.is_dir() {
                     return Err(FsError::IsADirectory);
                 }
@@ -511,7 +511,7 @@ impl Local {
                 ok(FsOk::Opened { handle, info })
             }
             FsOp::MakeDir { path } => {
-                let local = file_path(&path)?;
+                let local = new_path(&path)?;
                 fs::create_dir(&local).map_err(fs_error)?;
                 ok(FsOk::Info(info_of(name_of(&path), &fs::metadata(&local).map_err(fs_error)?)))
             }
@@ -585,7 +585,7 @@ impl Local {
                 ok(FsOk::Done)
             }
             FsOp::Rename { from, to, replace } => {
-                let (local_from, local_to) = (file_path(&from)?, file_path(&to)?);
+                let (local_from, local_to) = (file_path(&from)?, new_path(&to)?);
                 // A change of case only is the same file, not one in the way.
                 let same = from.to_lowercase() == to.to_lowercase();
                 if !replace && !same && fs::symlink_metadata(&local_to).is_ok() {
@@ -595,9 +595,10 @@ impl Local {
                 ok(FsOk::Done)
             }
             FsOp::Space => {
-                let (total, free) = roots()
+                let (total, free) = DRIVES
+                    .all(A_LOOK)
                     .iter()
-                    .filter_map(|(_, root)| otherdesk_platform::disk_space(root))
+                    .filter_map(|(_, drive)| drive.as_ref()?.space)
                     .fold((0, 0), |(t, f), (dt, df)| (t + dt, f + df));
                 ok(FsOk::Space { total, free })
             }
@@ -626,38 +627,140 @@ impl Local {
     }
 }
 
-/// The top level: one folder per drive, by name, and where it is.
-fn roots() -> Vec<(String, PathBuf)> {
+/// How long what we know of a drive is taken for how it is.
+const DRIVE_FRESH: Duration = Duration::from_secs(10);
+/// How long to wait for drives to say how they are, to list them. One that
+/// takes longer shows as a plain folder, or as it was.
+const A_LOOK: Duration = Duration::from_secs(1);
+/// How long to wait for a drive to say how it is now, when we know how it
+/// was.
+const A_MOMENT: Duration = Duration::from_millis(250);
+
+/// One of this computer's drives.
+#[derive(Clone)]
+struct Drive {
+    root: PathBuf,
+    /// It shows another computer: that one's files are not ours to share,
+    /// and may well be the files of who is asking.
+    shows_computer: bool,
+    info: FsInfo,
+    /// Its size and what is free of it.
+    space: Option<(u64, u64)>,
+}
+
+/// This computer's drives by name, as they were when last looked at.
+///
+/// Looking at one takes as long as it takes to answer: a disk on a network
+/// may need a minute to say it is gone. So each is looked at on a thread of
+/// its own, and only those who want that very drive wait for it.
+struct Drives {
+    names: fn() -> Vec<String>,
+    look: fn(&str) -> Drive,
+    known: Mutex<HashMap<String, Known>>,
+    looked: Condvar,
+}
+
+#[derive(Default)]
+struct Known {
+    drive: Option<(Instant, Drive)>,
+    looking: bool,
+}
+
+static DRIVES: LazyLock<Drives> = LazyLock::new(|| Drives::new(drive_names, look_at_drive));
+
+impl Drives {
+    fn new(names: fn() -> Vec<String>, look: fn(&str) -> Drive) -> Self {
+        Drives { names, look, known: Mutex::default(), looked: Condvar::new() }
+    }
+
+    /// Every drive there is, but for those that show other computers. Those
+    /// that didn't answer within `most` are `None`, or as they were.
+    fn all(&'static self, most: Duration) -> Vec<(String, Option<Drive>)> {
+        let names = (self.names)();
+        for name in &names {
+            self.look_again(name);
+        }
+        let until = Instant::now() + most;
+        let mut known = lock(&self.known);
+        // Letters come and go.
+        known.retain(|name, k| k.looking || names.contains(name));
+        drop(known);
+        let drives = names.into_iter().map(|name| {
+            let drive = self.wait(&name, until);
+            (name, drive)
+        });
+        drives.filter(|(_, d)| !d.as_ref().is_some_and(|d| d.shows_computer)).collect()
+    }
+
+    /// The drive called `name`.
+    fn get(&'static self, name: &str) -> Result<Drive, FsError> {
+        let name = (self.names)().into_iter().find(|n| n.eq_ignore_ascii_case(name)).ok_or(FsError::NotFound)?;
+        let known = self.look_again(&name);
+        let most = if known { A_MOMENT } else { CALL_TIMEOUT / 2 };
+        let drive = self.wait(&name, Instant::now() + most);
+        let drive = drive.ok_or_else(|| FsError::Other("that drive doesn't answer".into()))?;
+        if drive.shows_computer { Err(FsError::NotFound) } else { Ok(drive) }
+    }
+
+    /// Has the drive looked at, unless it was lately or is being. Returns
+    /// whether it is known how it was.
+    fn look_again(&'static self, name: &str) -> bool {
+        let mut known = lock(&self.known);
+        let k = known.entry(name.to_owned()).or_default();
+        let fresh = k.drive.as_ref().is_some_and(|(at, _)| at.elapsed() < DRIVE_FRESH);
+        if !fresh && !k.looking {
+            k.looking = true;
+            let name = name.to_owned();
+            spawn("otherdesk-drive-look", move || {
+                let drive = (self.look)(&name);
+                lock(&self.known).insert(name, Known { drive: Some((Instant::now(), drive)), looking: false });
+                self.looked.notify_all();
+            });
+        }
+        k.drive.is_some()
+    }
+
+    /// The drive once it was looked at, or as it was if that takes longer
+    /// than `until`.
+    fn wait(&self, name: &str, until: Instant) -> Option<Drive> {
+        let known = lock(&self.known);
+        let left = until.saturating_duration_since(Instant::now());
+        let looking = |known: &mut HashMap<String, Known>| known.get(name).is_some_and(|k| k.looking);
+        let (known, _) = self.looked.wait_timeout_while(known, left, looking).unwrap_or_else(|e| e.into_inner());
+        known.get(name)?.drive.as_ref().map(|(_, drive)| drive.clone())
+    }
+}
+
+fn drive_names() -> Vec<String> {
     #[cfg(windows)]
     {
-        // Looking at every drive takes a while, and every request needs
-        // the list: keep it for a few seconds.
-        // Not locked while looking: looking at a drive another computer's
-        // files are shown on may take a while.
-        static CACHE: Mutex<Option<(Instant, Vec<char>)>> = Mutex::new(None);
-        let cached = lock(&CACHE).clone().filter(|(at, _)| at.elapsed() < Duration::from_secs(10));
-        let letters = match cached {
-            Some((_, letters)) => letters,
-            None => {
-                let letters = otherdesk_platform::local_drives();
-                *lock(&CACHE) = Some((Instant::now(), letters.clone()));
-                letters
-            }
-        };
-        letters.into_iter().map(|l| (l.to_string(), PathBuf::from(format!("{l}:\\")))).collect()
+        otherdesk_platform::drive_letters().into_iter().map(String::from).collect()
     }
     #[cfg(not(windows))]
     {
-        vec![("root".to_owned(), PathBuf::from("/"))]
+        vec!["root".to_owned()]
     }
+}
+
+fn look_at_drive(name: &str) -> Drive {
+    // Written so that Windows takes every name after it as it is: it would
+    // look for `notes` when asked for `notes.` otherwise.
+    #[cfg(windows)]
+    let (root, plain) = (PathBuf::from(format!(r"\\?\{name}:\")), PathBuf::from(format!(r"{name}:\")));
+    #[cfg(not(windows))]
+    let (root, plain) = (PathBuf::from("/"), PathBuf::from("/"));
+    if otherdesk_platform::shows_other_computer(&plain) {
+        return Drive { root, shows_computer: true, info: folder(name.to_owned()), space: None };
+    }
+    let info = drive_info(name.to_owned(), &plain);
+    Drive { root, shows_computer: false, info, space: otherdesk_platform::disk_space(&plain) }
 }
 
 /// Where `path` (as the protocol writes it) is on this computer. Only
 /// inside a drive: the top level and the drives themselves are not files.
 fn file_path(path: &str) -> Result<PathBuf, FsError> {
     let mut parts = path.split('/');
-    let drive = parts.next().unwrap_or_default();
-    let mut local = roots().into_iter().find(|(name, _)| name.eq_ignore_ascii_case(drive)).ok_or(FsError::NotFound)?.1;
+    let mut local = DRIVES.get(parts.next().unwrap_or_default())?.root;
     let mut any = false;
     for part in parts {
         let bad = part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':', '\0']);
@@ -676,15 +779,114 @@ fn file_path(path: &str) -> Result<PathBuf, FsError> {
     Ok(local)
 }
 
+/// [`file_path`], for something to be made there: not under a name that
+/// programs here could then not open, or would take for something else.
+fn new_path(path: &str) -> Result<PathBuf, FsError> {
+    let name = name_of(path);
+    if cfg!(windows) && !usable_name(&name) {
+        return Err(FsError::Other(format!("Windows can't use the name \"{name}\"")));
+    }
+    file_path(path)
+}
+
+/// Whether Windows takes `name` as it is: it leaves out dots and spaces at
+/// the end, and some names are devices, whatever comes after a dot.
+fn usable_name(name: &str) -> bool {
+    let device = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let numbered = |of: &str| {
+        device.strip_prefix(of).is_some_and(|n| n.chars().count() == 1 && n.contains(|c| "123456789¹²³".contains(c)))
+    };
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str()) || numbered("COM") || numbered("LPT");
+    !device && !name.ends_with(['.', ' '])
+}
+
+/// How many links leading to links are followed, as in Windows.
+const MAX_LINKS: u32 = 63;
+
 /// Whether `path` is where other computers' files are shown on this one,
 /// or in there: those are theirs to share, not ours, and two computers that
 /// open each other's files would otherwise go round in circles.
+///
+/// By whatever name or link it is reached: each folder on the way is
+/// compared with that one itself. Where a link leads is found out without
+/// going there, which could mean asking the other computer.
 fn shows_computers(path: &Path) -> bool {
-    otherdesk_platform::shown_computers_folder().is_some_and(|folder| {
-        let lower = |p: &Path| p.to_string_lossy().to_lowercase().trim_end_matches(['\\', '/']).to_owned();
-        let (path, folder) = (lower(path), lower(&folder));
-        path == folder || path.strip_prefix(&folder).is_some_and(|rest| rest.starts_with(['\\', '/']))
-    })
+    /// Folders lately found to be fine, for the many requests about what is
+    /// in the same one.
+    static FINE: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
+    const FINE_FOR: Duration = Duration::from_secs(2);
+
+    let Some(computers) = otherdesk_platform::shown_computers_folder() else { return false };
+    // Not there: nothing was ever shown.
+    let Some(computers) = otherdesk_platform::file_id(&computers) else { return false };
+    let Some(parent) = path.parent() else { return leads_into(path, computers, MAX_LINKS) };
+    let fine = lock(&FINE).as_ref().and_then(|f| f.get(parent)).is_some_and(|at| at.elapsed() < FINE_FOR);
+    if !fine {
+        if leads_into(parent, computers, MAX_LINKS) {
+            return true;
+        }
+        let mut known = lock(&FINE);
+        let known = known.get_or_insert_default();
+        known.retain(|_, at| at.elapsed() < FINE_FOR);
+        known.insert(parent.to_owned(), Instant::now());
+    }
+    is_way_into(path, computers, MAX_LINKS) == Some(true)
+}
+
+/// Whether `path` is the folder `computers`, or in it, or in a computer's
+/// drive, following at most `links` links.
+fn leads_into(path: &Path, computers: (u32, u64), links: u32) -> bool {
+    let mut on_the_way = PathBuf::new();
+    for part in path.components() {
+        on_the_way.push(part);
+        match part {
+            Component::Prefix(_) => {}
+            Component::RootDir if otherdesk_platform::shows_other_computer(&on_the_way) => return true,
+            _ => match is_way_into(&on_the_way, computers, links) {
+                Some(true) => return true,
+                Some(false) => {}
+                // Nothing there, nor after it.
+                None => return false,
+            },
+        }
+    }
+    false
+}
+
+/// [`leads_into`], for `path` itself: the folder it is in is known not to.
+/// `None` when there is nothing.
+fn is_way_into(path: &Path, computers: (u32, u64), links: u32) -> Option<bool> {
+    let own = match fs::symlink_metadata(path) {
+        Ok(own) => own,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        // Not for us to look at, though what is in it may be.
+        Err(_) => return Some(otherdesk_platform::file_id(path) == Some(computers)),
+    };
+    if own.is_symlink() {
+        if links == 0 || otherdesk_platform::shows_other_computer(path) {
+            return Some(true);
+        }
+        if let Ok(target) = fs::read_link(path) {
+            let target = without_dots(&path.parent().unwrap_or(path).join(target));
+            return Some(leads_into(&target, computers, links - 1));
+        }
+    }
+    Some(own.is_dir() && otherdesk_platform::file_id(path) == Some(computers))
+}
+
+/// `path` with its `..` worked out, as Windows does for links.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 fn name_of(path: &str) -> String {
@@ -696,8 +898,7 @@ fn stat(path: &str) -> Result<FsInfo, FsError> {
         return Ok(folder(String::new()));
     }
     if !path.contains('/') {
-        let (name, root) = roots().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(path)).ok_or(FsError::NotFound)?;
-        return Ok(drive_info(name, &root));
+        return Ok(DRIVES.get(path)?.info);
     }
     look(name_of(path), &file_path(path)?)
 }
@@ -759,41 +960,28 @@ fn drive_info(name: String, root: &Path) -> FsInfo {
 fn list(path: &str) -> Result<Vec<FsInfo>, FsError> {
     if path.is_empty() {
         // Drives without a disk in them still show, as empty folders.
-        return Ok(roots().into_iter().map(|(name, root)| drive_info(name, &root)).collect());
+        let shown = |(name, drive): (String, Option<Drive>)| drive.map_or_else(|| folder(name), |d| d.info);
+        return Ok(DRIVES.all(A_LOOK).into_iter().map(shown).collect());
     }
-    let dir = if path.contains('/') {
-        file_path(path)?
-    } else {
-        roots().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(path)).ok_or(FsError::NotFound)?.1
-    };
+    let dir = if path.contains('/') { file_path(path)? } else { DRIVES.get(path)?.root };
+    let computers = otherdesk_platform::shown_computers_folder();
+    let computers = computers.and_then(|c| Some((c.file_name()?.to_owned(), otherdesk_platform::file_id(&c)?)));
     let mut out = Vec::new();
     for entry in fs::read_dir(&dir).map_err(fs_error)? {
         let Ok(entry) = entry else { continue };
-        let Ok(kind) = entry.file_type() else { continue };
-        // Another computer shown here, reached by any way (links included).
-        if kind.is_dir() && is_link(&entry) && otherdesk_platform::shows_other_computer(&entry.path()) {
-            continue;
-        }
         // A name that isn't valid Unicode couldn't be asked for again.
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
         let Ok(own) = entry.metadata() else { continue };
+        // Where other computers are shown here, or a link that leads there.
+        if let Some((folder, id)) = &computers
+            && (own.is_symlink() || entry.file_name().eq_ignore_ascii_case(folder))
+            && is_way_into(&entry.path(), *id, MAX_LINKS) == Some(true)
+        {
+            continue;
+        }
         out.push(described(name, &entry.path(), &own));
     }
     Ok(out)
-}
-
-/// A link, junction or mounted volume: only these can lead to another
-/// computer.
-fn is_link(entry: &fs::DirEntry) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        entry.metadata().is_ok_and(|m| m.file_attributes() & 0x400 != 0)
-    }
-    #[cfg(not(windows))]
-    {
-        entry.file_type().is_ok_and(|t| t.is_symlink())
-    }
 }
 
 fn folder(name: String) -> FsInfo {
@@ -1556,7 +1744,7 @@ mod tests {
 
     #[test]
     fn paths_stay_inside_a_drive() {
-        let drive = &roots()[0].0;
+        let drive = &drive_names().into_iter().find(|n| n == "C" || n == "root").unwrap();
         assert_eq!(file_path(drive), Err(FsError::Denied));
         assert_eq!(file_path(""), Err(FsError::NotFound));
         assert!(matches!(file_path(&format!("{drive}/..")), Err(FsError::Other(_))));
@@ -1565,6 +1753,108 @@ mod tests {
         assert!(matches!(file_path(&format!("{drive}/a\\b")), Err(FsError::Other(_))));
         assert!(matches!(file_path(&format!("{drive}//b")), Err(FsError::Other(_))));
         assert!(file_path(&format!("{drive}/Users/ana")).unwrap().ends_with("ana"));
+    }
+
+    /// A drive that takes forever to answer, and one that doesn't.
+    fn look_at_test_drive(name: &str) -> Drive {
+        if name == "N" {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        Drive { root: PathBuf::from(name), shows_computer: name == "O", info: folder(name.into()), space: None }
+    }
+
+    #[test]
+    fn a_drive_that_does_not_answer_keeps_nobody_else_waiting() {
+        static TEST: LazyLock<Drives> =
+            LazyLock::new(|| Drives::new(|| ["C", "N", "O"].map(String::from).into(), look_at_test_drive));
+        let started = Instant::now();
+        std::thread::spawn(|| TEST.get("N"));
+        assert_eq!(TEST.get("c").unwrap().root, PathBuf::from("C"));
+        assert_eq!(TEST.get("O").err(), Some(FsError::NotFound), "shows another computer");
+        assert_eq!(TEST.get("X").err(), Some(FsError::NotFound));
+        let all = TEST.all(Duration::from_millis(100));
+        let all: Vec<_> = all.iter().map(|(name, d)| (name.as_str(), d.is_some())).collect();
+        assert_eq!(all, [("C", true), ("N", false)]);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn names_windows_changes_are_not_made() {
+        for good in ["notes.txt", ".hidden", "a b", "console", "com10", "COM", "nul_", "lpt0", "olá"] {
+            assert!(usable_name(good), "{good}");
+        }
+        for bad in ["notes.", "notes ", "nul", "NUL.txt", "con .txt", "Com1", "lpt9.a.b", "...", "com²"] {
+            assert!(!usable_name(bad), "{bad}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_mean_exactly_what_they_say() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes"), b"plain").unwrap();
+        let local = Local::default();
+        let root = wire(dir.path());
+        for other in ["notes.", "notes ", "notes. ."] {
+            let path = format!("{root}/{other}");
+            assert_eq!(local.run(FsOp::Stat { path: path.clone() }, &[]).unwrap_err(), FsError::NotFound, "{other:?}");
+            let delete = FsOp::Delete { path: path.clone(), dir: false };
+            assert_eq!(local.run(delete, &[]).unwrap_err(), FsError::NotFound, "{other:?}");
+            for make in [FsOp::MakeDir { path: path.clone() }, FsOp::Open { path, write: true, create: true }] {
+                assert!(matches!(local.run(make, &[]), Err(FsError::Other(_))), "{other:?}");
+            }
+        }
+        // One there already, made by a program that can: it, not the other.
+        let exact = PathBuf::from(format!("{}\\notes.", dir.path().canonicalize().unwrap().display()));
+        fs::write(&exact, b"dotted!").unwrap();
+        let (FsOk::Info(info), _) = local.run(FsOp::Stat { path: format!("{root}/notes.") }, &[]).unwrap() else {
+            panic!()
+        };
+        assert_eq!((info.name.as_str(), info.size), ("notes.", 7));
+        local.run(FsOp::Delete { path: format!("{root}/notes."), dir: false }, &[]).unwrap();
+        assert!(!exact.exists());
+        assert_eq!(fs::read(dir.path().join("notes")).unwrap(), b"plain");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn no_way_leads_to_where_computers_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        // As if other computers were shown in here.
+        let otherdesk = dir.path().join("Otherdesk folder");
+        let computers = otherdesk.join("Computers");
+        fs::create_dir_all(computers.join("desk-b").join("C")).unwrap();
+        let id = otherdesk_platform::file_id(&computers).unwrap();
+        let junction = |name: &str, to: &Path| {
+            let link = dir.path().join(name);
+            let out = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(to).output();
+            assert!(out.unwrap().status.success(), "a junction");
+            link
+        };
+        let straight = junction("straight", &computers);
+        let above = junction("above", &otherdesk);
+        let within = junction("within", &computers.join("desk-b").join("C"));
+        let twice = junction("twice", &within);
+        let elsewhere = junction("elsewhere", dir.path());
+        let into = |path: &Path| leads_into(path, id, MAX_LINKS);
+        for way in [&computers, &computers.join("desk-b"), &straight, &straight.join("desk-b"), &within, &twice] {
+            assert!(into(way), "{}", way.display());
+        }
+        assert!(into(&above.join("Computers").join("desk-b").join("C")));
+        assert!(into(&elsewhere.join("Otherdesk folder").join("computers")));
+        assert!(into(&PathBuf::from(computers.to_string_lossy().to_uppercase())));
+        // Its short name, on disks that give them.
+        let short = dir.path().join("OTHERD~1");
+        if short.exists() {
+            assert!(into(&short.join("COMPUT~1")) || !short.join("COMPUT~1").exists());
+            assert!(into(&short.join("Computers")));
+        }
+        for fine in [dir.path(), &otherdesk, &above, &elsewhere, &otherdesk.join("nothing here")] {
+            assert!(!into(fine), "{}", fine.display());
+        }
+        // A link that leads to itself ends too.
+        let ring = junction("ring", &dir.path().join("ring"));
+        assert!(into(&ring));
     }
 
     #[test]
