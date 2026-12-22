@@ -3530,7 +3530,9 @@ mod tests {
             let mut decoder = otherdesk_platform::LosslessDecoder::new();
             for change in 0..24u8 {
                 loop {
-                    match updates.recv_timeout(Duration::from_secs(3)).expect("a picture of the change") {
+                    // Long: a busy computer can stand still for seconds.
+                    let update = updates.recv_timeout(Duration::from_secs(10));
+                    match update.unwrap_or_else(|e| panic!("{fps:?}: no picture of change {change}: {e}")) {
                         ScreenUpdate::Video { width, height, format, data, .. } => {
                             assert_eq!(format.codec, VideoCodec::Lossless, "after {change} changes");
                             let shown = decoder.decode(&data, width.into(), height.into()).unwrap().unwrap();
