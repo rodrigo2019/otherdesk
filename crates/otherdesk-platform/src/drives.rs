@@ -14,6 +14,8 @@ pub trait DriveSource: Send + Sync {
     /// Sends `op` (with `data`, the bytes of a write) and waits for the
     /// answer; the bytes of a read come back with it.
     fn call(&self, op: FsOp, data: &[u8]) -> std::result::Result<(FsOk, Vec<u8>), FsError>;
+    /// Stops: calls being waited for fail now, and so does any after.
+    fn close(&self) {}
 }
 
 /// A drive showing another computer's files. Dropping it removes the drive.

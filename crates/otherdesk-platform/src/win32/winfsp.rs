@@ -446,6 +446,9 @@ impl Drop for WinFspDrive {
         // dispatcher (waiting for operations under way), then the rest;
         // only then is nothing left that uses the volume.
         unsafe {
+            // Those operations fail now rather than when the other computer
+            // answers, if it still does.
+            (*self.volume).source.close();
             (self.api.remove_mount_point)(self.fs);
             (self.api.stop_dispatcher)(self.fs);
             (self.api.delete)(self.fs);
@@ -463,8 +466,51 @@ impl Drop for WinFspDrive {
     }
 }
 
-/// Folders listed lately, by path in lower case.
-type Listings = HashMap<String, Listing>;
+/// What folders held when they were listed lately.
+#[derive(Default)]
+struct Listings {
+    /// By path in lower case.
+    known: HashMap<String, Listing>,
+    /// Listings asked for and not answered yet, by number: the folder, and
+    /// whether something in it changed since. The answer may then be from
+    /// before the change, and isn't kept.
+    asked: HashMap<u64, (String, bool)>,
+    next: u64,
+}
+
+impl Listings {
+    fn ask(&mut self, path: &str) -> u64 {
+        self.next += 1;
+        self.asked.insert(self.next, (path.to_lowercase(), false));
+        self.next
+    }
+
+    /// The answer to `ask`, or `None` when it failed.
+    fn answered(&mut self, number: u64, entries: Option<&[FsInfo]>) {
+        let Some((path, changed)) = self.asked.remove(&number) else { return };
+        let Some(entries) = entries.filter(|_| !changed) else { return };
+        let by_name = entries.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
+        self.known.retain(|_, l| l.at.elapsed() < LISTING_FRESH);
+        self.known.insert(path, Listing { at: Instant::now(), entries: entries.to_vec(), by_name });
+    }
+
+    fn get(&self, path: &str, fresh: Duration) -> Option<&Listing> {
+        self.known.get(&path.to_lowercase()).filter(|l| l.at.elapsed() < fresh)
+    }
+
+    /// Something at `path` changes: listings of the folder it is in, and of
+    /// it and what is in it when it is a folder, are out of date.
+    fn forget(&mut self, path: &str) {
+        let path = path.to_lowercase();
+        let parent = split(&path).0;
+        let about =
+            |p: &str| p == parent || p.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        self.known.retain(|p, _| !about(p));
+        for (p, changed) in self.asked.values_mut() {
+            *changed |= about(p);
+        }
+    }
+}
 
 struct Listing {
     at: Instant,
@@ -480,7 +526,6 @@ struct Volume {
     /// Every file and folder's security descriptor: everyone may do
     /// anything; the other computer decides what really happens.
     security: Vec<u8>,
-    /// What folders held when they were listed lately.
     listings: Mutex<Listings>,
     /// Size and free space, refreshed in the background: see
     /// [`get_volume_info`].
@@ -523,7 +568,7 @@ impl Volume {
             source,
             label,
             security: security_descriptor("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)")?,
-            listings: Mutex::new(HashMap::new()),
+            listings: Mutex::default(),
             space: Arc::default(),
             drives: Mutex::new(HashMap::new()),
         })
@@ -568,9 +613,7 @@ impl Volume {
             return Ok(disk_ini_info(&drive));
         }
         let (parent, name) = split(path);
-        if let Some(known) = self.listings().get(&parent.to_lowercase())
-            && known.at.elapsed() < LISTING_FRESH
-        {
+        if let Some(known) = self.listings().get(parent, LISTING_FRESH) {
             return known.by_name.get(&name.to_lowercase()).map(|&i| known.entries[i].clone()).ok_or(FsError::NotFound);
         }
         let info = self.info(FsOp::Stat { path: path.to_owned() })?;
@@ -583,6 +626,13 @@ impl Volume {
     }
 
     fn list(&self, path: &str) -> std::result::Result<Vec<FsInfo>, FsError> {
+        let number = self.listings().ask(path);
+        let entries = self.ask_list(path);
+        self.listings().answered(number, entries.as_deref().ok());
+        entries
+    }
+
+    fn ask_list(&self, path: &str) -> std::result::Result<Vec<FsInfo>, FsError> {
         let mut entries = match self.call(FsOp::List { path: path.to_owned() }, &[])? {
             (FsOk::List(entries), _) => entries,
             _ => return Err(unexpected()),
@@ -597,17 +647,12 @@ impl Volume {
             entries.retain(|e| !e.name.eq_ignore_ascii_case(DESKTOP_INI));
             entries.push(disk_ini_info(&drive));
         }
-        let by_name = entries.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
-        let listing = Listing { at: Instant::now(), entries: entries.clone(), by_name };
-        self.listings().insert(path.to_lowercase(), listing);
         Ok(entries)
     }
 
     /// [`Volume::list`], or the same as a moment ago.
     fn list_again(&self, path: &str) -> std::result::Result<Vec<FsInfo>, FsError> {
-        if let Some(known) = self.listings().get(&path.to_lowercase())
-            && known.at.elapsed() < LISTING_AGAIN
-        {
+        if let Some(known) = self.listings().get(path, LISTING_AGAIN) {
             return Ok(known.entries.clone());
         }
         self.list(path)
@@ -632,12 +677,15 @@ impl Volume {
         (depth(path) == 2 && name.eq_ignore_ascii_case(DESKTOP_INI)).then(|| self.drive(drive)).flatten()
     }
 
-    /// Something at `path` changed: what we remember of it, and of the
-    /// folder it is in, is out of date.
-    fn forget(&self, path: &str) {
-        let mut listings = self.listings();
-        listings.remove(&path.to_lowercase());
-        listings.remove(&split(path).0.to_lowercase());
+    /// Changes something at `path` with `change`. What we remember of it is
+    /// out of date from before, for those who look meanwhile, until after:
+    /// they may have been told how it was. Even when it fails: it may have
+    /// changed all the same.
+    fn changing<T>(&self, path: &str, change: impl FnOnce() -> T) -> T {
+        self.listings().forget(path);
+        let changed = change();
+        self.listings().forget(path);
+        changed
     }
 }
 
@@ -865,15 +913,15 @@ unsafe extern "C" fn create(
             return Err(FsError::Exists);
         }
         let dir = options & FILE_DIRECTORY_FILE != 0;
-        v.forget(&path);
-        let (mut info, handle) = if dir {
-            (v.info(FsOp::MakeDir { path: path.clone() })?, None)
-        } else {
-            match v.call(FsOp::Open { path: path.clone(), write: true, create: true }, &[])? {
-                (FsOk::Opened { handle, info }, _) => (info, Some(handle)),
-                _ => return Err(unexpected()),
+        let (mut info, handle) = v.changing(&path, || {
+            if dir {
+                return Ok((v.info(FsOp::MakeDir { path: path.clone() })?, None));
             }
-        };
+            match v.call(FsOp::Open { path: path.clone(), write: true, create: true }, &[])? {
+                (FsOk::Opened { handle, info }, _) => Ok((info, Some(handle))),
+                _ => Err(unexpected()),
+            }
+        })?;
         let extra = attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
         if extra != 0 {
             let set = FsOp::SetInfo {
@@ -883,7 +931,7 @@ unsafe extern "C" fn create(
                 accessed: None,
                 modified: None,
             };
-            if let Ok(i) = v.info(set) {
+            if let Ok(i) = v.changing(&path, || v.info(set)) {
                 info = i;
             }
         }
@@ -953,8 +1001,7 @@ unsafe extern "C" fn overwrite(
     guard(|| {
         let (v, o) = unsafe { (volume(fs), opened(ctx)) };
         let handle = o.handle(v)?;
-        v.forget(&o.path());
-        let mut info = v.info(FsOp::SetSize { handle, size: 0 })?;
+        let mut info = v.changing(&o.path(), || v.info(FsOp::SetSize { handle, size: 0 }))?;
         if replace != 0 || attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
             let set = FsOp::SetInfo {
                 path: o.path(),
@@ -963,7 +1010,7 @@ unsafe extern "C" fn overwrite(
                 accessed: None,
                 modified: None,
             };
-            if let Ok(i) = v.info(set) {
+            if let Ok(i) = v.changing(&o.path(), || v.info(set)) {
                 info = i;
             }
         }
@@ -982,9 +1029,13 @@ unsafe extern "C" fn cleanup(fs: Fs, ctx: Ctx, _name: Wstr, flags: u32) {
             if o.asked.lock().unwrap_or_else(|e| e.into_inner()).take().as_ref() != Some(&path) {
                 let _ = o.ask_to_delete(v);
             }
-            v.forget(&path);
-            // Windows has no way to report this failing.
-            let _ = v.done(FsOp::Delete { path, dir: o.dir });
+            // Windows has no way to report this failing, which is why it was
+            // asked about. What failed all the same shows again: nothing here
+            // remembers it as gone.
+            let deleted = v.changing(&path, || v.done(FsOp::Delete { path: path.clone(), dir: o.dir }));
+            if let Err(e) = deleted {
+                eprintln!("otherdesk: could not delete something on the other computer: {e:?}");
+            }
         }
         Ok(())
     });
@@ -1049,8 +1100,7 @@ unsafe extern "C" fn write(
         let handle = o.handle(v)?;
         let data = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), len as usize) };
         let op = FsOp::Write { handle, offset: (to_end == 0).then_some(offset), len, within: constrained != 0 };
-        v.forget(&o.path());
-        match v.call(op, data)? {
+        match v.changing(&o.path(), || v.call(op, data))? {
             (FsOk::Written { len, info }, _) => unsafe {
                 *done = len;
                 *out = file_info(&info);
@@ -1117,8 +1167,7 @@ unsafe extern "C" fn set_basic_info(
             accessed: some(accessed),
             modified: some(modified),
         };
-        v.forget(&path);
-        let info = v.info(op)?;
+        let info = v.changing(&path, || v.info(op))?;
         unsafe { *out = file_info(&info) };
         Ok(())
     })
@@ -1133,8 +1182,7 @@ unsafe extern "C" fn set_file_size(fs: Fs, ctx: Ctx, size: u64, allocation: u8, 
         // than what the file holds: then the file is cut short.
         let info = if allocation == 0 || size < current.size {
             let handle = o.handle(v)?;
-            v.forget(&path);
-            v.info(FsOp::SetSize { handle, size })?
+            v.changing(&path, || v.info(FsOp::SetSize { handle, size }))?
         } else {
             current
         };
@@ -1167,9 +1215,8 @@ unsafe extern "C" fn rename(fs: Fs, ctx: Ctx, _name: Wstr, new_name: Wstr, repla
         if depth(&from) < 2 || depth(&to) < 2 || o.made_here.is_some() || v.drive_of_ini(&to).is_some() {
             return Err(FsError::Denied);
         }
-        v.forget(&from);
-        v.forget(&to);
-        v.done(FsOp::Rename { from, to: to.clone(), replace: replace != 0 })?;
+        let op = FsOp::Rename { from: from.clone(), to: to.clone(), replace: replace != 0 };
+        v.changing(&from, || v.changing(&to, || v.done(op)))?;
         *o.path.lock().unwrap_or_else(|e| e.into_inner()) = to;
         Ok(())
     })
@@ -1615,6 +1662,86 @@ mod tests {
                 unsafe { cleanup(m.fs(), ctx, std::ptr::null(), CLEANUP_DELETE) };
                 assert_eq!(m.asked(), [FsOp::Delete { path: "C/dir".into(), dir: true }], "asked once already");
             }
+            unsafe { close(m.fs(), ctx) };
+        }
+    }
+
+    #[test]
+    fn a_listing_from_before_a_change_is_not_kept() {
+        // The other computer lists the folder, then the change happens, and
+        // only then does the listing arrive.
+        let files = Arc::new(Mutex::new(vec![entry("old.txt", false, 0x20)]));
+        let (listed, was_listed) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (slow, gone) = (std::sync::atomic::AtomicBool::new(true), Mutex::new(gone));
+        let theirs = files.clone();
+        let m = Mounted::new(move |op| match op {
+            FsOp::List { .. } => {
+                let answer = theirs.lock().unwrap().clone();
+                if slow.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    listed.send(()).unwrap();
+                    gone.lock().unwrap().recv().unwrap();
+                }
+                Ok(FsOk::List(answer))
+            }
+            FsOp::Delete { .. } => {
+                theirs.lock().unwrap().clear();
+                Ok(FsOk::Done)
+            }
+            FsOp::Stat { path } => theirs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| path.ends_with(&e.name))
+                .cloned()
+                .map(FsOk::Info)
+                .ok_or(FsError::NotFound),
+            _ => Ok(FsOk::Done),
+        });
+        let v = unsafe { volume(m.fs()) };
+        let ctx = m.open("\\C\\dir\\old.txt");
+        std::thread::scope(|s| {
+            let listing = s.spawn(|| v.list("C/dir").unwrap());
+            was_listed.recv().unwrap();
+            unsafe { cleanup(m.fs(), ctx, std::ptr::null(), CLEANUP_DELETE) };
+            go.send(()).unwrap();
+            assert_eq!(listing.join().unwrap().len(), 1, "how it was when asked");
+        });
+        unsafe { close(m.fs(), ctx) };
+        assert_eq!(v.stat("C/dir/old.txt"), Err(FsError::NotFound), "deleted since");
+        assert_eq!(v.list_again("C/dir").unwrap(), []);
+        assert!(v.listings().asked.is_empty());
+    }
+
+    #[test]
+    fn a_change_is_about_its_folder_and_what_is_in_it() {
+        let mut l = Listings::default();
+        for path in ["C", "C/a", "C/a/b", "C/a/b/c", "C/ab", "D"] {
+            let n = l.ask(path);
+            l.answered(n, Some(&[]));
+        }
+        let n = l.ask("C/A/B");
+        l.forget("C/a/B");
+        l.answered(n, Some(&[]));
+        let mut left: Vec<_> = l.known.keys().map(String::as_str).collect();
+        left.sort();
+        assert_eq!(left, ["c", "c/ab", "d"]);
+    }
+
+    #[test]
+    fn a_delete_that_would_fail_is_refused() {
+        for (error, status) in [
+            (FsError::Denied, STATUS_ACCESS_DENIED),
+            (FsError::InUse, STATUS_SHARING_VIOLATION),
+            (FsError::NotFound, STATUS_OBJECT_NAME_NOT_FOUND),
+        ] {
+            let m = Mounted::new(move |op| match op {
+                FsOp::Stat { .. } => Ok(FsOk::Info(entry("a.txt", false, 0x20))),
+                FsOp::Rename { from, to, .. } if from == to => Err(error.clone()),
+                other => panic!("{other:?}"),
+            });
+            let ctx = m.open("\\C\\a.txt");
+            assert_eq!(unsafe { can_delete(m.fs(), ctx, std::ptr::null()) }, status);
             unsafe { close(m.fs(), ctx) };
         }
     }
