@@ -2806,6 +2806,7 @@ dependencies = [
  "rustls-cert-file-reader",
  "rustls-cert-reloadable-resolver",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -4147,6 +4148,7 @@ dependencies = [
 name = "otherdesk-core"
 version = "0.7.0"
 dependencies = [
+ "base64 0.22.1",
  "dirs",
  "if-addrs 0.16.0",
  "iroh",
@@ -4155,6 +4157,7 @@ dependencies = [
  "otherdesk-platform",
  "otherdesk-proto",
  "png",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",

@@ -9,6 +9,14 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+### Added
+
+- Over the internet, Otherdesk goes through the proxy Windows is set to use (a setup script, automatic detection or a fixed one), asked again for each connection, so it follows a VPN that connects or disconnects. It signs in to the proxy with the Windows account (Negotiate or NTLM). Only the way to the relay and lookup servers goes through it; direct connections between computers don't. A proxy that turns it away isn't gone around, and the line under **Over the internet** says what it answered.
+
+### Changed
+
+- The relay's certificate may also come from an authority this Windows trusts, such as the company's whose proxy inspects HTTPS. What paired computers send each other stays encrypted end to end, inside.
+
 ## [0.7.0] - 2026-12-21
 
 ### Security

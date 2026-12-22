@@ -12,6 +12,7 @@ pub(crate) mod keymap;
 pub(crate) mod net;
 pub(crate) mod notch;
 pub(crate) mod pacing;
+pub(crate) mod proxy;
 pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod shell;

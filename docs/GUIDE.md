@@ -166,6 +166,23 @@ need the same protocol, with the internet on through the same servers.
 Until they have met, the computer says under its name that it is being looked
 for.
 
+### Behind a company's proxy
+
+Where the internet is only reached through a proxy, Otherdesk uses the one
+Windows is set to use, and signs in to it with your Windows account if it asks.
+There is nothing to set up. Computers then talk through the relay, over HTTPS,
+which is plenty for the clipboard; the screen is slower than on a direct
+connection.
+
+The proxy still decides what it lets through. When it turns the relay away, the
+line under **Over the internet** says so, and only whoever runs the proxy can
+allow it. Some block number 0's public servers; ask them to allow yours, and
+whether sharing a clipboard with a computer of your own is fine there. A proxy
+that asks for a password of its own isn't supported.
+
+A VPN may also cut a computer off from others on the same network. They then
+need the internet to reach each other, even side by side.
+
 Under **Paired computers**, a connected computer says whether it's on the
 **Local network** or on the internet, directly or through the relay. A computer
 is reached while the app runs on it, so not at the Windows sign-in screen before

@@ -6,6 +6,7 @@
 //! pairs with them when both people confirm the same code, and keeps paired
 //! computers connected.
 
+mod bridge;
 mod clipboard;
 pub mod discovery;
 mod drives;
