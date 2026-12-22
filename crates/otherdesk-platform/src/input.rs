@@ -52,12 +52,30 @@ impl Held {
         keys.chain(buttons).collect()
     }
 
+    /// Whether two events are about the same key or button.
+    pub fn same(a: &InputEvent, b: &InputEvent) -> bool {
+        match (a, b) {
+            (InputEvent::Key { usage: a, .. }, InputEvent::Key { usage: b, .. }) => a == b,
+            (InputEvent::MouseButton { button: a, .. }, InputEvent::MouseButton { button: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
     }
 
     pub fn has_key(&self, usage: u32) -> bool {
         self.keys.contains(&usage)
+    }
+
+    /// Whether the key or button `event` presses or lets go of is held.
+    pub fn holds(&self, event: &InputEvent) -> bool {
+        match event {
+            InputEvent::Key { usage, .. } => self.keys.contains(usage),
+            InputEvent::MouseButton { button, .. } => self.buttons.contains(button),
+            _ => false,
+        }
     }
 
     pub fn buttons(&self) -> usize {
