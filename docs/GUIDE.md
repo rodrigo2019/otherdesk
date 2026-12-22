@@ -136,6 +136,12 @@ there tries an address you type, such as `192.168.1.20` (add the port, as in
 `192.168.1.20:50000`, when the other computer shows another than 47480 under
 *This computer*).
 
+Once paired, you don't need to type it again. Otherdesk keeps the last four
+addresses where each paired computer was on the local network, and looks for it
+there every few seconds, also after a restart and where computers can't find
+each other automatically. If its address changed meanwhile and it still isn't
+found, connect by address once more.
+
 ## Over the internet
 
 Pair two computers once on the same local network; after that they can find
@@ -181,7 +187,9 @@ whether sharing a clipboard with a computer of your own is fine there. A proxy
 that asks for a password of its own isn't supported.
 
 A VPN may also cut a computer off from others on the same network. They then
-need the internet to reach each other, even side by side.
+need the internet to reach each other, even side by side. When the VPN
+disconnects, or whoever runs it lets the other computer's address through, they
+go back to the local network by themselves.
 
 Under **Paired computers**, a connected computer says whether it's on the
 **Local network** or on the internet, directly or through the relay. A computer
