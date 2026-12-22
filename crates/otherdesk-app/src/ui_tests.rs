@@ -167,3 +167,34 @@ fn choosing_a_relay_of_ones_own_changes_nothing_until_it_is_used() {
     click(&mut w, "this-computer");
     assert!(!shows(&w, "stay in use"));
 }
+
+#[test]
+fn a_pause_shows_on_every_page_and_holds_the_switches() {
+    let mut w = window(crate::scene_paused);
+    for page in ["overview", "screen", "clipboard", "files", "this-computer"] {
+        click(&mut w, page);
+        assert!(shows(&w, "Screen and file sharing is paused."), "{page}");
+        // Text and images can't be paused, and it says so.
+        assert!(shows(&w, "Copied text and images still go to connected computers."), "{page}");
+        assert!(w.find("paused/resume").is_some());
+    }
+    for (page, switch) in [("screen", "screen/share"), ("clipboard", "files"), ("files", "drives/share")] {
+        click(&mut w, page);
+        assert!(shows(&w, "It turns on again when you resume"), "{page}: {switch}");
+    }
+}
+
+#[test]
+fn a_row_of_choices_is_one_tab_stop() {
+    let mut w = window(crate::scene_this_computer);
+    w.update(|_, tx| tx.focus("internet/via", true));
+    w.frame(0.0);
+    let first = w.presented_focus_key().map(str::to_owned);
+    assert!(first.as_deref().is_some_and(|k| k.starts_with("seg")), "{first:?}");
+    press(&mut w, Key::Right);
+    let second = w.presented_focus_key().map(str::to_owned);
+    assert!(second != first && second.as_deref().is_some_and(|k| k.starts_with("seg")), "{second:?}");
+    press(&mut w, Key::Tab);
+    let after = w.presented_focus_key().map(str::to_owned);
+    assert!(!after.as_deref().is_some_and(|k| k.starts_with("seg")), "{after:?}");
+}

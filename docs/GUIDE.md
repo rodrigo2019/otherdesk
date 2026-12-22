@@ -51,6 +51,17 @@ can't use the same data folder at once either: whichever starts second says
 so. To run a second copy on purpose, give it a folder of its own with the
 `OTHERDESK_HOME` environment variable.
 
+### Pausing
+
+**Pause screen and file sharing** in the tray icon's menu stops showing this
+computer's screen, sharing copied files and opening its files to others, all at
+once. **Resume** (there, or in the window) gives back just what was on before,
+also after a restart. Copied text and images can't be paused: they still go to
+connected computers.
+
+The tray icon gets an amber dot while someone sees this screen or has this
+computer's files open, and its tooltip and menu say who.
+
 ### If something goes wrong
 
 When Otherdesk can't start, its window opens and says why, with **Try again**,
