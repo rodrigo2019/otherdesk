@@ -7,15 +7,21 @@
 //!
 //! The log never holds what people copy or type, pairing codes or keys:
 //! nothing prints those, and [`clean`] takes out the names of copied files
-//! and what a panic quotes.
+//! and what a panic quotes. Computers' names stay out too, as the last lines
+//! are part of "Copy diagnostics": known ones ([`know`]) wherever they are,
+//! others where a message is known to name one.
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use otherdesk_core::{Snapshot, Status};
+
+use crate::diagnostics::words_out;
 
 const MOST: u64 = 1 << 20;
 const NOW: &str = "otherdesk.log";
@@ -31,7 +37,12 @@ struct Log {
     dir: PathBuf,
     most: u64,
     open: Mutex<Option<(File, u64)>>,
+    /// Computers' names, and what stands in for each, longest first.
+    names: Mutex<Vec<(String, String)>>,
 }
+
+/// Stands in for a computer's name.
+const COMPUTER: &str = "[a computer]";
 
 /// Starts the log in `home`, with panics in it and, where there is no
 /// console or file to print to, everything printed.
@@ -75,6 +86,19 @@ pub fn note(words: &str) {
     }
 }
 
+/// Keeps the names of the computers in `net` out of the log from now on,
+/// also once they are gone from there.
+pub fn know(net: &Snapshot) {
+    if let Some(log) = LOG.get() {
+        log.know(net);
+    }
+}
+
+/// Every computer's name known so far, and what stands in for it.
+pub fn names() -> Vec<(String, String)> {
+    LOG.get().map(|l| l.names().clone()).unwrap_or_default()
+}
+
 /// The folder with the log files, once started.
 pub fn dir() -> Option<&'static Path> {
     LOG.get().map(|l| l.dir.as_path())
@@ -87,12 +111,30 @@ pub fn tail(lines: usize) -> String {
 
 impl Log {
     fn new(dir: PathBuf, most: u64) -> Log {
-        Log { dir, most, open: Mutex::new(None) }
+        Log { dir, most, open: Mutex::new(None), names: Mutex::default() }
+    }
+
+    fn names(&self) -> MutexGuard<'_, Vec<(String, String)>> {
+        self.names.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn know(&self, net: &Snapshot) {
+        // One only seen on the network is never named here, and anyone there
+        // can call theirs what they like.
+        let met = net.computers.iter().filter(|c| c.status != Status::Found).map(|c| (&c.name, COMPUTER));
+        let mut names = self.names();
+        for (name, stand_in) in met.chain([(&net.me.name, "[this computer]")]) {
+            if !name.trim().is_empty() && !names.iter().any(|(known, _)| known == name) {
+                names.push((name.clone(), stand_in.to_owned()));
+                names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+            }
+        }
     }
 
     /// Failing to log is never a reason to fail.
     fn write(&self, words: &str) {
         let Some(words) = clean(words) else { return };
+        let words = words_out(&words, &self.names());
         let line = format!("{} {words}\n", utc(SystemTime::now()));
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         if open.as_ref().is_some_and(|(_, size)| size + line.len() as u64 > self.most) {
@@ -138,9 +180,35 @@ fn clean(line: &str) -> Option<String> {
     } else if let Some(at) = words.strip_prefix("lost ").and_then(|w| w.rfind(" while pasting it")) {
         format!("lost a pasted file{}", &words["lost ".len() + at..])
     } else {
-        words.to_owned()
+        unnamed(words)
     };
     Some(words.chars().take(LINE).collect())
+}
+
+/// `words` without the computer's name, for the messages that have one. It
+/// may be new: a computer can change its name.
+fn unnamed(words: &str) -> String {
+    const NAMING: [(&str, &str); 5] = [
+        ("", " asked for the newest Otherdesk"),
+        ("can't wake ", ": "),
+        ("can't open a window for ", "'s screen: "),
+        ("adding ", " to Explorer's navigation pane: "),
+        (" from ", ": "),
+    ];
+    for (before, after) in NAMING {
+        // Whatever was pasted is said before the name.
+        let start = match before {
+            " from " if words.starts_with("could not paste ") => words.find(before).map(|at| at + before.len()),
+            " from " => None,
+            _ => words.starts_with(before).then_some(before.len()),
+        };
+        if let Some(start) = start
+            && let Some(len) = words[start..].find(after)
+        {
+            return format!("{}{COMPUTER}{}", &words[..start], &words[start + len..]);
+        }
+    }
+    words.to_owned()
 }
 
 /// What a panic says, without the values it quotes: slicing text quotes the
@@ -276,6 +344,39 @@ mod tests {
         assert_eq!(
             panicked("assertion `left == right` failed\n  left: 1\n right: 2"),
             "assertion `left == right` failed"
+        );
+    }
+
+    #[test]
+    fn names_of_computers_stay_out_also_once_they_are_gone() {
+        // Where a message names one, whether it is known or not.
+        for (line, kept) in [
+            ("NEW PC asked for the newest Otherdesk", "[a computer] asked for the newest Otherdesk"),
+            ("can't wake NEW PC: not found", "can't wake [a computer]: not found"),
+            ("can't open a window for NEW PC's screen: no", "can't open a window for [a computer]'s screen: no"),
+            (
+                "adding NEW PC to Explorer's navigation pane: no",
+                "adding [a computer] to Explorer's navigation pane: no",
+            ),
+            ("could not paste 2 files from NEW PC: busy", "could not paste 2 files from [a computer]: busy"),
+            ("can't read the settings: from here", "can't read the settings: from here"),
+        ] {
+            assert_eq!(clean(&format!("otherdesk: {line}")).unwrap(), kept);
+        }
+        // Anywhere else, the ones that were in the window once.
+        let mut ui = crate::Ui::new();
+        crate::scene_computers(&mut ui);
+        let mut net = ui.net.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::new(dir.path().join("logs"), MOST);
+        log.know(&net);
+        net.computers.clear();
+        log.know(&net);
+        log.write("mounting in C:\\Peers\\MEDIA-PC as a drive for LAPTOP, on DESK-A");
+        let line = log.tail(1);
+        assert!(
+            line.ends_with("mounting in C:\\Peers\\[a computer] as a drive for [a computer], on [this computer]"),
+            "{line}"
         );
     }
 

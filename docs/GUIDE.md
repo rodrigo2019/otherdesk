@@ -48,7 +48,9 @@ The setup isn't signed yet, so Windows shows it as from an unknown publisher.
 Closing the window leaves Otherdesk in the tray, and opening it again shows
 that window rather than starting a second copy. The app and `otherdesk run`
 can't use the same data folder at once either: whichever starts second says
-so. To run a second copy on purpose, give it a folder of its own with the
+so. An Otherdesk started as administrator isn't found by one opened normally,
+which then says that another copy is running: quit the first from its own tray
+icon. To run a second copy on purpose, give it a folder of its own with the
 `OTHERDESK_HOME` environment variable.
 
 ### Pausing
@@ -57,7 +59,8 @@ so. To run a second copy on purpose, give it a folder of its own with the
 computer's screen, sharing copied files and opening its files to others, all at
 once. **Resume** (there, or in the window) gives back just what was on before,
 also after a restart. Copied text and images can't be paused: they still go to
-connected computers.
+connected computers. If pausing or resuming fails, the window opens and says
+what is shared.
 
 The tray icon gets an amber dot while someone sees this screen or has this
 computer's files open, and its tooltip and menu say who.
@@ -70,8 +73,8 @@ failed is kept in `logs` in its data folder, two files of at most 1 MB:
 **Open logs** under *This computer* shows them. They never hold what you copy
 or type, pairing codes or keys. **Copy diagnostics** copies the version, the
 settings, how each computer is connected and the last log lines, to paste
-where you ask for help; names of the computers in the window, addresses, relay
-and ids are left out. Read it before you send it.
+where you ask for help. Computers' names, addresses, relay and ids are taken
+out, but read it before you send it.
 
 ## How computers trust each other
 
