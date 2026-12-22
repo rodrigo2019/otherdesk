@@ -78,6 +78,8 @@ const POINTER_TRAIL: usize = 8;
 const MONITOR_WAIT: Duration = Duration::from_secs(1);
 /// How often thumbnails of the monitors are taken while the watcher asks.
 const THUMBNAIL_EVERY: Duration = Duration::from_millis(350);
+/// Pings waiting for an answer, at most: a watcher sends one a second.
+const PINGS: usize = 16;
 /// The biggest thumbnail a watcher may ask for, and accept.
 const THUMBNAIL_MOST: (u32, u32) = (640, 400);
 /// How often the host looks whether the watcher may still see its screen.
@@ -330,8 +332,22 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
         let match_screen = request.match_screen;
         spawn("otherdesk-screen-access", move || guard(&inner, remote, serial, &from, socket, match_screen));
     }
+    // Answers go out behind whatever is being sent: that delay counts. A
+    // thread of their own waits for it, so input and acknowledgements
+    // never do.
+    let (ping, pings) = mpsc::sync_channel(PINGS);
     {
-        let (from, out) = (from.clone(), out.clone());
+        let out = out.clone();
+        spawn("otherdesk-screen-pong", move || {
+            for () in pings {
+                if out.put(&ScreenUpdate::Pong).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    {
+        let from = from.clone();
         spawn("otherdesk-screen-in", move || {
             let mut area = None;
             while let Ok(msg) = read_message(&mut reader) {
@@ -375,9 +391,8 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
                         from.flow().visible(visible, Instant::now());
                         from.wake.notify_one();
                     }
-                    // Behind whatever is being sent: that delay counts.
                     Message::Ping => {
-                        let _ = out.put(&ScreenUpdate::Pong);
+                        let _ = ping.try_send(());
                     }
                     Message::Sound(on) => from.sound.store(on, Ordering::SeqCst),
                     Message::Input(event) => {
@@ -502,14 +517,24 @@ struct References {
 }
 
 impl References {
-    fn submitted(&mut self, input: Submission, restarted: bool, buffered: bool, reference: Option<&Frame>) {
+    /// `scrolls`: the picture is one that scroll copies work on.
+    /// `reference`: a copy of it is worth keeping for the next one, as the
+    /// watcher may use them too.
+    fn submitted(
+        &mut self,
+        input: Submission,
+        restarted: bool,
+        buffered: bool,
+        scrolls: bool,
+        reference: Option<&Frame>,
+    ) {
         if restarted {
             *self = Self::default();
             self.inputs.push_back(Submission { key: true, motion: false, ..input });
             return;
         }
         self.inputs.push_back(input);
-        self.pending = buffered && reference.is_some();
+        self.pending = buffered && scrolls;
         if let Some(frame) = reference {
             if let Some(old) = &mut self.previous
                 && (old.width, old.height) == (frame.width, frame.height)
@@ -977,7 +1002,8 @@ fn stream(
         let restarted = enc.take_restart();
         let motion = !key && !still && !repeat && limit != Some(otherdesk_proto::StreamLimit::Hidden);
         let input = Submission { key, motion, cost: last_encoded.elapsed(), local, prepare, unmeasured_readback };
-        refs.submitted(input, restarted, data.is_empty(), frame.filter(|_| use_scroll));
+        let reference = frame.filter(|_| use_scroll && from.credits().may_scroll());
+        refs.submitted(input, restarted, data.is_empty(), use_scroll, reference);
         if restarted || (texture.is_some() && !enc.accepts_texture()) {
             // A device error can switch the same encoder to system memory.
             from.new_generation(&mut policy);
@@ -1124,12 +1150,12 @@ fn decode_png(bytes: &[u8], limit: (u32, u32), most: usize) -> Option<Frame> {
     let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), png::Limits { bytes: most });
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    if reader.info().width > limit.0 || reader.info().height > limit.1 {
+        return None;
+    }
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width, info.height);
-    if w > limit.0 || h > limit.1 {
-        return None;
-    }
     let pixels = &buf[..info.buffer_size()];
     let bgra: Vec<u8> = match info.color_type {
         png::ColorType::Rgb => pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [b, g, r, 255]).collect(),
@@ -1604,6 +1630,9 @@ fn watch(
                 let taken = Instant::now();
                 let decoded = match update {
                     ScreenUpdate::Video { width, height, format, data, keyframe } => {
+                        if !Frame::plausible(width.into(), height.into()) {
+                            return Err(crate::Error::Protocol);
+                        }
                         if meter.format != Some(format) {
                             failures = 0;
                             without_picture = 0;
@@ -2805,11 +2834,11 @@ mod tests {
         let mut refs = References::default();
         let frame = Frame::new(16, 16);
         let delta = Submission { motion: true, cost: Duration::from_millis(5), ..Default::default() };
-        refs.submitted(delta, false, true, Some(&frame));
+        refs.submitted(delta, false, true, true, Some(&frame));
         assert!(refs.pending && refs.previous.is_some());
-        refs.submitted(delta, true, true, Some(&frame));
+        refs.submitted(delta, true, true, true, Some(&frame));
         assert!(!refs.pending && refs.previous.is_none());
-        refs.submitted(delta, false, false, None);
+        refs.submitted(delta, false, false, true, None);
         assert_eq!(refs.inputs.pop_front(), Some(Submission { key: true, motion: false, ..delta }));
         assert_eq!(refs.inputs.pop_front(), Some(delta));
         assert!(refs.inputs.is_empty());
@@ -3501,7 +3530,9 @@ mod tests {
             let mut decoder = otherdesk_platform::LosslessDecoder::new();
             for change in 0..24u8 {
                 loop {
-                    match updates.recv_timeout(Duration::from_secs(3)).expect("a picture of the change") {
+                    // Long: a busy computer can stand still for seconds.
+                    let update = updates.recv_timeout(Duration::from_secs(10));
+                    match update.unwrap_or_else(|e| panic!("{fps:?}: no picture of change {change}: {e}")) {
                         ScreenUpdate::Video { width, height, format, data, .. } => {
                             assert_eq!(format.codec, VideoCodec::Lossless, "after {change} changes");
                             let shown = decoder.decode(&data, width.into(), height.into()).unwrap().unwrap();
@@ -3837,6 +3868,73 @@ mod tests {
                 scope.spawn(move || check(time));
             }
         });
+    }
+
+    #[test]
+    fn a_ping_waits_behind_the_picture_being_sent_and_input_does_not() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let screens = MemoryScreens::new();
+        let host = node_with_screens(ha.path(), "host", &screens, &MemoryDesktops::new(&["Main"]));
+        let watcher = crate::node::tests::node(hb.path(), "watcher");
+        pair(&host, &watcher);
+        // More than the connection holds while the watcher reads nothing,
+        // like a link too slow for it.
+        screens.set_screen(Frame::new(3840, 2160));
+        let mut ch = dial_screen(&host, &watcher, (3840, 2160));
+        std::thread::sleep(Duration::from_millis(500));
+        write_message(&mut ch.writer, &Message::Ping).unwrap();
+        let key = InputEvent::Key { usage: 4, pressed: true };
+        write_message(&mut ch.writer, &Message::Input(key.clone())).unwrap();
+        let sent = Instant::now();
+        wait_for("input during the picture", || screens.injected() == [key.clone()]);
+        assert!(sent.elapsed() < Duration::from_secs(2), "{:?}", sent.elapsed());
+
+        // The answer comes, once the picture has.
+        let mut pictures = 0;
+        loop {
+            match read_update(&mut ch.reader).unwrap() {
+                ScreenUpdate::Video { .. } => pictures += 1,
+                ScreenUpdate::Pong => break,
+                _ => {}
+            }
+        }
+        assert!(pictures > 0, "answered ahead of the picture being sent");
+    }
+
+    #[test]
+    fn a_picture_bigger_than_any_screen_ends_the_stream_undecoded() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let desks = MemoryDesktops::new(&["Main", "Laptop"]);
+        let a = node_with_screens(ha.path(), "desk-a", &MemoryScreens::new(), &desks);
+        let host = crate::identity::Identity::load_or_create(hb.path(), "desk-b".into()).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        SCREEN_PORTS.lock().unwrap().push((host.id, addr.port()));
+        a.0.state().paired.insert(host.id, host.name.clone()).unwrap();
+        a.0.state().paired.remember_addr(&host.id, addr).unwrap();
+        a.set_desktop(&desks.id(1), Some(host.id)).unwrap();
+        desks.switch_to(1);
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ch = secure::accept(tcp, &host).unwrap();
+        let hello = Message::Hello { version: PROTOCOL_VERSION, name: host.name, trusted: true, port: 1, app: None };
+        write_message(&mut ch.writer, &hello).unwrap();
+        assert!(matches!(read_message(&mut ch.reader).unwrap(), Message::Watch { .. }));
+        write_message(&mut ch.writer, &Message::ScreenReady(1)).unwrap();
+        let format = VideoFormat::default();
+        let video = ScreenUpdate::Video { width: 65_535, height: 65_535, keyframe: true, format, data: vec![1] };
+        write_update(&mut ch.writer, &video).unwrap();
+        while let Ok(message) = read_message(&mut ch.reader) {
+            assert!(!matches!(message, Message::FrameDone { .. }), "it was given to a decoder");
+        }
+    }
+
+    #[test]
+    fn a_thumbnail_is_no_bigger_than_any_asked_for() {
+        let png = |w, h| encode_thumbnail(&Frame::new(w, h)).unwrap();
+        assert!(decode_thumbnail(&png(THUMBNAIL_MOST.0, THUMBNAIL_MOST.1)).is_some());
+        assert!(decode_thumbnail(&png(THUMBNAIL_MOST.0 + 1, 8)).is_none());
+        assert!(decode_thumbnail(&png(8, THUMBNAIL_MOST.1 + 1)).is_none());
     }
 
     #[test]
