@@ -15,7 +15,7 @@ use otherdesk_update::Updates;
 use rune::{AppHandle, TextEdit};
 
 use crate::home_lock::{self, HomeLock};
-use crate::tray::{self, Badge};
+use crate::paused;
 use crate::{Service, Ui, find, log, sentence};
 
 /// How long to wait for another copy to let go of the data folder: one
@@ -79,12 +79,14 @@ impl Engine {
                 return;
             }
             match me.try_start(&mut running) {
-                Ok(()) => tray::badge(Badge::None),
+                Ok(()) => {}
                 Err(why) => {
                     log::note(&format!("couldn't start: {why}"));
-                    tray::badge(Badge::Trouble);
                     let handle = me.handle();
-                    handle.update(move |s: &mut Ui, _| s.failed = Some(why));
+                    handle.update(move |s: &mut Ui, _| {
+                        s.failed = Some(why);
+                        s.update_tray();
+                    });
                     handle.open();
                 }
             }
@@ -114,6 +116,17 @@ impl Engine {
         };
         let config = NodeConfig { home: self.0.home.clone(), updater: Some(self.updater()), ..NodeConfig::default() };
         let node = Node::start(config, notify).map_err(|e| e.to_string())?;
+        // Paused when it last ran: still paused, whatever was left on.
+        let paused = paused::now(&self.0.home)
+            .map_err(Error::from)
+            .and_then(|paused| if paused.is_some() { paused::pause(&self.0.home, &node) } else { Ok(None) });
+        let paused = match paused {
+            Ok(paused) => paused,
+            Err(e) => {
+                node.shutdown();
+                return Err(format!("sharing was paused, and that can't be kept: {e}"));
+            }
+        };
         running.node = Some(node.clone());
 
         // The relay in use shows where it is typed.
@@ -124,6 +137,7 @@ impl Engine {
                 s.relay = TextEdit::new(crate::relay_as_typed(&relay));
             }
             s.failed = None;
+            s.paused = paused;
             s.follow(net);
         });
         let handle = self.handle();
@@ -140,6 +154,21 @@ impl Engine {
     /// the window.
     pub fn ask(&self, job: impl FnOnce(&Node) -> Result<(), Error> + Send + 'static) {
         let _ = self.0.jobs.send(Box::new(job));
+    }
+
+    /// Stops sharing the screen and files, or shares again what was shared.
+    pub fn pause(&self, pause: bool) {
+        let (home, handle) = (self.0.home.clone(), self.handle());
+        self.ask(move |node| {
+            let done = if pause { paused::pause(&home, node) } else { paused::resume(&home, node) };
+            // Also when it failed: halfway, it is paused.
+            let now = paused::now(&home).ok().flatten();
+            handle.update(move |s: &mut Ui, _| {
+                s.paused = now;
+                s.update_tray();
+            });
+            done.map(|_| ())
+        });
     }
 
     /// Does `job` now, beside anything else: for what mustn't wait for a

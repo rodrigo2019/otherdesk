@@ -12,11 +12,12 @@ use otherdesk_update::{Download, is_newer};
 use rune::{Align, Color, El, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
+use crate::paused::Shared;
 use crate::shell::Page as Tab;
 use crate::theme::{Palette, ty};
 use crate::widgets::{
     Act, Kind, Presence, act, button, button_with, caption, choice_row, computer_tile, group, heading, item, live_line,
-    presence, section, segmented, signal_meter, switch_row, title,
+    paused_row, presence, section, segmented, signal_meter, switch_row, title,
 };
 use crate::{Confirm, Service, Ui, diagnostics, find, log, sentence};
 
@@ -585,18 +586,38 @@ fn desktop_strip(p: &Palette, net: &Snapshot, paired: &[&Computer]) -> El {
     strip
 }
 
+/// `row`, or while sharing is paused what it goes back to.
+fn paused_or(s: &Ui, p: &Palette, key: &str, label: &str, was_on: fn(&Shared) -> bool, row: impl FnOnce() -> El) -> El {
+    match &s.paused {
+        Some(was) => paused_row(p, key, label, was_on(was)),
+        None => row(),
+    }
+}
+
 // Screen & streaming
 
 pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     let mut sections = Vec::new();
     let shared = net.settings.share_screen;
-    let mut rows = vec![switch_row(
+    let label = "Let paired computers see this screen";
+    let mut rows = vec![paused_or(
+        s,
         p,
         "screen/share",
-        "Let paired computers see this screen",
-        None,
-        shared,
-        act(move |s, _| s.with_node(move |n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))),
+        label,
+        |was| was.screen,
+        || {
+            switch_row(
+                p,
+                "screen/share",
+                label,
+                None,
+                shared,
+                act(move |s, _| {
+                    s.with_node(move |n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))
+                }),
+            )
+        },
     )];
     if shared {
         let sound = net.settings.share_sound;
@@ -1181,7 +1202,7 @@ fn advanced_stream(p: &Palette, stream: &StreamSettings) -> Vec<El> {
 
 // Clipboard
 
-pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+pub fn clipboard(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     if !net.me.clipboard {
         return (None, vec![group(p, "clipboard", vec![note(p, "off", "This computer's clipboard can't be shared.")])]);
     }
@@ -1230,13 +1251,25 @@ pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
     }
 
     let files_on = settings.share_files;
-    let mut rows = vec![switch_row(
+    let label = "Share files and folders";
+    let mut rows = vec![paused_or(
+        s,
         p,
         "files",
-        "Share files and folders",
-        None,
-        files_on,
-        act(move |s, _| s.with_node(move |n| n.set_settings(Settings { share_files: !files_on, ..n.settings() }))),
+        label,
+        |was| was.copied_files,
+        || {
+            switch_row(
+                p,
+                "files",
+                label,
+                None,
+                files_on,
+                act(move |s, _| {
+                    s.with_node(move |n| n.set_settings(Settings { share_files: !files_on, ..n.settings() }))
+                }),
+            )
+        },
     )];
     if files_on {
         const LIMITS: [(&str, Option<u64>); 4] =
@@ -1267,7 +1300,7 @@ pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
 
 // Files
 
-pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+pub fn files(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     let mut sections = Vec::new();
     let shared = net.settings.share_drives;
     let warning = shared.then(|| {
@@ -1275,13 +1308,25 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
             caption(p, "They can open, change and delete anything you can on this computer.").grow(1.0).min_w(0.0),
         )
     });
-    let mut rows = vec![switch_row(
+    let label = "Let paired computers open this computer's files";
+    let mut rows = vec![paused_or(
+        s,
         p,
         "drives/share",
-        "Let paired computers open this computer's files",
-        warning,
-        shared,
-        act(move |s, _| s.with_node(move |n| n.set_settings(Settings { share_drives: !shared, ..n.settings() }))),
+        label,
+        |was| was.drives,
+        || {
+            switch_row(
+                p,
+                "drives/share",
+                label,
+                warning,
+                shared,
+                act(move |s, _| {
+                    s.with_node(move |n| n.set_settings(Settings { share_drives: !shared, ..n.settings() }))
+                }),
+            )
+        },
     )];
     if !net.browsed_by.is_empty() {
         rows.push(live_line(
@@ -1515,7 +1560,7 @@ fn internet_section(s: &Ui, p: &Palette, net: &Snapshot) -> El {
             .border(1.0, p.secondary_border)
             .focus_ring(2.0, 0.0, p.accent)
             .color(p.text)
-            .placeholder("relay.example.com", p.text3)
+            .placeholder("relay.example.com", p.text2)
             .caret(p.accent, p.accent.alpha(0.3))
             .on_edit(|s: &mut Ui| &mut s.relay)
             .on_submit(|s: &mut Ui, _| s.use_own_relay());

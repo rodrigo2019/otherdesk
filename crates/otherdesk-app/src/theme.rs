@@ -20,6 +20,7 @@ pub struct Palette {
     pub group_border: Color,
     pub text: Color,
     pub text2: Color,
+    /// The quietest words, still readable: 4.5:1 or more on every surface.
     pub text3: Color,
     pub hair: Color,
     pub hover: Color,
@@ -69,7 +70,7 @@ impl Palette {
                 group_border: rgba(0xFFFFFF, 0.055),
                 text: rgb(0xEDECF0),
                 text2: rgb(0xA7A5AF),
-                text3: rgb(0x7A7882),
+                text3: rgb(0x93919B),
                 hair: rgba(0xFFFFFF, 0.07),
                 hover: rgba(0xFFFFFF, 0.045),
                 press: rgba(0xFFFFFF, 0.08),
@@ -101,7 +102,7 @@ impl Palette {
                 group_border: rgba(0x000000, 0.07),
                 text: rgb(0x1B1A1F),
                 text2: rgb(0x5D5A65),
-                text3: rgb(0x8B8893),
+                text3: rgb(0x6B6873),
                 hair: rgba(0x000000, 0.065),
                 hover: rgba(0x000000, 0.04),
                 press: rgba(0x000000, 0.07),
@@ -147,4 +148,30 @@ pub mod ty {
     pub const APP: TextStyle = TextStyle::new(12.0, 400.0);
     pub const CODE: TextStyle = TextStyle::new(44.0, 600.0).family(DISPLAY).features("'tnum' 1").tracking(1.5);
     pub const MONO: TextStyle = TextStyle::new(12.5, 400.0).family(Family::SystemMono);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast. `Color` is linear, as luminance needs it.
+    fn contrast(a: Color, b: Color) -> f32 {
+        let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn words_can_be_read_on_every_surface() {
+        assert!((contrast(Color::WHITE, Color::BLACK) - 21.0).abs() < 0.01);
+        for dark in [false, true] {
+            let p = Palette::new(dark);
+            for (surface, on) in [("window", p.window), ("sheet", p.sheet), ("group", p.group)] {
+                for (name, ink) in [("text", p.text), ("text2", p.text2), ("text3", p.text3)] {
+                    let ratio = contrast(ink, on);
+                    assert!(ratio >= 4.5, "{name} on {surface}, dark {dark}: {ratio:.2}");
+                }
+            }
+        }
+    }
 }
