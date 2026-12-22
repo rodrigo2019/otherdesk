@@ -5,17 +5,18 @@
 //! material, and only the page is opaque. A computer asking to pair takes the
 //! sheet over, whatever page is open.
 
-use otherdesk_core::{Computer, PairingCode, Snapshot, Status};
+use otherdesk_core::Snapshot;
 use otherdesk_update::Offer;
 use rune::tok::motion;
 use rune::{Align, ChromeInsets, Color, Cx, El, ScrollSpec, Transition, col, el, icon, row, text};
 
-use crate::Ui;
 use crate::icons;
 use crate::pages;
+use crate::pairing::Asking;
 use crate::theme::{Palette, ty};
 use crate::whats_new;
 use crate::widgets::{Kind, Presence, act, button, presence};
+use crate::{Ui, sentence};
 
 /// The window draws its own titlebar instead of Windows' (see `main`), this
 /// many points tall, with the caption buttons Rune draws at its trailing end.
@@ -162,10 +163,7 @@ fn nav_item(s: &Ui, p: &Palette, page: Page, selected: bool, compact: bool) -> E
         .hover(if selected { Color::TRANSPARENT } else { p.hover })
         .press(p.press)
         .on_press_tx(move |s: &mut Ui, _| {
-            s.page = page;
-            if s.whats_new {
-                whats_new::close(s);
-            }
+            s.go(page);
         })
         .child(icon(page.icon(), 16.0).color(ink).a11y_hidden());
     if compact {
@@ -176,7 +174,7 @@ fn nav_item(s: &Ui, p: &Palette, page: Page, selected: bool, compact: bool) -> E
     // A mark beside a page that needs a look: someone is pairing, or another
     // computer is watching this screen or has its files open.
     let mark = match (&s.net, page) {
-        (Some(net), Page::Overview) if pairing(net).is_some() => Some(p.accent),
+        (_, Page::Overview) if s.pairing.any() => Some(p.accent),
         (Some(net), Page::Screen) if !net.watched_by.is_empty() => Some(p.amber),
         (Some(net), Page::Files) if !net.browsed_by.is_empty() => Some(p.amber),
         (_, Page::ThisComputer) if s.update.offer().is_some() => Some(p.accent),
@@ -191,8 +189,8 @@ fn nav_item(s: &Ui, p: &Palette, page: Page, selected: bool, compact: bool) -> E
 
 /// The opaque page set into the window, its top-leading corner rounded.
 fn sheet(s: &Ui, p: &Palette) -> El {
-    let body = match (&s.net, s.net.as_ref().and_then(pairing)) {
-        (_, Some((c, code, here, there))) => pairing_takeover(s, p, c, code, here, there),
+    let body = match (&s.net, s.net.as_ref().and_then(|net| s.pairing.asking(net))) {
+        (_, Some(asking)) => pairing_dialog(s, p, &asking),
         (Some(_), None) if s.whats_new => whats_new::view(s, p),
         (Some(net), None) => page(s, p, net),
         (None, None) => starting(s, p),
@@ -209,20 +207,16 @@ fn sheet(s: &Ui, p: &Palette) -> El {
         .child(col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
-fn pairing(net: &Snapshot) -> Option<(&Computer, PairingCode, bool, bool)> {
-    net.computers.iter().find_map(|c| match c.status {
-        Status::Pairing { code, confirmed_here, confirmed_there } => Some((c, code, confirmed_here, confirmed_there)),
-        _ => None,
-    })
-}
-
+/// What went wrong last, until it's put away, something else is asked or
+/// another page opens.
 fn error_line(p: &Palette, error: &str) -> El {
     row()
         .key("error")
         .role("alert")
         .w_full()
-        .px(14.0)
-        .py(10.0)
+        .pl(14.0)
+        .pr(8.0)
+        .py(8.0)
         .gap(10.0)
         .center_y()
         .radius(8.0)
@@ -230,6 +224,7 @@ fn error_line(p: &Palette, error: &str) -> El {
         .border(1.0, p.coral.alpha(0.25))
         .child(icon(&icons::WARNING, 16.0).color(p.coral).a11y_hidden())
         .child(text(error.to_owned()).grow(1.0).min_w(0.0).wrap().font(ty::BODY).color(p.text))
+        .child(button(p, "error/dismiss", "Dismiss", Kind::Quiet, act(|s, _| s.error = None)))
 }
 
 /// A newer Otherdesk: "Restart to update" once it's downloaded and checked,
@@ -353,7 +348,7 @@ fn starting(s: &Ui, p: &Palette) -> El {
                 .role("alert")
                 .w_full()
                 .gap(8.0)
-                .child(text(format!("{}.", sentence(why))).w_full().wrap().font(ty::BODY).color(p.text))
+                .child(text(sentence(why)).w_full().wrap().font(ty::BODY).color(p.text))
                 .child(
                     text("Until it starts, this computer can't see the others, and they can't see it.")
                         .w_full()
@@ -372,16 +367,12 @@ fn starting(s: &Ui, p: &Palette) -> El {
         )
 }
 
-/// `words` starting with a capital, without a full stop at the end.
-fn sentence(words: &str) -> String {
-    let words = words.trim().trim_end_matches('.');
-    let mut chars = words.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
-}
-
 /// "Pair with X?": the code to compare, large, and where each computer is
-/// in confirming it.
-fn pairing_takeover(s: &Ui, p: &Palette, c: &Computer, code: PairingCode, here: bool, there: bool) -> El {
+/// in confirming it. The pages wait behind it: Escape cancels, as Cancel
+/// does. The code has focus first, so that a key pressed as it appears
+/// can't confirm it.
+fn pairing_dialog(s: &Ui, p: &Palette, asking: &Asking) -> El {
+    let &Asking { computer: c, code, here, there, behind } = asking;
     let id = c.id;
     let key = id.to_hex();
     let digits = code.to_string();
@@ -413,12 +404,7 @@ fn pairing_takeover(s: &Ui, p: &Palette, c: &Computer, code: PairingCode, here: 
             &format!("confirm/{key}"),
             "Codes match",
             Kind::Primary,
-            act(move |s, _| {
-                s.with_node_apart(move |n| {
-                    n.confirm(id);
-                    Ok(())
-                })
-            }),
+            act(move |s, _| s.confirm_pairing(id, code)),
         ));
     }
     actions = actions.child(button(
@@ -426,18 +412,15 @@ fn pairing_takeover(s: &Ui, p: &Palette, c: &Computer, code: PairingCode, here: 
         &format!("reject/{key}"),
         "Cancel",
         Kind::Secondary,
-        act(move |s, _| {
-            s.with_node_apart(move |n| {
-                n.reject(id);
-                Ok(())
-            })
-        }),
+        act(move |s, _| s.decline_pairing(id)),
     ));
 
     let mut col_ = col()
         .key(format!("pairing/{key}"))
         .role("dialog")
         .label(format!("Pair with {}", c.name))
+        .modal_tx(false, move |s: &mut Ui, _| s.decline_pairing(id))
+        .modal_scope("body")
         .w_full()
         .pt(72.0)
         .pb(40.0)
@@ -446,7 +429,8 @@ fn pairing_takeover(s: &Ui, p: &Palette, c: &Computer, code: PairingCode, here: 
     if let Some(error) = &s.error {
         col_ = col_.child(error_line(p, error).max_w(440.0).mb(24.0));
     }
-    col_.child(el().key("logo").size(40.0, 40.0).pixels(&s.logo).a11y_hidden())
+    col_ = col_
+        .child(el().key("logo").size(40.0, 40.0).pixels(&s.logo).a11y_hidden())
         .child(text(format!("Pair with {}?", c.name)).key("prompt").mt(20.0).font(ty::PROMPT).color(p.text))
         .child(
             text(message).key("message").mt(8.0).max_w(380.0).wrap().align(Align::Center).font(ty::BODY).color(p.text2),
@@ -463,6 +447,9 @@ fn pairing_takeover(s: &Ui, p: &Palette, c: &Computer, code: PairingCode, here: 
                 .border(1.0, p.group_border)
                 .role("text")
                 .label(format!("Code {spaced}"))
+                .focusable(true)
+                .autofocus()
+                .focus_ring(2.0, 2.0, p.accent)
                 .child(text(spaced).font(ty::CODE).color(p.text).selectable(true)),
         )
         .child(
@@ -473,5 +460,14 @@ fn pairing_takeover(s: &Ui, p: &Palette, c: &Computer, code: PairingCode, here: 
                 .child(step("This computer".into(), here))
                 .child(step(c.name.clone(), there)),
         )
-        .child(actions.mt(28.0))
+        .child(actions.mt(28.0));
+    if behind > 0 {
+        let words = if behind == 1 {
+            "1 more computer wants to pair. It shows next.".to_owned()
+        } else {
+            format!("{behind} more computers want to pair. They show next.")
+        };
+        col_ = col_.child(text(words).key("behind").role("status").mt(24.0).font(ty::CAPTION).color(p.text2));
+    }
+    col_
 }
