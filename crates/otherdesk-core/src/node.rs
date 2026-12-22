@@ -2270,13 +2270,17 @@ fn serve_update(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel) {
 /// Sends one file a paired computer is pasting, on the connection it opened
 /// for it, then closes it.
 fn serve_file(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel, offer: u64, index: u32, offset: u64) {
-    let opened = (|| -> std::result::Result<(File, Offered), String> {
+    let allowed = || {
         if !inner.state().paired.contains(&remote) {
-            return Err("this computer isn't paired".into());
+            return Err("this computer isn't paired");
         }
         if !inner.settings().share_files {
-            return Err("files are turned off on that computer".into());
+            return Err("files are turned off on that computer");
         }
+        Ok(())
+    };
+    let opened = (|| -> std::result::Result<(File, Offered), String> {
+        allowed()?;
         let offered = inner
             .clipboard
             .as_ref()
@@ -2303,7 +2307,7 @@ fn serve_file(inner: &Arc<Inner>, remote: DeviceId, mut ch: secure::Channel, off
     // say): give it time.
     let _ = ch.reader.tcp().set_write_timeout(Some(FILE_TIMEOUT));
     // If this fails, fewer bytes than promised tell the other side.
-    let _ = crate::files::send(&mut file, &offered, offset, &mut ch.writer);
+    let _ = crate::files::send(&mut file, &offered, offset, &mut ch.writer, || allowed().is_ok());
     let _ = ch.writer.flush();
     ch.writer.shutdown();
 }
@@ -2852,6 +2856,38 @@ pub(crate) mod tests {
         a.unpair(b.id()).unwrap();
         wait_for("both to forget", || status_of(&a, b.id()).is_none() && status_of(&b, a.id()).is_none());
         assert!(read_all(&*source, 1, 0).is_err());
+    }
+
+    #[test]
+    fn a_file_on_its_way_stops_when_sharing_ends() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+        pair(&a, &b);
+        a.set_settings(Settings { max_files_bytes: None, ..a.settings() }).unwrap();
+
+        // More than fits on the way there while nobody reads it.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(24 << 20).unwrap();
+        clip_a.set(ClipData::Files(vec![file.path().to_owned()]));
+        wait_for("files to reach B", || clip_b.get_files().is_some());
+        let (_, source) = clip_b.get_files().unwrap();
+        let begin = || {
+            let mut coming = source.open(0, 0).unwrap();
+            coming.read_exact(&mut [0; 1000]).unwrap();
+            coming
+        };
+        let rest = |mut coming: Box<dyn Read + Send>| std::io::copy(&mut coming, &mut std::io::sink());
+
+        let coming = begin();
+        a.set_settings(Settings { share_files: false, ..a.settings() }).unwrap();
+        assert!(rest(coming).is_err(), "files were turned off");
+        a.set_settings(Settings { share_files: true, ..a.settings() }).unwrap();
+
+        let coming = begin();
+        a.unpair(b.id()).unwrap();
+        assert!(rest(coming).is_err(), "unpaired");
     }
 
     #[test]

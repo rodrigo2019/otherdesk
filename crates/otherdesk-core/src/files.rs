@@ -116,8 +116,15 @@ impl Offered {
 /// Sends what is in `file` from `offset` on to `to`, up to the size it has
 /// as `offered`. Not the last of it when the file changed meanwhile: what
 /// was sent may then be part of one and part of the other, and only sending
-/// less than promised tells the other computer.
-pub(crate) fn send(file: &mut File, offered: &Offered, offset: u64, to: &mut impl Write) -> io::Result<()> {
+/// less than promised tells the other computer. Nor anything more once it is
+/// no longer `allowed`.
+pub(crate) fn send(
+    file: &mut File,
+    offered: &Offered,
+    offset: u64,
+    to: &mut impl Write,
+    allowed: impl Fn() -> bool,
+) -> io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     let mut file = file.take(offered.size.saturating_sub(offset));
     let mut buf = vec![0u8; 1 << 20];
@@ -125,6 +132,9 @@ pub(crate) fn send(file: &mut File, offered: &Offered, offset: u64, to: &mut imp
         match file.read(&mut buf) {
             Ok(0) => return Ok(()),
             Ok(n) => {
+                if !allowed() {
+                    return Err(io::Error::other("files are no longer shared with that computer"));
+                }
                 if file.limit() == 0 && !offered.is_still(file.get_ref())? {
                     return Err(io::Error::other("the file changed while it was sent"));
                 }
@@ -235,7 +245,7 @@ mod tests {
         let offered = || list(std::slice::from_ref(&path)).unwrap().offer().1.remove(0);
         let sent = |offered: &Offered, change: Option<&dyn Fn()>, offset| {
             let mut to = Meanwhile(change, Vec::new());
-            let _ = send(&mut File::open(&path).unwrap(), offered, offset, &mut to);
+            let _ = send(&mut File::open(&path).unwrap(), offered, offset, &mut to, || true);
             to.1.len()
         };
         let as_it_was = offered();
