@@ -26,8 +26,8 @@ computers in `%APPDATA%\Otherdesk`.
 
 ### Updates
 
-**Update both computers to 0.5.0.** It uses protocol 16. A computer still
-on protocol 15 (including 0.4.0) can't connect for sharing. If **Update it**
+**Update both computers to 0.7.0.** It uses protocol 17. A computer still
+on protocol 16 (including 0.6.2) can't connect for sharing. If **Update it**
 appears under **Paired computers**, you can ask the other computer to update
 even when the protocols differ. Otherwise, run the new setup there too.
 
@@ -43,15 +43,98 @@ release page.
 
 The setup isn't signed yet, so Windows shows it as from an unknown publisher.
 
+### One Otherdesk at a time
+
+Closing the window leaves Otherdesk in the tray, and opening it again shows
+that window rather than starting a second copy. The app and `otherdesk run`
+can't use the same data folder at once either: whichever starts second says
+so. An Otherdesk started as administrator isn't found by one opened normally,
+which then says that another copy is running: quit the first from its own tray
+icon. To run a second copy on purpose, give it a folder of its own with the
+`OTHERDESK_HOME` environment variable.
+
+### Pausing
+
+**Pause screen and file sharing** in the tray icon's menu stops showing this
+computer's screen, sharing copied files and opening its files to others, all at
+once. **Resume** (there, or in the window) gives back just what was on before,
+also after a restart. Copied text and images can't be paused: they still go to
+connected computers. If pausing or resuming fails, the window opens and says
+what is shared.
+
+The tray icon gets an amber dot while someone sees this screen or has this
+computer's files open, and its tooltip and menu say who.
+
+### If something goes wrong
+
+When Otherdesk can't start, its window opens and says why, with **Try again**,
+also when it was starting with Windows in the tray. What it did and what
+failed is kept in `logs` in its data folder, two files of at most 1 MB:
+**Open logs** under *This computer* shows them. They never hold what you copy
+or type, pairing codes or keys. **Copy diagnostics** copies the version, the
+settings, how each computer is connected and the last log lines, to paste
+where you ask for help. Computers' names, addresses, relay and ids are taken
+out, but read it before you send it.
+
 ## How computers trust each other
 
 Each computer makes a key pair the first time it runs (in
 `%APPDATA%\Otherdesk` on Windows); the public key is its ID. Connections use
 the [Noise](https://noiseprotocol.org) XX handshake, so everything after it is
-encrypted and both sides know which key they are talking to. Pairing compares a
-code derived from that handshake: a machine in the middle would produce a
-different code on each screen. Paired IDs are kept in `paired.json`; anything
-else that connects has to be paired before it can do anything.
+encrypted and both sides know which key they are talking to.
+
+Pairing compares a 6-digit code. Before either screen shows it, the two
+computers exchange random numbers, new ones each time: the computer that was
+connected to first commits to its number (it sends a hash of it), then the other
+one sends its own, and only then is the first number revealed and checked. The
+code is drawn from the handshake and both numbers. If anything doesn't check
+out, the connection ends and no code is shown. This is the exchange Bluetooth
+uses for the same purpose (*Numeric Comparison*, in the
+[Bluetooth Core Specification](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host/security-manager-specification.html),
+Vol 3, Part H, 2.3.5.6.2).
+
+A machine in the middle would have a different handshake with each computer, and
+can't choose a code: every number is settled before the others are known. It can
+only begin again and hope for two that match, which has one chance in a million
+for each new code and each one waiting on the other computer. So those are kept
+few:
+
+- Computers that aren't paired can begin 11 times in the first 9 minutes or so,
+  then once every 5 minutes, all of them together. It starts over once you
+  confirm a pairing, or after an hour without attempts.
+- At most 4 of them wait with a code at a time.
+
+Even two codes that match do nothing until someone confirms them on both
+computers. If you didn't ask to pair, don't confirm.
+
+When others keep trying, a computer you pair from may be told to try again
+later. Starting the pairing on the other one, or on both, works right away. And
+computers already paired are never held up.
+
+Paired IDs are kept in `paired.json`; anything else that connects has to be
+paired before it can do anything. Computers paired by an older Otherdesk stay
+paired: only new pairings go through this. Both computers have to speak
+protocol 17 to connect to each other.
+
+A computer asking to pair opens the window with its code. Only one is shown at
+a time: others wait until that one is confirmed or cancelled, so the code you
+are comparing never changes under you. One you just cancelled can ask again,
+but for five minutes that is only a line on the Overview, with **Show code**.
+Escape cancels. When pairing fails, the computer's row says why.
+
+**Unpair** and **Update it** ask first, saying what they do: unpairing makes
+both computers forget each other (one that isn't connected finds out the next
+time it tries), and updating can close Otherdesk there for a minute or two.
+
+### When a computer doesn't show up
+
+After ten seconds without finding any computer, the Overview lists what to
+check: that Otherdesk is running there, that both are on the same network,
+that no firewall is in the way and that both have the same version. With
+others around, **What to check** opens the same list. **Connect by address**
+there tries an address you type, such as `192.168.1.20` (add the port, as in
+`192.168.1.20:50000`, when the other computer shows another than 47480 under
+*This computer*).
 
 ## Over the internet
 
@@ -308,6 +391,9 @@ also allow it:
 
 The packets go to the whole local network, so both computers must be on the
 same one.
+
+While you watch a computer's screen, neither it nor its monitors go to sleep
+by themselves; when you stop, its own power settings apply again.
 
 ### How sharp, how fast
 

@@ -1,13 +1,14 @@
 //! The Otherdesk service: installed once (one UAC prompt), it starts with
 //! Windows and keeps a screen host running as SYSTEM on the computer's own
-//! screen, whoever is signed in, or nobody. That copy shows the lock and
+//! screen, also when nobody is signed in. That copy shows the lock and
 //! sign-in screens and UAC prompts, takes input on them, and can press
 //! Ctrl+Alt+Del, which only a service may.
 //!
 //! The service itself runs in session 0, which has no screen: it starts
 //! the host in the console's session, starts it again when that changes
 //! (someone else signs in) or the host ends, and presses Ctrl+Alt+Del when
-//! the host asks.
+//! the host asks. The session of someone else than the person it was
+//! installed for isn't shown while they use it ([`person`]).
 
 #![allow(unsafe_code)]
 
@@ -15,8 +16,8 @@ use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
@@ -32,12 +33,13 @@ use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQue
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART,
-    SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
-    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW,
-    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
-    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
@@ -48,8 +50,14 @@ use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELL
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 use windows::core::{PCWSTR, PWSTR, s, w};
 
-use super::session::{Owned, SAS_EVENT};
+use super::session::{Owned, SAS_EVENT, is_elevated};
 use crate::{PlatformError, Result};
+
+mod folder;
+mod launch;
+mod person;
+
+pub(crate) use launch::{Started, path_of, start_held};
 
 const NAME: PCWSTR = w!("Otherdesk");
 /// Its firewall rule: the screen host's port, for the installed program.
@@ -58,6 +66,9 @@ const FIREWALL_RULE: &str = "Otherdesk screen host";
 /// accessibility programs.
 const SAS_POLICY_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 const SAS_POLICY_VALUE: &str = "SoftwareSASGeneration";
+/// In the service's folder: what the Ctrl+Alt+Del policy was before
+/// installing changed it.
+const SAS_MARKER: &str = "ctrl-alt-del-allowed";
 /// Logs past this size start over.
 const LOG_MOST: u64 = 1 << 20;
 
@@ -82,9 +93,53 @@ pub(crate) fn log_dir() -> PathBuf {
     base.join("Otherdesk")
 }
 
+/// [`log_dir`], once it is known that only administrators and SYSTEM can
+/// change what's in it: what they write goes nowhere else.
+pub(crate) fn protected_log_dir() -> Result<PathBuf> {
+    static KNOWN: Mutex<Protected> = Mutex::new(Protected::Unknown);
+    protected(&KNOWN, log_dir)
+}
+
+/// Where setups are kept that run as SYSTEM: in the folder the service's
+/// program is in, which only administrators can change.
+pub(crate) fn protected_updates_dir() -> Result<PathBuf> {
+    static KNOWN: Mutex<Protected> = Mutex::new(Protected::Unknown);
+    protected(&KNOWN, || installed_exe().with_file_name("updates"))
+}
+
+/// What this program knows of a folder it wants protected.
+enum Protected {
+    Unknown,
+    Ready(PathBuf),
+    /// It couldn't be, at that time, for that reason.
+    Failed(Instant, String),
+}
+
+/// After failing to protect a folder, which takes a while when someone
+/// holds it: every line of the log asks.
+const PROTECT_AGAIN: Duration = Duration::from_secs(60);
+
+fn protected(known: &Mutex<Protected>, dir: impl Fn() -> PathBuf) -> Result<PathBuf> {
+    if !is_elevated() {
+        return Err(PlatformError::Os("only an administrator may".into()));
+    }
+    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+    match &*known {
+        Protected::Ready(dir) => return Ok(dir.clone()),
+        Protected::Failed(at, why) if at.elapsed() < PROTECT_AGAIN => return Err(PlatformError::Os(why.clone())),
+        _ => {}
+    }
+    let dir = dir();
+    let tried = folder::protect(&dir);
+    *known = match &tried {
+        Ok(()) => Protected::Ready(dir.clone()),
+        Err(e) => Protected::Failed(Instant::now(), e.to_string()),
+    };
+    tried.map(|()| dir)
+}
+
 fn log(line: &str) {
-    let dir = log_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    let Ok(dir) = protected_log_dir() else { return };
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("service.log")) {
         let _ = writeln!(f, "[{secs}] {line}");
@@ -320,16 +375,17 @@ fn allow_ctrl_alt_del() {
     }
     let value = (before.unwrap_or(0) | 1).to_string();
     if quietly("reg", &["add", SAS_POLICY_KEY, "/v", SAS_POLICY_VALUE, "/t", "REG_DWORD", "/d", &value, "/f"]) {
-        let _ = std::fs::create_dir_all(log_dir());
         let was = before.map_or_else(|| "none".to_owned(), |v| v.to_string());
-        let _ = std::fs::write(log_dir().join("ctrl-alt-del-allowed"), was);
+        if let Ok(dir) = protected_log_dir() {
+            let _ = std::fs::write(dir.join(SAS_MARKER), was);
+        }
     }
 }
 
 /// Puts the Ctrl+Alt+Del policy back as it was before installing, if
 /// installing changed it.
 fn restore_ctrl_alt_del() {
-    let marker = log_dir().join("ctrl-alt-del-allowed");
+    let Ok(marker) = protected_log_dir().map(|d| d.join(SAS_MARKER)) else { return };
     let Ok(was) = std::fs::read_to_string(&marker) else { return };
     let restored = match was.trim().parse::<u32>() {
         Ok(v) => quietly(
@@ -358,6 +414,7 @@ pub(crate) fn uninstall() -> Result<()> {
     if !std::env::current_exe().is_ok_and(|me| same_file(&me, &exe)) {
         let _ = std::fs::remove_file(&exe);
         if let Some(dir) = exe.parent() {
+            let _ = std::fs::remove_dir_all(dir.join("updates"));
             let _ = std::fs::remove_dir(dir);
         }
     }
@@ -400,19 +457,20 @@ pub(crate) fn run_elevated(exe: &Path, args: &str) -> Result<u32> {
 
 /// Starts `exe` with `args` as Explorer would, without waiting: Windows
 /// asks the person first when the program needs administrator.
-pub(crate) fn start(exe: &Path, args: &str) -> Result<()> {
+pub(crate) fn start(exe: &Path, args: &str) -> Result<Started> {
     let file = wide(&exe.display().to_string());
     let params = wide(args);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
         lpVerb: w!("open"),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    // SAFETY: strings that outlive the call; no process handle is asked for.
+    // SAFETY: strings that outlive the call; the process handle is closed
+    // when dropped.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         ShellExecuteExW(&mut info).map_err(|e| {
@@ -421,8 +479,9 @@ pub(crate) fn start(exe: &Path, args: &str) -> Result<()> {
             } else {
                 os(&format!("starting {}", exe.display()), e)
             }
-        })
+        })?;
     }
+    Ok(Started(Owned(info.hProcess)))
 }
 
 /// Starts `exe` with `args` as the person signed in on the computer's
@@ -476,6 +535,8 @@ pub(crate) fn start_for_signed_in_user(exe: &Path, args: &str) -> Result<()> {
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 /// The event that stops the service, as a raw handle.
 static STOP: AtomicIsize = AtomicIsize::new(0);
+/// The event set when someone signs in or out, locks or unlocks.
+static SESSIONS: AtomicIsize = AtomicIsize::new(0);
 static STATUS: AtomicIsize = AtomicIsize::new(0);
 
 /// Runs as the service Windows starts (`otherdesk service run`): returns
@@ -500,12 +561,25 @@ fn set_status(state: SERVICE_STATUS_CURRENT_STATE) {
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
-        dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
+        } else {
+            0
+        },
         dwWaitHint: 10_000,
         ..Default::default()
     };
     // SAFETY: the handle Windows gave this service.
     let _ = unsafe { SetServiceStatus(handle, &status) };
+}
+
+/// Sets one of the events made in `service_main`, while it runs.
+fn set_event(event: &AtomicIsize) {
+    let event = HANDLE(event.load(Ordering::SeqCst) as *mut _);
+    if !event.is_invalid() {
+        // SAFETY: an event `service_main` made, alive while it is in there.
+        let _ = unsafe { SetEvent(event) };
+    }
 }
 
 unsafe extern "system" fn handler(
@@ -517,11 +591,11 @@ unsafe extern "system" fn handler(
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             set_status(SERVICE_STOP_PENDING);
-            let stop = HANDLE(STOP.load(Ordering::SeqCst) as *mut _);
-            if !stop.is_invalid() {
-                // SAFETY: the event made in `service_main`, alive while it runs.
-                let _ = unsafe { SetEvent(stop) };
-            }
+            set_event(&STOP);
+            0
+        }
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            set_event(&SESSIONS);
             0
         }
         SERVICE_CONTROL_INTERROGATE => 0,
@@ -545,9 +619,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
             CreateEventW(None, true, false, PCWSTR::null()).map(Owned),
             // Auto-reset: one press each time the host sets it.
             CreateEventW(None, false, false, SAS_EVENT).map(Owned),
+            CreateEventW(None, false, false, PCWSTR::null()).map(Owned),
         )
     };
-    let (Ok(stop), sas) = events else {
+    let (Ok(stop), sas, Ok(sessions)) = events else {
         log("could not make its events");
         set_status(SERVICE_STOPPED);
         return;
@@ -556,9 +631,11 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         log(&format!("Ctrl+Alt+Del won't work: {}", e.message()));
     }
     STOP.store(stop.0.0 as isize, Ordering::SeqCst);
+    SESSIONS.store(sessions.0.0 as isize, Ordering::SeqCst);
     set_status(SERVICE_RUNNING);
     log("started");
-    keep_host(&home, &stop, sas.as_ref().ok());
+    keep_host(&home, &stop, &sessions, sas.as_ref().ok());
+    SESSIONS.store(0, Ordering::SeqCst);
     STOP.store(0, Ordering::SeqCst);
     log("stopped");
     set_status(SERVICE_STOPPED);
@@ -582,8 +659,15 @@ impl Host {
 }
 
 /// Keeps a screen host on the console's session until `stop` is set,
-/// pressing Ctrl+Alt+Del whenever it sets `sas`.
-fn keep_host(home: &Path, stop: &Owned, sas: Option<&Owned>) {
+/// while that session may be shown ([`person::may_show`]), pressing
+/// Ctrl+Alt+Del whenever it sets `sas`. `sessions` is set when someone
+/// signs in or out, locks or unlocks.
+fn keep_host(home: &Path, stop: &Owned, sessions: &Owned, sas: Option<&Owned>) {
+    let owner = person::whose(home);
+    if owner.is_none() {
+        log(&format!("{} is in nobody's folder: anyone's screen is shown", home.display()));
+    }
+    let mut hidden = false;
     let mut host: Option<Host> = None;
     // A host that ends right away is started again less and less often.
     let mut wait = Duration::from_secs(1);
@@ -595,7 +679,20 @@ fn keep_host(home: &Path, stop: &Owned, sas: Option<&Owned>) {
             log(&format!("the console moved to session {console}"));
             host.take().expect("checked").end();
         }
-        if host.is_none() && console != u32::MAX && Instant::now() >= next_start {
+        let shown = person::may_show(owner.as_deref(), &person::on_screen(console));
+        if console != u32::MAX && shown == Some(hidden) {
+            hidden = !hidden;
+            // At once: writing it down comes after.
+            if hidden && let Some(h) = host.take() {
+                h.end();
+            }
+            log(if hidden {
+                "someone else is using the computer: their screen isn't shown"
+            } else {
+                "the screen can be shown again"
+            });
+        }
+        if host.is_none() && !hidden && console != u32::MAX && Instant::now() >= next_start {
             match start_host(home, console) {
                 Ok(h) => {
                     log(&format!("screen host started in session {console}"));
@@ -608,9 +705,9 @@ fn keep_host(home: &Path, stop: &Owned, sas: Option<&Owned>) {
                 }
             }
         }
-        let mut handles = vec![stop.0];
+        let mut handles = vec![stop.0, sessions.0];
         handles.extend(sas.map(|s| s.0));
-        let sas_at = sas.map(|_| 1);
+        let sas_at = sas.map(|_| 2);
         let host_at = handles.len();
         handles.extend(host.as_ref().map(|h| h.process.0));
         // SAFETY: handles owned by this function or `host`, open throughout.
@@ -621,6 +718,8 @@ fn keep_host(home: &Path, stop: &Owned, sas: Option<&Owned>) {
         let i = woke.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
         if i == 0 {
             break;
+        } else if i == 1 {
+            // Someone signed in or out, locked or unlocked: look again.
         } else if Some(i) == sas_at {
             press_ctrl_alt_del();
         } else if i == host_at
@@ -650,10 +749,15 @@ fn keep_host(home: &Path, stop: &Owned, sas: Option<&Owned>) {
 /// to `screen-host.log`.
 fn start_host(home: &Path, session: u32) -> Result<Host> {
     let exe = std::env::current_exe().map_err(|e| PlatformError::Os(format!("finding this program: {e}")))?;
-    let log_path = log_dir().join("screen-host.log");
-    let _ = std::fs::create_dir_all(log_dir());
-    trim_log(&log_path);
-    trim_log(&log_dir().join("service.log"));
+    // Without a safe place for its log, the screen host still runs.
+    let log_path = match protected_log_dir() {
+        Ok(dir) => {
+            trim_log(&dir.join("screen-host.log"));
+            trim_log(&dir.join("service.log"));
+            dir.join("screen-host.log")
+        }
+        Err(_) => PathBuf::from("NUL"),
+    };
     let out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -721,5 +825,32 @@ fn press_ctrl_alt_del() {
         // FALSE: as a service, not as the person.
         send(0);
         log("pressed Ctrl+Alt+Del");
+    }
+}
+
+/// A folder for one test, removed when dropped.
+#[cfg(test)]
+struct Scratch(PathBuf);
+
+#[cfg(test)]
+impl Scratch {
+    fn new() -> Self {
+        use std::sync::atomic::AtomicU32;
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("otherdesk-service-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst));
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

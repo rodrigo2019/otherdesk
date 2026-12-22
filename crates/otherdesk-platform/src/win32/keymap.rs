@@ -167,6 +167,11 @@ pub(crate) mod usage {
     pub const F8: u32 = 0x41;
     pub const LEFT: u32 = 0x50;
     pub const RIGHT: u32 = 0x4F;
+
+    /// Ctrl, Shift, Alt or Win, or Caps Lock.
+    pub fn is_modifier(usage: u32) -> bool {
+        matches!(usage, LEFT_CTRL..=RIGHT_WIN | CAPS_LOCK)
+    }
 }
 
 #[cfg(test)]

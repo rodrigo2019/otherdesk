@@ -21,7 +21,20 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+/// The longest side, and the most pixels, of a picture another computer may
+/// send: more than an 8K screen (7680×4320), held either way.
+const MOST_SIDE: u32 = 16_384;
+const MOST_PIXELS: u64 = 8192 * 8192;
+
 impl Frame {
+    /// Whether a screen could be this size, before making room for a
+    /// picture that says it is.
+    pub fn plausible(width: u32, height: u32) -> bool {
+        (1..=MOST_SIDE).contains(&width)
+            && (1..=MOST_SIDE).contains(&height)
+            && u64::from(width) * u64::from(height) <= MOST_PIXELS
+    }
+
     pub fn new(width: u32, height: u32) -> Self {
         Frame { width, height, bgra: vec![0; width as usize * height as usize * 4] }
     }
@@ -972,14 +985,20 @@ struct MemoryScreensState {
     viewers: Vec<Arc<MemoryViewer>>,
     injected: Vec<InputEvent>,
     encoders: Vec<VideoOptions>,
-    /// The watchers' screens captures were asked to suit.
+    /// The watchers' screens captures were asked to suit, and did: one at
+    /// a time, as a monitor has one display mode.
     matched: Vec<(u32, u32)>,
+    mode_held: bool,
     /// Sound playing on this "computer", not captured yet.
     sound: VecDeque<f32>,
     /// Sound captures open now.
     capturing: usize,
     /// Sound its speakers played, from other computers.
     heard: Vec<f32>,
+    no_speakers: bool,
+    /// Captures of the screen open now, and whether there can be only one.
+    captures: usize,
+    one_capture: bool,
 }
 
 impl MemoryScreens {
@@ -999,12 +1018,13 @@ impl MemoryScreens {
         self.lock().encoders.clone()
     }
 
-    /// Input replayed on this "screen" so far.
-    /// The watchers' screens captures were asked to suit, oldest first.
+    /// The watchers' screens captures were asked to suit, oldest first,
+    /// but for the times another capture already suited one.
     pub fn matched(&self) -> Vec<(u32, u32)> {
         self.lock().matched.clone()
     }
 
+    /// Input replayed on this "screen" so far.
     pub fn injected(&self) -> Vec<InputEvent> {
         self.lock().injected.clone()
     }
@@ -1024,6 +1044,16 @@ impl MemoryScreens {
         self.lock().capturing > 0
     }
 
+    /// Lets the screen be captured only once at a time, as Windows does.
+    pub fn capture_once(&self) {
+        self.lock().one_capture = true;
+    }
+
+    /// Plugs its speakers in, or pulls them out for the next to use them.
+    pub fn plug_speakers(&self, there: bool) {
+        self.lock().no_speakers = !there;
+    }
+
     /// The sound its speakers played so far, from other computers.
     pub fn heard(&self) -> Vec<f32> {
         self.lock().heard.clone()
@@ -1036,7 +1066,12 @@ impl MemoryScreens {
 
 impl Screens for MemoryScreens {
     fn capture(&self, _monitor: Option<usize>) -> Result<Box<dyn Capture>> {
-        Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None }))
+        let mut st = self.lock();
+        if st.one_capture && st.captures > 0 {
+            return Err(PlatformError::Os("the screen is captured already".into()));
+        }
+        st.captures += 1;
+        Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None, holds_mode: false }))
     }
 
     fn encoder(&self, _width: u32, _height: u32, options: &VideoOptions) -> Result<Box<dyn Encoder>> {
@@ -1079,6 +1114,9 @@ impl Screens for MemoryScreens {
     }
 
     fn speakers(&self) -> Result<Box<dyn SoundPlayer>> {
+        if self.lock().no_speakers {
+            return Err(PlatformError::Os("no sound output".into()));
+        }
         Ok(Box::new(MemorySpeakers(self.clone())))
     }
 }
@@ -1144,6 +1182,17 @@ struct MemoryCapture {
     screens: MemoryScreens,
     seen: u64,
     frame: Option<Frame>,
+    holds_mode: bool,
+}
+
+impl Drop for MemoryCapture {
+    fn drop(&mut self) {
+        let mut st = self.screens.lock();
+        st.captures -= 1;
+        if self.holds_mode {
+            st.mode_held = false;
+        }
+    }
 }
 
 impl Capture for MemoryCapture {
@@ -1164,7 +1213,13 @@ impl Capture for MemoryCapture {
     }
 
     fn match_screen(&mut self, screen: (u32, u32)) {
-        self.screens.lock().matched.push(screen);
+        let mut st = self.screens.lock();
+        if !st.mode_held {
+            st.mode_held = true;
+            st.matched.push(screen);
+            drop(st);
+            self.holds_mode = true;
+        }
     }
 }
 

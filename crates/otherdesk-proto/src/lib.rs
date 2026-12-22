@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -24,6 +24,10 @@ pub const SCREEN_PORT: u16 = 47_481;
 /// Largest frame we accept, so a bad peer cannot make us allocate without
 /// bound. Big enough for a full-screen screenshot on the clipboard.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest frame accepted from a computer before it is known to be paired:
+/// what is said until then is short.
+pub const MAX_STRANGER_FRAME_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Message {
@@ -43,6 +47,19 @@ pub enum Message {
         /// leave it out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<String>,
+    },
+    /// After `Hello`, when the two aren't both paired already, from the side
+    /// that was dialed: a hash that settles which `PairNonce` it will send,
+    /// before it sees the other's. The pairing code comes out of both.
+    PairCommit([u8; 32]),
+    /// A random number for the pairing code: first from the side that dialed,
+    /// once it has the `PairCommit`; then from the side that was dialed.
+    /// Nothing else is said until then, and there is no code to confirm.
+    PairNonce([u8; 32]),
+    /// In place of `PairCommit`: not now, as too many pairings with the
+    /// sender were begun and not confirmed. Worth trying again in `seconds`.
+    PairLater {
+        seconds: u32,
     },
     /// The sender's user confirmed the pairing code.
     PairConfirm,
@@ -576,10 +593,17 @@ fn write_json<W: Write + ?Sized, T: Serialize>(w: &mut W, value: &T) -> Result<(
 }
 
 fn read_json<R: Read + ?Sized, T: serde::de::DeserializeOwned>(r: &mut R) -> Result<T, ProtoError> {
+    read_json_within(r, || MAX_FRAME_BYTES)
+}
+
+fn read_json_within<R: Read + ?Sized, T: serde::de::DeserializeOwned>(
+    r: &mut R,
+    most: impl FnOnce() -> usize,
+) -> Result<T, ProtoError> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME_BYTES {
+    if len > most() {
         return Err(ProtoError::TooLarge(len));
     }
     let mut body = vec![0u8; len];
@@ -1070,7 +1094,7 @@ pub enum ProtoError {
     Io(#[from] std::io::Error),
     #[error("malformed message: {0}")]
     Malformed(#[from] serde_json::Error),
-    #[error("frame of {0} bytes is over the 64 MiB limit")]
+    #[error("a message of {0} bytes is over the limit")]
     TooLarge(usize),
 }
 
@@ -1110,9 +1134,36 @@ pub fn read_message<R: Read + ?Sized>(r: &mut R) -> Result<Message, ProtoError> 
     read_json(r)
 }
 
+/// [`read_message`], of at most `most()` bytes: asked once a message starts
+/// to arrive, however long that took, and before making room for it.
+pub fn read_message_within<R: Read + ?Sized>(r: &mut R, most: impl FnOnce() -> usize) -> Result<Message, ProtoError> {
+    read_json_within(r, most)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What computers on any two versions say to each other: this text never
+    /// changes.
+    #[test]
+    fn older_and_newer_versions_understand_hello_and_update() {
+        let same = |msg: Message, json: &str| {
+            assert_eq!(serde_json::to_string(&msg).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Message>(json).unwrap(), msg);
+        };
+        let hello = |app| Message::Hello { version: 16, name: "desk-a".into(), trusted: true, port: 47_480, app };
+        same(hello(None), r#"{"Hello":{"version":16,"name":"desk-a","trusted":true,"port":47480}}"#);
+        same(
+            hello(Some("0.6.2".into())),
+            r#"{"Hello":{"version":16,"name":"desk-a","trusted":true,"port":47480,"app":"0.6.2"}}"#,
+        );
+        same(Message::Update, r#""Update""#);
+        same(
+            Message::Updating(UpdateReply::Started { from: "0.6.2".into(), to: "0.7.0".into() }),
+            r#"{"Updating":{"Started":{"from":"0.6.2","to":"0.7.0"}}}"#,
+        );
+    }
 
     #[test]
     fn messages_survive_a_round_trip() {
@@ -1135,6 +1186,9 @@ mod tests {
             Message::Updating(UpdateReply::Started { from: "0.1.0".into(), to: "0.2.0".into() }),
             Message::Updating(UpdateReply::UpToDate { version: "0.2.0".into() }),
             Message::Updating(UpdateReply::Refused("no".into())),
+            Message::PairCommit([255; 32]),
+            Message::PairNonce(std::array::from_fn(|i| i as u8)),
+            Message::PairLater { seconds: 300 },
             Message::PairConfirm,
             Message::Ping,
             Message::Clipboard(ClipboardContent::Text("olÃ¡, outro desktop".into())),
@@ -1486,5 +1540,11 @@ mod tests {
         let wire = u32::MAX.to_be_bytes();
         let err = read_message(&mut wire.as_slice()).unwrap_err();
         assert!(matches!(err, ProtoError::TooLarge(_)));
+        // And ones over what the caller takes, with none of it read.
+        let wire = encode_frame(&Message::PairConfirm).unwrap();
+        let mut rest = wire.as_slice();
+        let err = read_message_within(&mut rest, || 4).unwrap_err();
+        assert!(matches!(err, ProtoError::TooLarge(n) if n == wire.len() - 4 && rest.len() == n));
+        assert_eq!(read_message_within(&mut wire.as_slice(), || 100).unwrap(), Message::PairConfirm);
     }
 }

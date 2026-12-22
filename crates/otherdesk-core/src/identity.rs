@@ -2,6 +2,7 @@
 //! device ID other computers pin when they pair with us.
 
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::secure::NOISE_PARAMS;
@@ -68,7 +69,7 @@ impl Identity {
                 let keypair = snow::Builder::new(NOISE_PARAMS.parse()?).generate_keypair()?;
                 std::fs::create_dir_all(home)?;
                 let hex = DeviceId::from_slice(&keypair.private).expect("x25519 keys are 32 bytes").to_hex();
-                std::fs::write(&path, hex)?;
+                write_key(&path, &hex)?;
                 keypair.private
             }
             Err(e) => return Err(e.into()),
@@ -95,6 +96,18 @@ impl Identity {
         // Some IDs give zeros with any key: nothing secret about that.
         (shared != [0u8; 32]).then_some(shared)
     }
+}
+
+/// Writes the key's file whole or not at all: written aside, put on the
+/// disk, then renamed. Half a key would mean a new identity, and pairing
+/// with every computer again.
+fn write_key(path: &Path, hex: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("key.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(hex.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
 }
 
 fn public_key(private_key: &[u8]) -> Result<DeviceId> {
@@ -133,6 +146,22 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let c = Identity::load_or_create(other.path(), "c".into()).unwrap();
         assert_ne!(a.id, c.id);
+    }
+
+    #[test]
+    fn the_key_is_written_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        // What a crash while writing it left behind.
+        std::fs::write(dir.path().join("identity.key.tmp"), "ab").unwrap();
+        let a = Identity::load_or_create(dir.path(), "a".into()).unwrap();
+        assert_eq!(Identity::load_or_create(dir.path(), "a".into()).unwrap().id, a.id);
+        assert!(!dir.path().join("identity.key.tmp").exists());
+
+        // Where it can't be written, there is no half a key either.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join("identity.key.tmp")).unwrap();
+        assert!(Identity::load_or_create(other.path(), "b".into()).is_err());
+        assert!(!other.path().join("identity.key").exists());
     }
 
     #[test]

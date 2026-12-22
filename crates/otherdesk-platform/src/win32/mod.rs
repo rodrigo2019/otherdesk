@@ -28,7 +28,7 @@ use std::sync::Arc;
 use arboard::{Error as ClipError, ImageData};
 
 use crate::Result;
-use crate::clipboard::{ClipData, Clipboard, FileSource, Image, VirtualFile, os_error};
+use crate::clipboard::{ClipData, Clipboard, FileSource, FilesPut, Image, VirtualFile, os_error};
 use crate::desktops::DesktopId;
 use crate::screen::{Acceleration, Capture, Decoder, Encoder, Screens, VideoCodec, VideoFormat, VideoOptions, Viewer};
 
@@ -47,11 +47,15 @@ impl WindowsClipboard {
     }
 }
 
+/// Windows counts every change to the clipboard; 0 means we may not look
+/// (another desktop session owns it), so nothing changes for us.
+fn change_count() -> u64 {
+    clipboard_win::raw::seq_num().map_or(0, |n| u64::from(n.get()))
+}
+
 impl Clipboard for WindowsClipboard {
     fn change_count(&mut self) -> Result<u64> {
-        // Windows counts every change to the clipboard; 0 means we may not
-        // look (another desktop session owns it), so nothing changes for us.
-        Ok(clipboard_win::raw::seq_num().map_or(0, |n| u64::from(n.get())))
+        Ok(change_count())
     }
 
     fn read(&mut self) -> Result<Option<ClipData>> {
@@ -100,7 +104,7 @@ impl Clipboard for WindowsClipboard {
         }
     }
 
-    fn write_files(&mut self, files: Vec<VirtualFile>, source: Arc<dyn FileSource>) -> Result<()> {
+    fn write_files(&mut self, files: Vec<VirtualFile>, source: Arc<dyn FileSource>) -> Result<FilesPut> {
         if self.ole.is_none() {
             self.ole = Some(virtual_files::OleThread::start()?);
         }

@@ -4,21 +4,22 @@
 use std::net::IpAddr;
 
 use otherdesk_core::{
-    Acceleration, Adaptive, Chroma, Computer, DriveState, Engine, FrameRate, InternetStatus, Link, N0_SERVERS,
-    PROTOCOL_VERSION, Quality, RemoteUpdate, Settings, Snapshot, Status, StreamProfile, StreamQuality, StreamSettings,
-    Streaming, UpdateReply, VideoCodec, Wake, megabits, millis,
+    Acceleration, Adaptive, Chroma, Computer, DeviceId, DriveState, Engine, FrameRate, InternetStatus, Link,
+    N0_SERVERS, PROTOCOL_VERSION, Problem, Quality, RemoteUpdate, Settings, Snapshot, Status, StreamProfile,
+    StreamQuality, StreamSettings, Streaming, UpdateReply, VideoCodec, Wake, megabits, millis,
 };
 use otherdesk_update::{Download, is_newer};
-use rune::{Align, Color, El, col, el, icon, row, text, text_input};
+use rune::{Align, Color, El, Tx, col, el, icon, row, text, text_input};
 
 use crate::icons;
+use crate::paused::Shared;
 use crate::shell::Page as Tab;
 use crate::theme::{Palette, ty};
 use crate::widgets::{
     Act, Kind, Presence, act, button, button_with, caption, choice_row, computer_tile, group, heading, item, live_line,
-    presence, section, segmented, signal_meter, switch_row, title,
+    paused_row, presence, section, segmented, signal_meter, switch_row, title,
 };
-use crate::{Service, Ui};
+use crate::{Confirm, Service, Ui, diagnostics, find, log, sentence};
 
 type Page = (Option<String>, Vec<El>);
 
@@ -28,7 +29,7 @@ fn note(p: &Palette, key: &str, words: &str) -> El {
 
 // Overview
 
-pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+pub fn overview(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     let mut sections = Vec::new();
     let paired: Vec<&Computer> = net.computers.iter().filter(|c| c.status.is_paired()).collect();
 
@@ -40,7 +41,7 @@ pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
         ));
     }
 
-    let mut rows: Vec<El> = paired.iter().map(|c| paired_row(p, net, c)).collect();
+    let mut rows: Vec<El> = paired.iter().map(|c| paired_row(s, p, net, c)).collect();
     // A paired computer that isn't here may be on another network: say why
     // it isn't reached there, when that is something to set here.
     if paired.iter().any(|c| c.status != Status::Connected && c.addresses.is_empty())
@@ -56,7 +57,7 @@ pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
                 "internet/open",
                 if net.me.internet == InternetStatus::Off { "Turn on…" } else { "See why" },
                 Kind::Secondary,
-                act(|s, _| s.page = Tab::ThisComputer),
+                act(|s, _| s.go(Tab::ThisComputer)),
             )),
         ));
     }
@@ -70,32 +71,54 @@ pub fn overview(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
         },
     ));
 
-    let nearby: Vec<El> = net
+    let mut nearby: Vec<El> = net
         .computers
         .iter()
-        .filter(|c| matches!(c.status, Status::Found | Status::Connecting))
+        .filter(|c| matches!(c.status, Status::Found | Status::Connecting) || s.pairing.is_quiet(c.id))
         .map(|c| nearby_row(p, c))
         .collect();
-    sections.push(section(
-        "nearby",
-        Some(heading(p, "nearby", "On this network", None)),
-        if nearby.is_empty() { group(p, "nearby", vec![searching(p)]) } else { group(p, "nearby", nearby) },
-    ));
+    let none = nearby.is_empty();
+    if none {
+        nearby.push(find::searching(p, s.find.looked_long));
+    }
+    // Nothing at all to work with yet: say what may be in the way. Else it's
+    // there for whoever misses one.
+    if s.find.looked_long {
+        if none && paired.is_empty() {
+            nearby.extend([find::causes(p), find::by_address(s, p, net)]);
+        } else {
+            nearby.push(find_help(s, p));
+            if s.find.open {
+                nearby.extend([find::causes(p), find::by_address(s, p, net)]);
+            }
+        }
+    }
+    sections.push(section("nearby", Some(heading(p, "nearby", "On this network", None)), group(p, "nearby", nearby)));
 
     (Some("Turn a virtual desktop into another computer.".into()), sections)
 }
 
-fn searching(p: &Palette) -> El {
+fn find_help(s: &Ui, p: &Palette) -> El {
+    let open = s.find.open;
     item(
-        "searching",
-        Some(el().size(32.0, 32.0).center().child(icon(&icons::WIFI, 18.0).color(p.text3)).a11y_hidden()),
-        caption(p, "Looking for other computers running Otherdesk…"),
+        "find",
         None,
+        caption(p, "Not seeing a computer you expect?"),
         None,
+        Some(
+            button(
+                p,
+                "find/help",
+                if open { "Hide" } else { "What to check" },
+                Kind::Quiet,
+                act(move |s, _| s.find.open = !open),
+            )
+            .expanded(open),
+        ),
     )
 }
 
-fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
+fn paired_row(s: &Ui, p: &Palette, net: &Snapshot, c: &Computer) -> El {
     let id = c.id;
     let key = id.to_hex();
     let (state, words) = match c.status {
@@ -145,6 +168,11 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
             p.text3,
         ));
     }
+    // Off or away is usual, and its line says so already; what its version
+    // means is said above.
+    if let Some(problem @ (Problem::NotSaved(_) | Problem::DifferentComputer | Problem::Failed(_))) = &c.problem {
+        more.push((sentence(&problem.to_string()), p.amber));
+    }
     let line = if more.is_empty() {
         line
     } else {
@@ -162,7 +190,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
             &format!("wake/{key}"),
             "Wake up",
             Kind::Secondary,
-            act(move |s, _| s.with_node(|n| n.wake(id))),
+            act(move |s, _| s.with_node_apart(move |n| n.wake(id))),
         ));
     }
     match versions.offer {
@@ -173,7 +201,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
                 &format!("update/{key}"),
                 "Update it",
                 kind,
-                act(move |s, _| s.update_remote(id)),
+                act(move |s, tx| ask_first(s, tx, Confirm::Update(id))),
             ));
         }
         Offer::UpdateThisOne => {
@@ -183,7 +211,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
                 "Update this one",
                 Kind::Primary,
                 act(|s, _| {
-                    s.page = Tab::ThisComputer;
+                    s.go(Tab::ThisComputer);
                     if let Some(updates) = &s.updates {
                         updates.check_now();
                     }
@@ -198,7 +226,7 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
             if is_letter(path) { format!("Open {path}") } else { "Open files".to_owned() }.as_str(),
             Some(&icons::FOLDER_OPEN),
             Kind::Secondary,
-            act(move |s, _| s.with_node(|n| n.show_drive(id))),
+            act(move |s, _| s.with_node_apart(move |n| n.show_drive(id))),
         ));
     }
     actions = actions.child(button(
@@ -206,16 +234,99 @@ fn paired_row(p: &Palette, net: &Snapshot, c: &Computer) -> El {
         &format!("unpair/{key}"),
         "Unpair",
         Kind::Quiet,
-        act(move |s, _| s.with_node(|n| n.unpair(id))),
+        act(move |s, tx| ask_first(s, tx, Confirm::Unpair(id))),
     ));
 
-    item(
+    let row = item(
         &format!("computer/{key}"),
         Some(computer_tile(p, c.status == Status::Connected)),
         text(c.name.clone()).font(ty::STRONG).color(p.text).truncate(),
         Some(line),
         Some(actions),
-    )
+    );
+    match s.confirm {
+        Some(confirm @ (Confirm::Unpair(asked) | Confirm::Update(asked))) if asked == id => {
+            col().key(format!("computer/{key}/asks")).w_full().child(row).child(confirm_strip(p, c, confirm))
+        }
+        _ => row,
+    }
+}
+
+/// Asks under the computer's row whether to do `what`. Focus goes to the
+/// answer that changes nothing.
+fn ask_first(s: &mut Ui, tx: &mut Tx, what: Confirm) {
+    s.error = None;
+    s.confirm = Some(what);
+    tx.focus_when_shown("confirm/cancel", true);
+}
+
+fn confirm_strip(p: &Palette, c: &Computer, what: Confirm) -> El {
+    let (id, key, name) = (c.id, c.id.to_hex(), &c.name);
+    let (words, yes, trigger) = match what {
+        Confirm::Unpair(_) if c.status == Status::Connected => (
+            format!(
+                "Unpair {name}? Both computers forget each other. To connect them again, you pair them with a new code."
+            ),
+            "Unpair",
+            format!("unpair/{key}"),
+        ),
+        Confirm::Unpair(_) => (
+            format!(
+                "Unpair {name}? This computer forgets it now, and {name} finds out the next time it tries to connect. To connect them again, you pair them with a new code."
+            ),
+            "Unpair",
+            format!("unpair/{key}"),
+        ),
+        Confirm::Update(_) => (
+            format!(
+                "Update Otherdesk on {name}? It can close there for a minute or two, ending what is open between the two computers. Windows may ask whoever is there to allow it."
+            ),
+            "Update it",
+            format!("update/{key}"),
+        ),
+    };
+    let back = trigger.clone();
+    col()
+        .key("confirm")
+        .role("alertdialog")
+        .label(words.clone())
+        .w_full()
+        .pl(60.0)
+        .pr(16.0)
+        .pb(14.0)
+        .gap(10.0)
+        .on_escape(move |s: &mut Ui, tx| {
+            s.confirm = None;
+            tx.focus(back.clone(), true);
+        })
+        .child(text(words).w_full().wrap().font(ty::BODY).color(p.text))
+        .child(
+            row()
+                .gap(8.0)
+                .child(button(
+                    p,
+                    "confirm/yes",
+                    yes,
+                    Kind::Primary,
+                    act(move |s, _| {
+                        s.confirm = None;
+                        match what {
+                            Confirm::Unpair(_) => s.with_node_apart(move |n| n.unpair(id)),
+                            Confirm::Update(_) => s.update_remote(id),
+                        }
+                    }),
+                ))
+                .child(button(
+                    p,
+                    "confirm/cancel",
+                    "Cancel",
+                    Kind::Secondary,
+                    act(move |s, tx| {
+                        s.confirm = None;
+                        tx.focus(trigger.clone(), false);
+                    }),
+                )),
+        )
 }
 
 /// What a paired computer's Otherdesk is to this one's, and what to do.
@@ -317,27 +428,59 @@ fn versions(c: &Computer) -> Versions {
 fn nearby_row(p: &Palette, c: &Computer) -> El {
     let id = c.id;
     let key = id.to_hex();
-    let (line, action) = if c.status == Status::Connecting {
-        (
+    let words = |words: String, color: Color| text(words).w_full().wrap().font(ty::CAPTION).color(color);
+    let (line, action) = match (c.status, &c.problem) {
+        (Status::Connecting, _) => (
             row()
                 .gap(7.0)
                 .center_y()
                 .child(presence(p, Presence::Reaching))
                 .child(text("Connecting…").font(ty::CAPTION).color(p.text2)),
-            None,
-        )
-    } else {
-        let addr = c.addresses.first().map(|a| a.ip().to_string()).unwrap_or_default();
-        (
-            row().child(text(addr).font(ty::CAPTION).color(p.text2)),
             Some(button(
                 p,
-                &format!("pair/{key}"),
-                "Pair",
-                Kind::Primary,
-                act(move |s, _| s.with_node(|n| n.pair(id))),
+                &format!("pair/cancel/{key}"),
+                "Cancel",
+                Kind::Quiet,
+                act(move |s, _| s.decline_pairing(id)),
             )),
-        )
+        ),
+        // Declined a moment ago: it doesn't take the window over.
+        (Status::Pairing { .. }, _) => (
+            words("Wants to pair again. You declined it a moment ago.".into(), p.text2),
+            Some(
+                row()
+                    .gap(4.0)
+                    .child(button(
+                        p,
+                        &format!("pair/show/{key}"),
+                        "Show code",
+                        Kind::Secondary,
+                        act(move |s, _| s.pairing.show(id)),
+                    ))
+                    .child(button(
+                        p,
+                        &format!("pair/decline/{key}"),
+                        "Decline",
+                        Kind::Quiet,
+                        act(move |s, _| s.decline_pairing(id)),
+                    )),
+            ),
+        ),
+        // Pressing Pair can't help until one of the two is updated.
+        (_, Some(problem @ Problem::Incompatible { .. })) => (words(sentence(&problem.to_string()), p.amber), None),
+        (_, problem) => {
+            let addr = c.addresses.first().map(|a| a.ip().to_string()).unwrap_or_default();
+            let line = match problem {
+                Some(problem) => words(format!("Couldn't pair: {problem}."), p.amber),
+                None => words(addr, p.text2),
+            };
+            let label = if problem.is_some() { "Try again" } else { "Pair" };
+            let pair = act(move |s, _| {
+                s.pairing.want(id, std::time::Instant::now());
+                s.with_node_apart(move |n| n.pair(id));
+            });
+            (line, Some(button(p, &format!("pair/{key}"), label, Kind::Primary, pair)))
+        }
     };
     item(
         &format!("computer/{key}"),
@@ -346,6 +489,16 @@ fn nearby_row(p: &Palette, c: &Computer) -> El {
         Some(line),
         action,
     )
+}
+
+/// Gives `computer` a desktop, one however often it's asked for.
+fn make_desktop(s: &mut Ui, computer: DeviceId) {
+    s.with_node(move |n| {
+        if n.snapshot().desktops.iter().any(|d| d.computer == Some(computer)) {
+            return Ok(());
+        }
+        n.make_desktop(computer).map(|_| ())
+    });
 }
 
 /// This computer's virtual desktops as small screens, side by side. One that
@@ -413,7 +566,7 @@ fn desktop_strip(p: &Palette, net: &Snapshot, paired: &[&Computer]) -> El {
                     .focusable(true)
                     .w(w)
                     .gap(8.0)
-                    .on_press_tx(move |s: &mut Ui, _| s.with_node(|n| n.make_desktop(computer).map(|_| ())))
+                    .on_press_tx(move |s: &mut Ui, _| make_desktop(s, computer))
                     .child(
                         el().key("screen")
                             .size(w, h)
@@ -433,18 +586,38 @@ fn desktop_strip(p: &Palette, net: &Snapshot, paired: &[&Computer]) -> El {
     strip
 }
 
+/// `row`, or while sharing is paused what it goes back to.
+fn paused_or(s: &Ui, p: &Palette, key: &str, label: &str, was_on: fn(&Shared) -> bool, row: impl FnOnce() -> El) -> El {
+    match s.paused() {
+        Some(was) => paused_row(p, key, label, was_on(was)),
+        None => row(),
+    }
+}
+
 // Screen & streaming
 
 pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     let mut sections = Vec::new();
     let shared = net.settings.share_screen;
-    let mut rows = vec![switch_row(
+    let label = "Let paired computers see this screen";
+    let mut rows = vec![paused_or(
+        s,
         p,
         "screen/share",
-        "Let paired computers see this screen",
-        None,
-        shared,
-        act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))),
+        label,
+        |was| was.screen,
+        || {
+            switch_row(
+                p,
+                "screen/share",
+                label,
+                None,
+                shared,
+                act(move |s, _| {
+                    s.with_node(move |n| n.set_settings(Settings { share_screen: !shared, ..n.settings() }))
+                }),
+            )
+        },
     )];
     if shared {
         let sound = net.settings.share_sound;
@@ -454,7 +627,7 @@ pub fn screen(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
             "Let them hear this computer's sound",
             Some(caption(p, "What plays on its speakers, while they see its screen.")),
             sound,
-            act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_sound: !sound, ..n.settings() }))),
+            act(move |s, _| s.with_node(move |n| n.set_settings(Settings { share_sound: !sound, ..n.settings() }))),
         ));
     }
     if !net.watched_by.is_empty() {
@@ -723,7 +896,10 @@ fn desktops_section(p: &Palette, net: &Snapshot) -> El {
                                 &format!("desktop/remove/{key}"),
                                 "Remove desktop",
                                 Kind::Quiet,
-                                act(move |s, _| s.with_node(|n| n.remove_desktop(&id))),
+                                act(move |s, _| {
+                                    let id = id.clone();
+                                    s.with_node(move |n| n.remove_desktop(&id));
+                                }),
                             ),
                         )
                     }
@@ -734,7 +910,7 @@ fn desktops_section(p: &Palette, net: &Snapshot) -> El {
                             &format!("desktop/make/{key}"),
                             "Make a desktop",
                             Kind::Secondary,
-                            act(move |s, _| s.with_node(|n| n.make_desktop(computer).map(|_| ()))),
+                            act(move |s, _| make_desktop(s, computer)),
                         ),
                     ),
                 };
@@ -766,14 +942,20 @@ fn desktops_section(p: &Palette, net: &Snapshot) -> El {
             let id = d.id.clone();
             options.push(("Normal".into(), d.computer.is_none(), {
                 let id = id.clone();
-                act(move |s, _| s.with_node(|n| n.set_desktop(&id, None)))
+                act(move |s, _| {
+                    let id = id.clone();
+                    s.with_node(move |n| n.set_desktop(&id, None));
+                })
             }));
             for c in &paired {
                 let (id, computer) = (id.clone(), c.id);
                 options.push((
                     c.name.clone(),
                     d.computer == Some(computer),
-                    act(move |s, _| s.with_node(|n| n.set_desktop(&id, Some(computer)))),
+                    act(move |s, _| {
+                        let id = id.clone();
+                        s.with_node(move |n| n.set_desktop(&id, Some(computer)));
+                    }),
                 ));
             }
             let name = if d.current { format!("{} · You're here", d.name) } else { d.name.clone() };
@@ -784,9 +966,10 @@ fn desktops_section(p: &Palette, net: &Snapshot) -> El {
 }
 
 // Read the latest settings when pressed: sound and stats can also change in the viewer.
-fn change_stream(change: impl Fn(&mut StreamSettings) + 'static) -> Act {
+fn change_stream(change: impl Fn(&mut StreamSettings) + Clone + Send + 'static) -> Act {
     act(move |s, _| {
-        s.with_node(|n| {
+        let change = change.clone();
+        s.with_node(move |n| {
             let mut now = n.settings();
             change(&mut now.stream);
             n.set_settings(now)
@@ -794,7 +977,7 @@ fn change_stream(change: impl Fn(&mut StreamSettings) + 'static) -> Act {
     })
 }
 
-fn choices<T: Copy + Eq + 'static, const N: usize>(
+fn choices<T: Copy + Eq + Send + 'static, const N: usize>(
     current: T,
     options: [(&str, T); N],
     apply: fn(&mut StreamSettings, T),
@@ -1019,7 +1202,7 @@ fn advanced_stream(p: &Palette, stream: &StreamSettings) -> Vec<El> {
 
 // Clipboard
 
-pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+pub fn clipboard(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     if !net.me.clipboard {
         return (None, vec![group(p, "clipboard", vec![note(p, "off", "This computer's clipboard can't be shared.")])]);
     }
@@ -1068,13 +1251,25 @@ pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
     }
 
     let files_on = settings.share_files;
-    let mut rows = vec![switch_row(
+    let label = "Share files and folders";
+    let mut rows = vec![paused_or(
+        s,
         p,
         "files",
-        "Share files and folders",
-        None,
-        files_on,
-        act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_files: !files_on, ..n.settings() }))),
+        label,
+        |was| was.copied_files,
+        || {
+            switch_row(
+                p,
+                "files",
+                label,
+                None,
+                files_on,
+                act(move |s, _| {
+                    s.with_node(move |n| n.set_settings(Settings { share_files: !files_on, ..n.settings() }))
+                }),
+            )
+        },
     )];
     if files_on {
         const LIMITS: [(&str, Option<u64>); 4] =
@@ -1085,7 +1280,9 @@ pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
                 (
                     label.to_owned(),
                     settings.max_files_bytes == max,
-                    act(move |s, _| s.with_node(|n| n.set_settings(Settings { max_files_bytes: max, ..n.settings() }))),
+                    act(move |s, _| {
+                        s.with_node(move |n| n.set_settings(Settings { max_files_bytes: max, ..n.settings() }))
+                    }),
                 )
             })
             .collect();
@@ -1103,7 +1300,7 @@ pub fn clipboard(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
 
 // Files
 
-pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
+pub fn files(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     let mut sections = Vec::new();
     let shared = net.settings.share_drives;
     let warning = shared.then(|| {
@@ -1111,13 +1308,25 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
             caption(p, "They can open, change and delete anything you can on this computer.").grow(1.0).min_w(0.0),
         )
     });
-    let mut rows = vec![switch_row(
+    let label = "Let paired computers open this computer's files";
+    let mut rows = vec![paused_or(
+        s,
         p,
         "drives/share",
-        "Let paired computers open this computer's files",
-        warning,
-        shared,
-        act(move |s, _| s.with_node(|n| n.set_settings(Settings { share_drives: !shared, ..n.settings() }))),
+        label,
+        |was| was.drives,
+        || {
+            switch_row(
+                p,
+                "drives/share",
+                label,
+                warning,
+                shared,
+                act(move |s, _| {
+                    s.with_node(move |n| n.set_settings(Settings { share_drives: !shared, ..n.settings() }))
+                }),
+            )
+        },
     )];
     if !net.browsed_by.is_empty() {
         rows.push(live_line(
@@ -1150,7 +1359,7 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
                             "Open",
                             Some(&icons::FOLDER_OPEN),
                             Kind::Secondary,
-                            act(move |s, _| s.with_node(|n| n.show_drive(computer))),
+                            act(move |s, _| s.with_node_apart(move |n| n.show_drive(computer))),
                         )),
                     ),
                     Some(DriveState::Failed(why)) => {
@@ -1163,7 +1372,7 @@ pub fn files(_: &Ui, p: &Palette, net: &Snapshot) -> Page {
                                 &format!("drive/retry/{key}"),
                                 "Try again",
                                 Kind::Secondary,
-                                act(move |s, _| s.with_node(|n| n.show_drive(computer))),
+                                act(move |s, _| s.with_node_apart(move |n| n.show_drive(computer))),
                             )),
                         )
                     }
@@ -1241,7 +1450,12 @@ pub fn this_computer(s: &Ui, p: &Palette, net: &Snapshot) -> Page {
     ];
     (
         Some("How other computers running Otherdesk see this one.".into()),
-        vec![section("me", None, group(p, "me", fields)), internet_section(s, p, net), updates_section(s, p)],
+        vec![
+            section("me", None, group(p, "me", fields)),
+            internet_section(s, p, net),
+            updates_section(s, p),
+            help_section(s, p),
+        ],
     )
 }
 
@@ -1305,7 +1519,14 @@ fn internet_section(s: &Ui, p: &Palette, net: &Snapshot) -> El {
                 s.set_internet(Some(N0_SERVERS.into()));
             }),
         ),
-        ("Your own relay".into(), via == Via::Own, act(|s, _| s.use_own_relay())),
+        (
+            "Your own relay".into(),
+            via == Via::Own,
+            act(|s, tx| {
+                s.own_relay = true;
+                tx.focus_when_shown("internet/relay", false);
+            }),
+        ),
     ];
     let about = match via {
         Via::Off => "Paired computers are reached on the local network only.",
@@ -1339,7 +1560,7 @@ fn internet_section(s: &Ui, p: &Palette, net: &Snapshot) -> El {
             .border(1.0, p.secondary_border)
             .focus_ring(2.0, 0.0, p.accent)
             .color(p.text)
-            .placeholder("relay.example.com", p.text3)
+            .placeholder("relay.example.com", p.text2)
             .caret(p.accent, p.accent.alpha(0.3))
             .on_edit(|s: &mut Ui| &mut s.relay)
             .on_submit(|s: &mut Ui, _| s.use_own_relay());
@@ -1349,6 +1570,19 @@ fn internet_section(s: &Ui, p: &Palette, net: &Snapshot) -> El {
                 line.child(button(p, "internet/use", "Use this relay", Kind::Primary, act(|s, _| s.use_own_relay())));
         }
         rows.push(line);
+        // Choosing it changes nothing by itself.
+        let still = match setting {
+            None => {
+                Some("Nothing has changed yet: this computer stays off the internet until you use a relay's address.")
+            }
+            Some(N0_SERVERS) => {
+                Some("Nothing has changed yet: the public servers stay in use until you use a relay's address.")
+            }
+            Some(_) => None,
+        };
+        if let Some(words) = still {
+            rows.push(item("internet/still", None, caption(p, words).role("status"), None, None));
+        }
     }
 
     let server = match setting {
@@ -1478,6 +1712,47 @@ fn updates_section(s: &Ui, p: &Palette) -> El {
             )],
         ),
     )
+}
+
+/// What to look at, or send to someone who helps, when something fails.
+fn help_section(s: &Ui, p: &Palette) -> El {
+    let actions =
+        row().gap(4.0).center_y().child(button(p, "help/logs", "Open logs", Kind::Quiet, act(open_logs))).child(
+            button(
+                p,
+                "help/copy",
+                if s.copied { "Copied" } else { "Copy diagnostics" },
+                Kind::Secondary,
+                act(|s, tx| tx.copy_then(diagnostics::report(s), |s: &mut Ui, done, _| s.copied = done.is_ok())),
+            ),
+        );
+    section(
+        "help",
+        Some(heading(p, "help", "If something goes wrong", None)),
+        group(
+            p,
+            "help",
+            vec![item(
+                "help/logs-row",
+                None,
+                title(p, "Logs"),
+                Some(caption(
+                    p,
+                    "What Otherdesk did and what failed. They stay on this computer, without what you copy or type. Diagnostics are the last of them with your settings. Names and addresses of computers are taken out, but read them before you send them.",
+                )),
+                Some(actions),
+            )],
+        ),
+    )
+}
+
+/// Shows the folder with the logs.
+pub fn open_logs(s: &mut Ui, tx: &mut Tx) {
+    if let Some(dir) = log::dir()
+        && let Err(e) = tx.open_path(dir)
+    {
+        s.error = Some(format!("Couldn't open the logs: {e}. They are in {}.", dir.display()));
+    }
 }
 
 /// Whether a computer's files are shown as a drive letter, like `Z:`,

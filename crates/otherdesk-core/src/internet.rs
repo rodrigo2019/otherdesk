@@ -60,6 +60,9 @@ const MEET_MOST: usize = 1024;
 /// computer that went away.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the screen host may take to take a connection, on this same
+/// computer: at once, if it runs.
+const SCREEN_HOST_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long closing the endpoint may take when Otherdesk stops.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the relay may take to answer before it is said not to: a
@@ -663,9 +666,7 @@ fn adopt(
                         join(theirs, send, recv).await;
                     }
                     t if t == Target::Screen as u8 => {
-                        let Ok(host) = TcpStream::connect((Ipv4Addr::LOCALHOST, handlers.screen_port)) else {
-                            return;
-                        };
+                        let Ok(host) = screen_host(handlers.screen_port).await else { return };
                         // The watcher's replies (each picture's ACK, input)
                         // are small: held back for more, they stall the
                         // pictures most as motion starts.
@@ -683,6 +684,13 @@ fn adopt(
             conns.remove(&key);
         }
     });
+}
+
+/// Connects to this computer's screen host. Without holding up everything
+/// else on the runtime: Windows takes seconds to say nothing listens there.
+async fn screen_host(port: u16) -> io::Result<TcpStream> {
+    let connecting = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    tokio::time::timeout(SCREEN_HOST_TIMEOUT, connecting).await??.into_std()
 }
 
 /// Two ends of one TCP connection on 127.0.0.1.
@@ -780,6 +788,23 @@ mod tests {
         assert_eq!(relay_said(b""), None);
         assert_eq!(relay_said(b"not an address"), None);
         assert_eq!(relay_said(&[0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn a_screen_host_that_is_not_there_holds_nothing_up() {
+        let nowhere = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        let listening = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // One thread for everything: whatever blocks it blocks all.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let start = Instant::now();
+            let trying = tokio::spawn(screen_host(nowhere));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(start.elapsed() < SCREEN_HOST_TIMEOUT / 2, "held up for {:?}", start.elapsed());
+            assert!(trying.await.unwrap().is_err());
+            assert!(start.elapsed() < SCREEN_HOST_TIMEOUT * 2);
+            assert!(screen_host(listening.local_addr().unwrap().port()).await.is_ok());
+        });
     }
 
     #[test]

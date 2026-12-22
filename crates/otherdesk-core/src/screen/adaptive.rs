@@ -117,10 +117,13 @@ impl Flow {
         }
         let Some(packet) = self.pending.pop_front() else { return };
         let previous = self.last_ack.replace(now);
-        if !packet.motion || self.last_change.is_some_and(|changed| packet.sent < changed) {
+        if !packet.motion {
             return;
         }
         self.last_motion = Some(now);
+        if self.last_change.is_some_and(|changed| packet.sent < changed) {
+            return;
+        }
         let gap = self.period();
         // The viewer measures from arrival, including time behind another
         // decode. Subtract it all from the RTT, but don't count the same
@@ -231,7 +234,10 @@ impl Flow {
     }
 
     fn expire(&mut self, now: Instant) {
-        if self.last_motion.is_some_and(|last| now.duration_since(last) > PAUSE) {
+        // Motion still on its way is a slow link, not a pause: forgetting
+        // it would never let the link's pressure count.
+        let moving = self.pending.iter().any(|p| p.motion);
+        if !moving && self.last_motion.is_some_and(|last| now.duration_since(last) > PAUSE) {
             self.new_generation();
         } else if self.seconds_per_byte.is_some_and(|(at, _)| now.duration_since(at) > PAUSE) {
             // Overlapping packets can go a long time without another
@@ -615,6 +621,73 @@ mod tests {
         }
     }
 
+    /// A screen in motion over a link of `mbps` for `seconds`: a picture is
+    /// 200 kB at the finest motion quantizer and half that every 6 steps,
+    /// as video roughly is. Returns when it ends, the longest delay of a
+    /// picture in the last half and the quantizer then.
+    fn on_a_link(f: &mut Flow, start: Instant, mbps: f64, seconds: u32) -> (Instant, Duration, u8) {
+        let trip = 20 * MS;
+        let (mut now, mut wire) = (start, start);
+        let mut acks = VecDeque::new();
+        let mut next = start;
+        let mut delivered = Vec::new();
+        let end = start + Duration::from_secs(seconds.into());
+        while now < end {
+            while acks.front().is_some_and(|&at| at <= now) {
+                f.ack(acks.pop_front().unwrap(), MS, false);
+            }
+            if now >= next && !f.waiting(now) {
+                let qp = f.motion_qp().unwrap();
+                let bytes = (200_000. * 0.5f64.powf(f64::from(qp - 18) / 6.)) as usize;
+                f.sent(now, bytes, true, MS);
+                wire = wire.max(now) + Duration::from_secs_f64(bytes as f64 * 8e-6 / mbps);
+                acks.push_back(wire + trip + MS);
+                delivered.push((now, wire + trip / 2));
+                next = now + f.period();
+            }
+            now += MS;
+        }
+        for at in acks {
+            f.ack(at, MS, false);
+            now = now.max(at);
+        }
+        let last: Vec<_> = delivered.into_iter().filter(|(_, at)| *at >= start + (end - start) / 2).collect();
+        let slowest = last.iter().map(|(sent, at)| *at - *sent).max().unwrap();
+        (now, slowest, f.motion_qp().unwrap())
+    }
+
+    #[test]
+    fn pictures_slower_than_a_pause_still_lower_the_detail_and_a_better_link_restores_it() {
+        // 400 ms a picture at first, then 800 ms and 1.6 s.
+        for mbps in [4., 2., 1.] {
+            let mut f = Flow::new(Adaptive::Motion, 2, 60);
+            // Not the time these lines take, long on a busy computer.
+            let start = f.probe.unwrap();
+            f.visible(true, start + 20 * MS);
+            let (now, _, qp) = on_a_link(&mut f, start, mbps, 30);
+            assert_eq!(qp, 30, "{mbps} Mbit/s kept the detail it can't carry");
+            assert_eq!(f.limited_by(), Some(StreamLimit::Network));
+            let (_, slowest, qp) = on_a_link(&mut f, now, 1000., 20);
+            assert_eq!(qp, 18, "{mbps} Mbit/s: the detail didn't come back");
+            assert!(slowest < 30 * MS, "{slowest:?}");
+        }
+    }
+
+    #[test]
+    fn a_lone_stall_longer_than_a_pause_costs_nothing_and_queues_nothing() {
+        let mut f = Flow::new(Adaptive::Motion, 2, 60);
+        let mut now = run(&mut f, Instant::now(), 20, 5, 4);
+        f.sent(now, 100_000, true, MS);
+        for _ in 0..90 {
+            now += 10 * MS;
+            assert!(now - f.pending[0].sent < 40 * MS || f.waiting(now), "another picture sent into a stalled link");
+        }
+        f.ack(now, 4 * MS, false);
+        run(&mut f, now, 20, 5, 4);
+        assert_eq!((f.motion_qp(), f.limited_by()), (Some(18), None));
+        assert_eq!(f.period(), Duration::from_secs(1) / 60);
+    }
+
     #[test]
     fn pauses_forget_costs_and_queue_estimates_but_never_return_credits() {
         for hide in [false, true] {
@@ -632,16 +705,22 @@ mod tests {
                 f.visible(true, now + 50 * MS);
                 now + 50 * MS
             } else {
-                now + 2 * PAUSE
+                assert!(f.waiting(now + 2 * PAUSE), "a picture on its way isn't a pause");
+                f.ack(now + 2 * PAUSE, 3 * MS, false);
+                assert!(f.period() > Duration::from_secs(1) / 90);
+                now + 4 * PAUSE
             };
+            let debt = u8::from(hide);
             assert!(!f.waiting(resume));
             assert!(f.is_visible());
             assert_eq!(f.period(), Duration::from_secs(1) / 90);
             assert_eq!(f.motion_qp(), Some(18));
             f.sent(resume, 100_000, true, MS);
-            assert_eq!(f.in_flight(), 2);
-            assert!(f.waiting(resume));
-            f.ack(resume + MS, MS, true);
+            assert_eq!(f.in_flight(), 1 + debt);
+            assert_eq!(f.waiting(resume), hide);
+            if hide {
+                f.ack(resume + MS, MS, true);
+            }
             assert_eq!(f.in_flight(), 1);
             f.ack(resume + 120 * MS, 3 * MS, false);
             run(&mut f, resume + 120 * MS, 10, 117, 3);

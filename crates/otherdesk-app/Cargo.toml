@@ -9,9 +9,13 @@ repository.workspace = true
 
 [dependencies]
 otherdesk-core.workspace = true
+otherdesk-proto.workspace = true
 otherdesk-update.workspace = true
 png.workspace = true
 rune.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 tempfile = "3"
