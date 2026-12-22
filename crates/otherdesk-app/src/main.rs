@@ -26,6 +26,7 @@ mod launch;
 mod log;
 mod pages;
 mod pairing;
+mod paused;
 mod shell;
 mod theme;
 mod tray;
@@ -50,6 +51,7 @@ use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Pixels, TextEdit, Titlebar, T
 use engine::Engine;
 use find::{Find, Trying};
 use launch::Launch;
+use paused::Shared;
 use shell::{Page, TITLEBAR_HEIGHT};
 
 struct Ui {
@@ -94,6 +96,10 @@ struct Ui {
     pairing: pairing::Queue,
     /// What was pressed and asks to be sure first.
     confirm: Option<Confirm>,
+    /// What was shared before sharing was paused; `None` when it isn't.
+    paused: Option<Shared>,
+    /// What the tray shows.
+    tray: tray::State,
     /// Finding computers that don't show by themselves.
     find: Find,
     /// A sample scene (`--scene`, `--snap`): nothing it does is saved.
@@ -150,6 +156,8 @@ impl Ui {
             copied: false,
             pairing: pairing::Queue::default(),
             confirm: None,
+            paused: None,
+            tray: tray::State::default(),
             find: Find::default(),
             sample: Launch::read(std::env::args_os().skip(1)).sample,
         }
@@ -182,7 +190,32 @@ impl Ui {
             self.confirm = None;
         }
         self.net = Some(net);
+        self.update_tray();
         open
+    }
+
+    /// Has the tray say what is so now.
+    fn update_tray(&mut self) {
+        let net = self.net.as_ref();
+        let now = tray::State {
+            running: net.is_some() && self.failed.is_none(),
+            failed: self.failed.is_some(),
+            paused: self.paused.is_some(),
+            watched_by: net.map(|n| n.watched_by.clone()).unwrap_or_default(),
+            browsed_by: net.map(|n| n.browsed_by.clone()).unwrap_or_default(),
+        };
+        if !self.sample && self.tray != now {
+            tray::update(&now);
+            self.tray = now;
+        }
+    }
+
+    /// Shares again what was shared before the pause.
+    fn resume(&mut self) {
+        self.error = None;
+        if let Some(engine) = &self.engine {
+            engine.pause(false);
+        }
     }
 
     /// "Codes match": confirms the code that was on the screen, and no
@@ -458,6 +491,9 @@ fn spec() -> AppSpec<Ui> {
             ("screen-details", scene_screen_details),
             ("screen-service", scene_screen_service),
             ("screen-lossless", scene_screen_lossless),
+            ("paused", scene_paused),
+            ("paused-screen", scene_paused_screen),
+            ("paused-files", scene_paused_files),
             ("clipboard", scene_clipboard),
             ("files", scene_files),
             ("this-computer", scene_this_computer),
@@ -808,6 +844,28 @@ fn scene_screen_service(s: &mut Ui) {
     net.browsed_by.clear();
     net.computers =
         vec![Computer { streaming: net.computers[0].streaming, ..sample("LAPTOP", 0x51, "", Status::Paired) }];
+}
+
+/// Screen and file sharing paused, nobody using this computer.
+fn scene_paused(s: &mut Ui) {
+    scene_computers(s);
+    s.paused = Some(Shared { screen: true, copied_files: true, drives: true });
+    if let Some(net) = &mut s.net {
+        net.watched_by.clear();
+        net.browsed_by.clear();
+        net.settings =
+            Settings { share_screen: false, share_files: false, share_drives: false, ..net.settings.clone() };
+    }
+}
+
+fn scene_paused_screen(s: &mut Ui) {
+    scene_paused(s);
+    s.page = Page::Screen;
+}
+
+fn scene_paused_files(s: &mut Ui) {
+    scene_paused(s);
+    s.page = Page::Files;
 }
 
 fn scene_clipboard(s: &mut Ui) {

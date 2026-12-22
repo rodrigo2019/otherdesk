@@ -192,7 +192,7 @@ pub fn by_address(s: &Ui, p: &Palette, net: &Snapshot) -> El {
         .border(1.0, p.secondary_border)
         .focus_ring(2.0, 0.0, p.accent)
         .color(p.text)
-        .placeholder("192.168.1.20", p.text3)
+        .placeholder("192.168.1.20", p.text2)
         .caret(p.accent, p.accent.alpha(0.3))
         .on_edit(|s: &mut Ui| &mut s.find.address)
         .on_submit(|s: &mut Ui, _| s.connect_by_address());

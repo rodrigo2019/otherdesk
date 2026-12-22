@@ -25,13 +25,29 @@ fn slot() -> MutexGuard<'static, Option<Tray>> {
     TRAY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What the icon, its tooltip and its menu say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    /// Otherdesk runs: there is something to pause.
+    pub running: bool,
+    pub failed: bool,
+    pub paused: bool,
+    /// Who sees this screen now.
+    pub watched_by: Vec<String>,
+    /// Who has this computer's files open now.
+    pub browsed_by: Vec<String>,
+}
+
 /// What the icon says at a glance, as a dot on its corner. The tooltip says
 /// it in words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Badge {
+enum Badge {
     None,
     /// Otherdesk couldn't start.
     Trouble,
+    /// Someone sees this screen or has this computer's files open.
+    InUse,
+    Paused,
 }
 
 impl Badge {
@@ -39,14 +55,78 @@ impl Badge {
         match self {
             Badge::None => None,
             Badge::Trouble => Some([0xE0, 0x4F, 0x3D]),
+            Badge::InUse => Some([0xF0, 0xA0, 0x30]),
+            Badge::Paused => Some([0x8E, 0x8C, 0x96]),
+        }
+    }
+}
+
+/// "LAPTOP", "LAPTOP and STUDIO", "3 computers": a tooltip is short.
+fn who(names: &[String]) -> String {
+    match names {
+        [one] => one.chars().take(30).collect(),
+        [one, two] if one.len() + two.len() <= 40 => format!("{one} and {two}"),
+        _ => format!("{} computers", names.len()),
+    }
+}
+
+impl State {
+    fn badge(&self) -> Badge {
+        if self.failed {
+            Badge::Trouble
+        } else if !self.watched_by.is_empty() || !self.browsed_by.is_empty() {
+            Badge::InUse
+        } else if self.paused {
+            Badge::Paused
+        } else {
+            Badge::None
         }
     }
 
-    fn words(self) -> &'static str {
-        match self {
-            Badge::None => "Otherdesk",
-            Badge::Trouble => "Otherdesk couldn't start",
+    /// Who is using this computer, a line each.
+    fn in_use(&self) -> Vec<String> {
+        let verb =
+            |names: &[String], one: &str, many: &str| if names.len() == 1 { one.to_owned() } else { many.to_owned() };
+        let mut lines = Vec::new();
+        if !self.watched_by.is_empty() {
+            lines.push(format!("{} {} this screen", who(&self.watched_by), verb(&self.watched_by, "sees", "see")));
         }
+        if !self.browsed_by.is_empty() {
+            let verb = verb(&self.browsed_by, "has", "have");
+            lines.push(format!("{} {verb} this computer's files open", who(&self.browsed_by)));
+        }
+        lines
+    }
+
+    fn tooltip(&self) -> String {
+        if self.failed {
+            return "Otherdesk couldn't start".into();
+        }
+        let mut lines =
+            vec![if self.paused { "Otherdesk, screen and file sharing paused" } else { "Otherdesk" }.to_owned()];
+        lines.extend(self.in_use());
+        lines.join("\n")
+    }
+
+    fn menu(&self) -> Vec<TrayItem> {
+        let mut menu: Vec<TrayItem> = self
+            .in_use()
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| TrayItem::action(format!("in-use-{i}"), line).enabled(false))
+            .collect();
+        if !menu.is_empty() {
+            menu.push(TrayItem::Separator);
+        }
+        menu.push(TrayItem::action("open", "Open Otherdesk"));
+        let share = if self.paused {
+            TrayItem::action("resume", "Resume screen and file sharing")
+        } else {
+            TrayItem::action("pause", "Pause screen and file sharing")
+        };
+        menu.push(share.enabled(self.running));
+        menu.extend([TrayItem::Separator, TrayItem::action("quit", "Quit")]);
+        menu
     }
 }
 
@@ -56,24 +136,31 @@ pub fn show(handle: AppHandle<Ui>) -> Result<(), TrayError> {
     if slot.is_some() {
         return Ok(());
     }
-    let spec = TraySpec::new("io.github.otherdesk", "Otherdesk", icon(Badge::None)?)
-        .tooltip(Badge::None.words())
-        .menu(vec![TrayItem::action("open", "Open Otherdesk"), TrayItem::Separator, TrayItem::action("quit", "Quit")]);
+    let state = State::default();
+    let spec = TraySpec::new("io.github.otherdesk", "Otherdesk", icon(state.badge())?)
+        .tooltip(state.tooltip())
+        .menu(state.menu());
     *slot = Some(Tray::new(spec, move |event| match event {
         TrayEvent::Activate { token: Some(token) } => handle.activate(token),
         TrayEvent::Activate { token: None } => handle.open(),
         TrayEvent::Menu(id) if id == "open" => handle.open(),
         TrayEvent::Menu(id) if id == "quit" => handle.quit(),
+        TrayEvent::Menu(id) if id == "pause" || id == "resume" => {
+            if let Some(engine) = crate::ENGINE.get() {
+                engine.pause(id == "pause");
+            }
+        }
         _ => {}
     })?);
     Ok(())
 }
 
-pub fn badge(badge: Badge) {
+pub fn update(state: &State) {
     let slot = slot();
     let Some(tray) = slot.as_ref() else { return };
-    tray.set_tooltip(badge.words());
-    if let Err(e) = icon(badge).and_then(|icon| tray.set_icon(icon)) {
+    tray.set_tooltip(state.tooltip());
+    tray.set_menu(state.menu());
+    if let Err(e) = icon(state.badge()).and_then(|icon| tray.set_icon(icon)) {
         log::note(&format!("can't change the tray icon: {e}"));
     }
 }
@@ -138,5 +225,44 @@ mod tests {
             assert_eq!(rgba[left..left + 4], plain[left..left + 4]);
         }
         assert!(icon(Badge::None).is_ok() && icon(Badge::Trouble).is_ok());
+    }
+
+    #[test]
+    fn the_tray_says_who_is_using_this_computer() {
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let mut state = State { running: true, ..State::default() };
+        assert_eq!((state.badge(), state.tooltip().as_str()), (Badge::None, "Otherdesk"));
+        state.paused = true;
+        assert_eq!(state.badge(), Badge::Paused);
+        assert!(state.tooltip().contains("paused"));
+        // Someone still looking matters more than the pause.
+        state.watched_by = names(&["LAPTOP"]);
+        state.browsed_by = names(&["LAPTOP", "STUDIO", "OFFICE"]);
+        assert_eq!(state.badge(), Badge::InUse);
+        assert!(state.tooltip().ends_with("LAPTOP sees this screen\n3 computers have this computer's files open"));
+        assert!(state.tooltip().encode_utf16().count() < 128, "Windows cuts it there");
+        state.watched_by = names(&["LAPTOP", "STUDIO"]);
+        assert_eq!(state.in_use()[0], "LAPTOP and STUDIO see this screen");
+        state.failed = true;
+        assert_eq!(state.badge(), Badge::Trouble);
+    }
+
+    #[test]
+    fn pausing_is_offered_only_while_there_is_something_to_pause() {
+        let labels = |s: &State| {
+            s.menu()
+                .iter()
+                .filter_map(|i| match i {
+                    TrayItem::Action { label, enabled, .. } => Some((label.clone(), *enabled)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let pause = "Pause screen and file sharing".to_owned();
+        assert!(labels(&State::default()).contains(&(pause.clone(), false)));
+        let mut state = State { running: true, ..State::default() };
+        assert!(labels(&state).contains(&(pause, true)));
+        state.paused = true;
+        assert!(labels(&state).contains(&("Resume screen and file sharing".to_owned(), true)));
     }
 }
