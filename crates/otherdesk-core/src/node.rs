@@ -2777,9 +2777,12 @@ pub(crate) mod tests {
         wait_for("the code", || code_of(&a, b.id).is_some());
         wait_for("it to be asked about", || *lock(&asked) == [b.id]);
 
-        // It isn't drawn again: that ends the connection.
+        // It isn't drawn again: that ends the connection, long before a
+        // quiet one would.
+        let start = Instant::now();
         write_message(&mut ch.writer, &Message::PairNonce([2; 32])).unwrap();
         last_said(&mut ch);
+        assert!(start.elapsed() < IDLE_TIMEOUT / 2, "{:?}", start.elapsed());
         wait_for("it to end", || status_of(&a, b.id).is_none());
     }
 
