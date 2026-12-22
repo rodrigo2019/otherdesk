@@ -1,7 +1,8 @@
 //! Copied files and folders: listing what was copied here, and making the
 //! list another computer sent safe to paste.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -59,7 +60,7 @@ fn add(path: &Path, rel: String, out: &mut Listing) -> Result<(), String> {
         out.entries.push(FileEntry { path: rel.clone(), dir: true, size: 0, modified });
         out.paths.push(path.to_owned());
         let Ok(children) = fs::read_dir(path) else { return Ok(()) };
-        let mut children: Vec<_> = children.flatten().collect();
+        let mut children = whole(children)?;
         children.sort_by_key(|c| c.file_name());
         for child in children {
             let is_dir_link =
@@ -76,6 +77,12 @@ fn add(path: &Path, rel: String, out: &mut Listing) -> Result<(), String> {
     Ok(())
 }
 
+/// Everything `found` in a folder, or an error: a part would be pasted as if
+/// it were the whole.
+fn whole<T>(found: impl Iterator<Item = io::Result<T>>) -> Result<Vec<T>, String> {
+    found.collect::<io::Result<_>>().map_err(|e| format!("a folder in it could only be read in part: {e}"))
+}
+
 /// A file offered to other computers, as it was when it was copied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Offered {
@@ -86,12 +93,46 @@ pub(crate) struct Offered {
 }
 
 impl Offered {
-    /// Where the file is, if it is still what was offered. The other
-    /// computer was told its size, and would paste only that much of it.
-    pub fn unchanged(self) -> Option<PathBuf> {
-        let meta = fs::metadata(&self.path).ok()?;
-        let same = !self.dir && !meta.is_dir() && meta.len() == self.size && modified(&meta) == self.modified;
-        same.then_some(self.path)
+    /// Opens the file, if it is still what was offered. The other computer
+    /// was told its size, and would paste only that much of it.
+    pub fn open(&self) -> Result<File, String> {
+        let file = File::open(&self.path).map_err(|e| e.to_string())?;
+        if !self.is_still(&file).map_err(|e| e.to_string())? {
+            return Err("it may have changed since it was copied: copy it again".into());
+        }
+        Ok(file)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn is_still(&self, file: &File) -> io::Result<bool> {
+        let meta = file.metadata()?;
+        Ok(!self.dir && !meta.is_dir() && meta.len() == self.size && modified(&meta) == self.modified)
+    }
+}
+
+/// Sends what is in `file` from `offset` on to `to`, up to the size it has
+/// as `offered`. Not the last of it when the file changed meanwhile: what
+/// was sent may then be part of one and part of the other, and only sending
+/// less than promised tells the other computer.
+pub(crate) fn send(file: &mut File, offered: &Offered, offset: u64, to: &mut impl Write) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut file = file.take(offered.size.saturating_sub(offset));
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                if file.limit() == 0 && !offered.is_still(file.get_ref())? {
+                    return Err(io::Error::other("the file changed while it was sent"));
+                }
+                to.write_all(&buf[..n])?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -161,6 +202,55 @@ mod tests {
         );
         assert_eq!(l.bytes(), 8);
         assert_eq!(l.paths.len(), l.entries.len());
+    }
+
+    #[test]
+    fn a_folder_that_stops_half_way_is_not_offered() {
+        assert_eq!(whole([Ok(1), Ok(2)].into_iter()), Ok(vec![1, 2]));
+        assert!(whole([Ok(1), Err(io::Error::other("the disk went away"))].into_iter()).is_err());
+    }
+
+    /// Someone who changes the file, once, while it is being sent.
+    struct Meanwhile<'a>(Option<&'a dyn Fn()>, Vec<u8>);
+
+    impl Write for Meanwhile<'_> {
+        fn write(&mut self, sent: &[u8]) -> io::Result<usize> {
+            self.1.extend(sent);
+            if let Some(change) = self.0.take() {
+                change();
+            }
+            Ok(sent.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_file_changed_while_it_is_sent_does_not_arrive_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        fs::write(&path, vec![1u8; 3 << 20]).unwrap();
+        let offered = || list(std::slice::from_ref(&path)).unwrap().offer().1.remove(0);
+        let sent = |offered: &Offered, change: Option<&dyn Fn()>, offset| {
+            let mut to = Meanwhile(change, Vec::new());
+            let _ = send(&mut File::open(&path).unwrap(), offered, offset, &mut to);
+            to.1.len()
+        };
+        let as_it_was = offered();
+        assert_eq!(sent(&as_it_was, None, 0), 3 << 20);
+        assert_eq!(sent(&as_it_was, None, 10), (3 << 20) - 10, "the rest of it");
+        assert_eq!(sent(&as_it_was, None, 3 << 20), 0);
+
+        // The same size, but not what it was.
+        std::thread::sleep(Duration::from_millis(20));
+        let rewrite = || fs::write(&path, vec![2u8; 3 << 20]).unwrap();
+        assert!(sent(&as_it_was, Some(&rewrite), 0) < 3 << 20, "part of one and part of the other");
+        let as_it_is = offered();
+        assert_eq!(sent(&as_it_is, None, 0), 3 << 20);
+        let grow = || fs::write(&path, vec![2u8; 4 << 20]).unwrap();
+        assert!(sent(&as_it_is, Some(&grow), 0) < 3 << 20);
     }
 
     #[test]
