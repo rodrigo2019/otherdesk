@@ -66,6 +66,8 @@ pub enum Error {
     Platform(#[from] otherdesk_platform::PlatformError),
     #[error("handshake failed: {0}")]
     Handshake(&'static str),
+    #[error("that computer had too many pairing attempts: try again in {0} s, or start pairing on it")]
+    PairLater(u32),
     #[error("a different computer answered")]
     DifferentComputer,
     #[error("cancelled")]

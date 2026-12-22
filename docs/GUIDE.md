@@ -84,14 +84,29 @@ Pairing compares a 6-digit code. Before either screen shows it, the two
 computers exchange random numbers, new ones each time: the computer that was
 connected to first commits to its number (it sends a hash of it), then the other
 one sends its own, and only then is the first number revealed and checked. The
-code is drawn from the handshake and both numbers. A machine in the middle would
-have a different handshake with each computer, and can't try out codes until two
-match, as every number is settled before the others are known: it is left with
-one chance in a million each time you compare. If anything doesn't check out,
-the connection ends and no code is shown. This is the exchange Bluetooth uses for
-the same purpose (*Numeric Comparison*, in the
+code is drawn from the handshake and both numbers. If anything doesn't check
+out, the connection ends and no code is shown. This is the exchange Bluetooth
+uses for the same purpose (*Numeric Comparison*, in the
 [Bluetooth Core Specification](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host/security-manager-specification.html),
 Vol 3, Part H, 2.3.5.6.2).
+
+A machine in the middle would have a different handshake with each computer, and
+can't choose a code: every number is settled before the others are known. It can
+only begin again and hope for two that match, which has one chance in a million
+for each new code and each one waiting on the other computer. So those are kept
+few:
+
+- Computers that aren't paired can begin 11 times in the first 9 minutes or so,
+  then once every 5 minutes, all of them together. It starts over once you
+  confirm a pairing, or after an hour without attempts.
+- At most 4 of them wait with a code at a time.
+
+Even two codes that match do nothing until someone confirms them on both
+computers. If you didn't ask to pair, don't confirm.
+
+When others keep trying, a computer you pair from may be told to try again
+later. Starting the pairing on the other one, or on both, works right away. And
+computers already paired are never held up.
 
 Paired IDs are kept in `paired.json`; anything else that connects has to be
 paired before it can do anything. Computers paired by an older Otherdesk stay

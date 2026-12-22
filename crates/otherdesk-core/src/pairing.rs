@@ -18,12 +18,34 @@
 //! 5. Both draw the code from the handshake hash and both nonces.
 //!
 //! The dialed side's nonce is settled before it sees the other one, and the
-//! dialing side sends its own before it sees the dialed side's. So whoever is
-//! in the middle has one guess in a million, once per attempt that people
-//! compare. There is no code until all of it is done: [`agree`] is the only
-//! way to get one, and anything out of place ends the connection.
+//! dialing side sends its own before it sees the dialed side's. There is no
+//! code until all of it is done: [`agree`] is the only way to get one, and
+//! anything out of place ends the connection.
+//!
+//! What that gives: whoever is in the middle can't choose a code, only draw
+//! another by beginning another exchange. Each one drawn on one computer has
+//! one chance in a million of being the same as a given code waiting on the
+//! other. It isn't one in a million for all time, then, but for every pair of
+//! codes waiting at once, and two things keep those few:
+//!
+//! - [`Pace`] makes computers that aren't paired wait longer and longer to
+//!   begin another exchange here: 11 in the first 9 minutes or so, then one
+//!   every 5 minutes. It counts all of them together, whatever key or address
+//!   they come from, as both cost nothing to change.
+//! - Only 4 of them at a time may wait here with a code (`MOST_ASKING` in
+//!   `node.rs`).
+//!
+//! What the person here starts isn't made to wait, nor counted in those 4,
+//! whichever of the two computers connects in the end: each time they ask to pair
+//! with a computer is one exchange with it. So pairing can be slowed down
+//! from outside, but starting it here always works, unless the computer asked
+//! is being kept busy as well; asking on both then works.
+//!
+//! And a code that matches does nothing by itself: a person at each computer
+//! still has to confirm it.
 
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use otherdesk_proto::{MAX_STRANGER_FRAME_BYTES, Message, read_message_within, write_message};
 use sha2::{Digest, Sha256};
@@ -46,6 +68,54 @@ pub struct PairingCode(pub u32);
 impl fmt::Display for PairingCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:03} {:03}", self.0 / 1000, self.0 % 1000)
+    }
+}
+
+/// Exchanges that may begin with nothing to wait for: people do mistype,
+/// cancel and try again.
+const FREE: u32 = 3;
+/// The wait after those, doubled by each one more.
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+/// The longest wait: a person who comes to pair when others kept trying has
+/// to be able to wait for it.
+const LONGEST_WAIT: Duration = Duration::from_secs(300);
+/// With none begun for so long, those before don't count any more.
+const FORGOTTEN_AFTER: Duration = Duration::from_secs(3600);
+
+/// How often other computers may begin an exchange with this one, all of them
+/// together. The Bluetooth specification asks for the same (2.3.6, "Repeated
+/// attempts"), but for each device: here it would be reset by a new key.
+#[derive(Default)]
+pub(crate) struct Pace {
+    /// Begun since a pairing was last confirmed on both sides. Counted from
+    /// the beginning, as one still waiting has shown its code already.
+    begun: u32,
+    last: Option<Instant>,
+}
+
+impl Pace {
+    /// Whether one may begin now; how long it has to wait if not.
+    pub fn check(&self, now: Instant) -> std::result::Result<(), Duration> {
+        let Some(last) = self.last.filter(|_| self.begun >= FREE) else { return Ok(()) };
+        let doubled = 2u32.saturating_pow(self.begun - FREE);
+        let wait = FIRST_WAIT.saturating_mul(doubled).min(LONGEST_WAIT);
+        match wait.saturating_sub(now.saturating_duration_since(last)) {
+            Duration::ZERO => Ok(()),
+            left => Err(left),
+        }
+    }
+
+    pub fn begin(&mut self, now: Instant) {
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) >= FORGOTTEN_AFTER) {
+            self.begun = 0;
+        }
+        self.begun = self.begun.saturating_add(1);
+        self.last = Some(now);
+    }
+
+    /// People confirmed one: the ones before were theirs.
+    pub fn confirmed(&mut self) {
+        *self = Pace::default();
     }
 }
 
@@ -74,11 +144,17 @@ fn nonce() -> Result<Nonce> {
 /// Runs the exchange on a connection where both sides said hello and nothing
 /// else, as the side that `dialed` or the one that was. The code comes out
 /// only once everything checked out; after an error the connection is of no
-/// more use.
-pub(crate) fn agree(ch: &mut Channel, dialed: bool) -> Result<PairingCode> {
+/// more use. `begins` is called on the side that dialed when the other one
+/// takes part, before this one's nonce is said.
+pub(crate) fn agree(ch: &mut Channel, dialed: bool, begins: impl FnOnce()) -> Result<PairingCode> {
     let ours = nonce()?;
     if dialed {
-        let Message::PairCommit(committed) = next(ch)? else { return Err(Error::Protocol) };
+        let committed = match next(ch)? {
+            Message::PairCommit(committed) => committed,
+            Message::PairLater { seconds } => return Err(Error::PairLater(seconds)),
+            _ => return Err(Error::Protocol),
+        };
+        begins();
         write_message(&mut ch.writer, &Message::PairNonce(ours))?;
         let Message::PairNonce(theirs) = next(ch)? else { return Err(Error::Protocol) };
         if commitment(&ch.handshake, &theirs) != committed {
@@ -119,7 +195,7 @@ mod tests {
     /// [`agree`] on a thread, hanging up when it is over.
     fn agreeing(mut ch: Channel, dialed: bool) -> JoinHandle<Result<PairingCode>> {
         std::thread::spawn(move || {
-            let agreed = agree(&mut ch, dialed);
+            let agreed = agree(&mut ch, dialed, || {});
             ch.writer.shutdown();
             agreed
         })
@@ -145,6 +221,49 @@ mod tests {
             })
             .collect();
         assert!(codes.iter().any(|c| *c != codes[0]), "{codes:?}");
+    }
+
+    #[test]
+    fn exchanges_no_one_confirms_get_rarer_and_never_stop() {
+        let start = Instant::now();
+        let mut pace = Pace::default();
+        // Someone who begins one whenever they may, for a day.
+        let (mut now, mut begun) = (start, Vec::new());
+        while now - start < Duration::from_secs(24 * 3600) {
+            match pace.check(now) {
+                Ok(()) => {
+                    pace.begin(now);
+                    begun.push(now - start);
+                }
+                Err(wait) => {
+                    assert!(!wait.is_zero() && wait <= LONGEST_WAIT, "{wait:?}");
+                    now += wait;
+                }
+            }
+        }
+        assert_eq!(begun[2], Duration::ZERO, "the first ones wait for nothing");
+        assert_eq!(begun.iter().filter(|at| **at < Duration::from_secs(9 * 60)).count(), 11);
+        assert_eq!(begun.len(), 11 + 286);
+        assert_eq!(pace.check(now + LONGEST_WAIT), Ok(()));
+
+        // Left alone for an hour, or once people confirmed one: as at first.
+        now += FORGOTTEN_AFTER;
+        pace.begin(now);
+        assert_eq!(pace.check(now), Ok(()));
+        pace.begin(now);
+        pace.begin(now);
+        assert!(pace.check(now).is_err());
+        pace.confirmed();
+        assert_eq!(pace.check(now), Ok(()));
+    }
+
+    #[test]
+    fn a_computer_that_says_later_ends_it_before_anything_is_said() {
+        let (here, mut there) = channels();
+        let dialing = agreeing(here, true);
+        say(&mut there, Message::PairLater { seconds: 7 });
+        assert!(matches!(dialing.join().unwrap(), Err(Error::PairLater(7))));
+        assert!(read_message(&mut there.reader).is_err());
     }
 
     /// The code depends on each thing it is drawn from, and so does the

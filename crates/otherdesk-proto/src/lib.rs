@@ -56,6 +56,11 @@ pub enum Message {
     /// once it has the `PairCommit`; then from the side that was dialed.
     /// Nothing else is said until then, and there is no code to confirm.
     PairNonce([u8; 32]),
+    /// In place of `PairCommit`: not now, as too many pairings with the
+    /// sender were begun and not confirmed. Worth trying again in `seconds`.
+    PairLater {
+        seconds: u32,
+    },
     /// The sender's user confirmed the pairing code.
     PairConfirm,
     /// The sender's user declined the pairing.
@@ -1183,6 +1188,7 @@ mod tests {
             Message::Updating(UpdateReply::Refused("no".into())),
             Message::PairCommit([255; 32]),
             Message::PairNonce(std::array::from_fn(|i| i as u8)),
+            Message::PairLater { seconds: 300 },
             Message::PairConfirm,
             Message::Ping,
             Message::Clipboard(ClipboardContent::Text("olÃ¡, outro desktop".into())),
