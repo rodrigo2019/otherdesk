@@ -2150,9 +2150,19 @@ impl Surface {
     pub fn new(width: i32, height: i32) -> windows::core::Result<Self> {
         // SAFETY: a memory DC of our own.
         let dc = unsafe { CreateCompatibleDC(None) };
-        let mut s = Self::with_dc(dc, width, height)?;
-        s.owns_dc = true;
-        Ok(s)
+        match Self::with_dc(dc, width, height) {
+            Ok(mut s) => {
+                s.owns_dc = true;
+                Ok(s)
+            }
+            Err(e) => {
+                // SAFETY: the DC made above.
+                unsafe {
+                    let _ = DeleteDC(dc);
+                }
+                Err(e)
+            }
+        }
     }
 
     fn with_dc(dc: HDC, width: i32, height: i32) -> windows::core::Result<Self> {
@@ -2255,6 +2265,16 @@ mod tests {
             Monitor { width: 2880, height: 1800, primary: true, place: Some((0, 0)) },
             Monitor { width: 1920, height: 1080, primary: false, place: Some((2880, 0)) },
         ]
+    }
+
+    #[test]
+    fn a_surface_that_cannot_be_made_leaves_nothing_behind() {
+        let before = crate::win32::capture::gdi_objects();
+        for _ in 0..500 {
+            assert!(Surface::new(0, 0).is_err());
+        }
+        // Other tests draw meanwhile.
+        assert!(crate::win32::capture::gdi_objects() < before + 250);
     }
 
     #[test]

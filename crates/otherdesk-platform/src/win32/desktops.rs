@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, WIN32_ERROR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, REG_VALUE_TYPE,
     RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW,
@@ -29,12 +29,72 @@ const KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Virt
 
 pub(crate) struct WindowsDesktops {
     key: HKEY,
-    changed: HANDLE,
+    watch: Watch,
 }
 
 // SAFETY: a registry key handle and an event handle may be used from any
 // thread; we only use them from one at a time (`&mut self`).
 unsafe impl Send for WindowsDesktops {}
+
+/// Notices changes under a registry key, which outlives it.
+struct Watch {
+    key: HKEY,
+    changed: HANDLE,
+    /// Windows was asked to signal the next change and hasn't yet. Each
+    /// time it is asked takes memory of the kernel's until a change comes,
+    /// so it is asked once per change, not once per wait.
+    armed: bool,
+}
+
+impl Watch {
+    fn new(key: HKEY) -> windows::core::Result<Self> {
+        // SAFETY: an unnamed auto-reset event.
+        let changed = unsafe { CreateEventW(None, false, false, None) }?;
+        Ok(Watch { key, changed, armed: false })
+    }
+
+    fn arm(&mut self) -> windows::core::Result<()> {
+        if !self.armed {
+            // SAFETY: asks Windows to signal our event on the next change
+            // under the key, once.
+            check(unsafe {
+                RegNotifyChangeKeyValue(
+                    self.key,
+                    true,
+                    REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME,
+                    Some(self.changed),
+                    true,
+                )
+            })?;
+            self.armed = true;
+        }
+        Ok(())
+    }
+
+    /// Waits for a change since the last wait: whether one came.
+    fn wait(&mut self, timeout: Duration) -> windows::core::Result<bool> {
+        self.arm()?;
+        let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: our own event.
+        let came = unsafe { WaitForSingleObject(self.changed, ms) } == WAIT_OBJECT_0;
+        if came {
+            self.armed = false;
+            // Before what changed is read, so nothing after is missed. If
+            // it fails, the next wait says so.
+            let _ = self.arm();
+        }
+        Ok(came)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // SAFETY: closes the event we made.
+        unsafe {
+            let _ = CloseHandle(self.changed);
+        }
+    }
+}
 
 impl WindowsDesktops {
     pub fn new() -> Result<Self> {
@@ -42,10 +102,14 @@ impl WindowsDesktops {
         // SAFETY: opens a key under HKCU into `key`.
         check(unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, KEY, Some(0), KEY_READ | KEY_NOTIFY, &mut key) })
             .map_err(|e| os_error("reading the virtual desktops", e))?;
-        // SAFETY: an unnamed auto-reset event.
-        let changed = unsafe { CreateEventW(None, false, false, None) }
-            .map_err(|e| os_error("watching the virtual desktops", e))?;
-        Ok(WindowsDesktops { key, changed })
+        match Watch::new(key) {
+            Ok(watch) => Ok(WindowsDesktops { key, watch }),
+            Err(e) => {
+                // SAFETY: closes the key opened above.
+                let _ = unsafe { RegCloseKey(key) };
+                Err(os_error("watching the virtual desktops", e))
+            }
+        }
     }
 
     fn binary(&self, value: PCWSTR) -> Option<Vec<u8>> {
@@ -103,10 +167,9 @@ impl WindowsDesktops {
 
 impl Drop for WindowsDesktops {
     fn drop(&mut self) {
-        // SAFETY: closes handles we opened and nothing else uses.
+        // SAFETY: closes the key we opened, which nothing uses any more.
         unsafe {
             let _ = RegCloseKey(self.key);
-            let _ = windows::Win32::Foundation::CloseHandle(self.changed);
         }
     }
 }
@@ -134,19 +197,7 @@ impl Desktops for WindowsDesktops {
     }
 
     fn wait_change(&mut self, timeout: Duration) -> Result<()> {
-        // SAFETY: asks Windows to signal our event on the next change under
-        // the key (one-shot), then waits for it.
-        unsafe {
-            check(RegNotifyChangeKeyValue(
-                self.key,
-                true,
-                REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME,
-                Some(self.changed),
-                true,
-            ))
-            .map_err(|e| os_error("watching the virtual desktops", e))?;
-            WaitForSingleObject(self.changed, u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX));
-        }
+        self.watch.wait(timeout).map_err(|e| os_error("watching the virtual desktops", e))?;
         Ok(())
     }
 
@@ -194,6 +245,56 @@ mod tests {
     fn guids_read_as_windows_writes_them() {
         let bytes = [0xD1, 0x68, 0xB6, 0xDD, 0xEB, 0x31, 0x8B, 0x44, 0xA3, 0x6A, 0xD6, 0x41, 0xDE, 0x4A, 0xF8, 0xD1];
         assert_eq!(guid(&bytes).0, "{DDB668D1-31EB-448B-A36A-D641DE4AF8D1}");
+    }
+
+    #[test]
+    fn the_registry_is_asked_once_per_change() {
+        use windows::Win32::System::Registry::{
+            KEY_ALL_ACCESS, REG_DWORD, REG_OPTION_VOLATILE, RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
+        };
+        let name = HSTRING::from(format!(r"Software\OtherdeskTest{}", std::process::id()));
+        let mut key = HKEY::default();
+        // SAFETY: a key of the test's own, gone with it.
+        unsafe {
+            check(RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &name,
+                None,
+                None,
+                REG_OPTION_VOLATILE,
+                KEY_ALL_ACCESS,
+                None,
+                &mut key,
+                None,
+            ))
+            .unwrap();
+        }
+        let set = |n: u32| {
+            // SAFETY: a value of that key.
+            check(unsafe { RegSetValueExW(key, w!("Value"), None, REG_DWORD, Some(&n.to_le_bytes())) }).unwrap();
+        };
+        let mut watch = Watch::new(key).unwrap();
+        let (short, long) = (Duration::from_millis(1), Duration::from_secs(5));
+        let mut came = Vec::new();
+        for _ in 0..5 {
+            came.push(watch.wait(short).unwrap());
+        }
+        // Still the first one asked for, which answers this.
+        set(1);
+        came.push(watch.wait(long).unwrap());
+        came.push(watch.wait(short).unwrap());
+        // Between two waits, it isn't missed.
+        set(2);
+        came.push(watch.wait(long).unwrap());
+        let armed = watch.armed;
+        drop(watch);
+        // SAFETY: closes and deletes the test's key.
+        unsafe {
+            let _ = RegCloseKey(key);
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, &name);
+        }
+        assert_eq!(came, [false, false, false, false, false, true, false, true]);
+        assert!(armed);
     }
 
     #[test]
