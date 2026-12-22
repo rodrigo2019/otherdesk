@@ -173,7 +173,7 @@ pub fn seen(home: &Path) -> Option<String> {
 pub fn remember(home: &Path) {
     let _ = std::fs::create_dir_all(home);
     if let Err(e) = std::fs::write(seen_file(home), VERSION) {
-        eprintln!("otherdesk: couldn't remember the version whose notes were shown: {e}");
+        crate::log::note(&format!("couldn't remember the version whose notes were shown: {e}"));
     }
 }
 

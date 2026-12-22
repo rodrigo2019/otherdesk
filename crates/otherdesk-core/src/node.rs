@@ -415,7 +415,7 @@ pub(crate) struct Inner {
     updater: Option<Updater>,
     pub(crate) stopped: AtomicBool,
     /// This is the screen host ([`Node::start_screen_host`]).
-    screen_host: bool,
+    pub(crate) screen_host: bool,
     /// Where the internet endpoint binds.
     internet_bind: Mutex<Bind>,
     /// Reaching paired computers over the internet, while turned on.
@@ -1049,7 +1049,7 @@ impl Inner {
 
     /// The screen host reads the paired computers and settings the
     /// person's Otherdesk keeps afresh at each connection.
-    fn reload(&self) {
+    pub(crate) fn reload(&self) {
         match PairedStore::load(&self.home) {
             Ok(paired) => self.state().paired = paired,
             Err(e) => eprintln!("otherdesk: can't read the paired computers: {e}"),

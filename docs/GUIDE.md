@@ -43,6 +43,25 @@ release page.
 
 The setup isn't signed yet, so Windows shows it as from an unknown publisher.
 
+### One Otherdesk at a time
+
+Closing the window leaves Otherdesk in the tray, and opening it again shows
+that window rather than starting a second copy. The app and `otherdesk run`
+can't use the same data folder at once either: whichever starts second says
+so. To run a second copy on purpose, give it a folder of its own with the
+`OTHERDESK_HOME` environment variable.
+
+### If something goes wrong
+
+When Otherdesk can't start, its window opens and says why, with **Try again**,
+also when it was starting with Windows in the tray. What it did and what
+failed is kept in `logs` in its data folder, two files of at most 1 MB:
+**Open logs** under *This computer* shows them. They never hold what you copy
+or type, pairing codes or keys. **Copy diagnostics** copies the version, the
+settings, how each computer is connected and the last log lines, to paste
+where you ask for help; names of the computers in the window, addresses, relay
+and ids are left out. Read it before you send it.
+
 ## How computers trust each other
 
 Each computer makes a key pair the first time it runs (in

@@ -4125,6 +4125,7 @@ dependencies = [
  "clap",
  "otherdesk-core",
  "otherdesk-update",
+ "tempfile",
  "winresource",
 ]
 
@@ -4137,6 +4138,7 @@ dependencies = [
  "png",
  "rune",
  "tempfile",
+ "windows",
  "winresource",
 ]
 
