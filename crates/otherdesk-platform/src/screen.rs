@@ -996,6 +996,9 @@ struct MemoryScreensState {
     /// Sound its speakers played, from other computers.
     heard: Vec<f32>,
     no_speakers: bool,
+    /// Captures of the screen open now, and whether there can be only one.
+    captures: usize,
+    one_capture: bool,
 }
 
 impl MemoryScreens {
@@ -1041,6 +1044,11 @@ impl MemoryScreens {
         self.lock().capturing > 0
     }
 
+    /// Lets the screen be captured only once at a time, as Windows does.
+    pub fn capture_once(&self) {
+        self.lock().one_capture = true;
+    }
+
     /// Plugs its speakers in, or pulls them out for the next to use them.
     pub fn plug_speakers(&self, there: bool) {
         self.lock().no_speakers = !there;
@@ -1058,6 +1066,11 @@ impl MemoryScreens {
 
 impl Screens for MemoryScreens {
     fn capture(&self, _monitor: Option<usize>) -> Result<Box<dyn Capture>> {
+        let mut st = self.lock();
+        if st.one_capture && st.captures > 0 {
+            return Err(PlatformError::Os("the screen is captured already".into()));
+        }
+        st.captures += 1;
         Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None, holds_mode: false }))
     }
 
@@ -1174,8 +1187,10 @@ struct MemoryCapture {
 
 impl Drop for MemoryCapture {
     fn drop(&mut self) {
+        let mut st = self.screens.lock();
+        st.captures -= 1;
         if self.holds_mode {
-            self.screens.lock().mode_held = false;
+            st.mode_held = false;
         }
     }
 }

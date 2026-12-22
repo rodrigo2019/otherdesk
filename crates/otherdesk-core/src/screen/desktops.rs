@@ -75,6 +75,7 @@ impl View {
 /// desktop shows.
 pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>) {
     let mut views: HashMap<DesktopId, View> = HashMap::new();
+    let mut no_window: HashMap<DesktopId, Told> = HashMap::new();
     loop {
         let Some(node) = inner.upgrade() else { break };
         if node.stopped.load(Ordering::SeqCst) {
@@ -117,40 +118,41 @@ pub(crate) fn desktops_loop(inner: Weak<Inner>, mut desktops: Box<dyn Desktops>)
             }
             keep
         });
+        no_window.retain(|desktop, _| ties.contains_key(desktop));
         for (desktop, computer) in &ties {
             if views.contains_key(desktop) || !list.iter().any(|d| d.id == *desktop) {
                 continue;
             }
             let name = computer_name(&node, *computer);
-            match screens.viewer(&format!("{name} – Otherdesk"), Some(desktop)) {
-                Ok(viewer) => {
-                    // Kept for the next time, and for every computer's
-                    // screen.
-                    let home = Arc::downgrade(&node);
-                    viewer.set_pin_signal(Some(Arc::new(move |on| {
-                        if let Some(inner) = home.upgrade() {
-                            inner.set_stream_overlay(on);
-                        }
-                    })));
-                    views.insert(
-                        desktop.clone(),
-                        View {
-                            computer: *computer,
-                            viewer,
-                            stream: None,
-                            turns: Arc::default(),
-                            ending: None,
-                            left_at: None,
-                            retry_at: None,
-                            incompatible: None,
-                            told: String::new(),
-                            pinned: None,
-                            waking: None,
-                        },
-                    );
+            let opened = screens.viewer(&format!("{name} – Otherdesk"), Some(desktop));
+            let told = no_window.entry(desktop.clone()).or_default();
+            told.say(&format!("open a window for {name}'s screen"), opened.as_ref().err());
+            // Tried again the next time around.
+            let Ok(viewer) = opened else { continue };
+            // Kept for the next time, and for every computer's
+            // screen.
+            let home = Arc::downgrade(&node);
+            viewer.set_pin_signal(Some(Arc::new(move |on| {
+                if let Some(inner) = home.upgrade() {
+                    inner.set_stream_overlay(on);
                 }
-                Err(e) => eprintln!("otherdesk: can't open a window for {name}'s screen: {e}"),
-            }
+            })));
+            views.insert(
+                desktop.clone(),
+                View {
+                    computer: *computer,
+                    viewer,
+                    stream: None,
+                    turns: Arc::default(),
+                    ending: None,
+                    left_at: None,
+                    retry_at: None,
+                    incompatible: None,
+                    told: String::new(),
+                    pinned: None,
+                    waking: None,
+                },
+            );
         }
 
         let now = Instant::now();

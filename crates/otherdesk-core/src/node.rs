@@ -1050,14 +1050,14 @@ impl Inner {
     /// The screen host reads the paired computers and settings the
     /// person's Otherdesk keeps afresh at each connection.
     pub(crate) fn reload(&self) {
-        match PairedStore::load(&self.home) {
-            Ok(paired) => self.state().paired = paired,
-            Err(e) => eprintln!("otherdesk: can't read the paired computers: {e}"),
-        }
-        match Settings::load(&self.home) {
-            Ok(settings) => *lock(&self.settings) = settings,
-            Err(e) => eprintln!("otherdesk: can't read the settings: {e}"),
-        }
+        use crate::screen::Told;
+        // A live stream asks four times a second.
+        static TOLD: Mutex<[Told; 2]> = Mutex::new([Told::new(), Told::new()]);
+        let paired = PairedStore::load(&self.home).map(|paired| self.state().paired = paired);
+        let settings = Settings::load(&self.home).map(|settings| *lock(&self.settings) = settings);
+        let [of_paired, of_settings] = &mut *lock(&TOLD);
+        of_paired.say("read the paired computers", paired.err());
+        of_settings.say("read the settings", settings.err());
     }
 
     pub(crate) fn internet(&self) -> Option<Arc<Internet>> {
