@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a change makes old and new builds unable to talk.
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 
 /// TCP port a peer listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 47_480;
@@ -47,6 +47,19 @@ pub enum Message {
         /// leave it out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<String>,
+    },
+    /// After `Hello`, when the two aren't both paired already, from the side
+    /// that was dialed: a hash that settles which `PairNonce` it will send,
+    /// before it sees the other's. The pairing code comes out of both.
+    PairCommit([u8; 32]),
+    /// A random number for the pairing code: first from the side that dialed,
+    /// once it has the `PairCommit`; then from the side that was dialed.
+    /// Nothing else is said until then, and there is no code to confirm.
+    PairNonce([u8; 32]),
+    /// In place of `PairCommit`: not now, as too many pairings with the
+    /// sender were begun and not confirmed. Worth trying again in `seconds`.
+    PairLater {
+        seconds: u32,
     },
     /// The sender's user confirmed the pairing code.
     PairConfirm,
@@ -1131,6 +1144,27 @@ pub fn read_message_within<R: Read + ?Sized>(r: &mut R, most: impl FnOnce() -> u
 mod tests {
     use super::*;
 
+    /// What computers on any two versions say to each other: this text never
+    /// changes.
+    #[test]
+    fn older_and_newer_versions_understand_hello_and_update() {
+        let same = |msg: Message, json: &str| {
+            assert_eq!(serde_json::to_string(&msg).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Message>(json).unwrap(), msg);
+        };
+        let hello = |app| Message::Hello { version: 16, name: "desk-a".into(), trusted: true, port: 47_480, app };
+        same(hello(None), r#"{"Hello":{"version":16,"name":"desk-a","trusted":true,"port":47480}}"#);
+        same(
+            hello(Some("0.6.2".into())),
+            r#"{"Hello":{"version":16,"name":"desk-a","trusted":true,"port":47480,"app":"0.6.2"}}"#,
+        );
+        same(Message::Update, r#""Update""#);
+        same(
+            Message::Updating(UpdateReply::Started { from: "0.6.2".into(), to: "0.7.0".into() }),
+            r#"{"Updating":{"Started":{"from":"0.6.2","to":"0.7.0"}}}"#,
+        );
+    }
+
     #[test]
     fn messages_survive_a_round_trip() {
         let messages = [
@@ -1152,6 +1186,9 @@ mod tests {
             Message::Updating(UpdateReply::Started { from: "0.1.0".into(), to: "0.2.0".into() }),
             Message::Updating(UpdateReply::UpToDate { version: "0.2.0".into() }),
             Message::Updating(UpdateReply::Refused("no".into())),
+            Message::PairCommit([255; 32]),
+            Message::PairNonce(std::array::from_fn(|i| i as u8)),
+            Message::PairLater { seconds: 300 },
             Message::PairConfirm,
             Message::Ping,
             Message::Clipboard(ClipboardContent::Text("olÃ¡, outro desktop".into())),

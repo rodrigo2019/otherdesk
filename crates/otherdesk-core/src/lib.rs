@@ -14,6 +14,7 @@ pub mod identity;
 mod internet;
 pub mod node;
 mod outbox;
+mod pairing;
 mod problem;
 mod quality;
 mod screen;
@@ -43,7 +44,7 @@ pub use quality::{Latency, Quality, Streaming, megabits, millis};
 
 /// This build's Otherdesk version, which it tells the computers it meets.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub use secure::PairingCode;
+pub use pairing::PairingCode;
 pub use settings::{Settings, StreamSettings};
 pub use wake::{Woken, format_mac, wake_paired};
 
@@ -65,6 +66,8 @@ pub enum Error {
     Platform(#[from] otherdesk_platform::PlatformError),
     #[error("handshake failed: {0}")]
     Handshake(&'static str),
+    #[error("that computer had too many pairing attempts: try again in {0} s, or start pairing on it")]
+    PairLater(u32),
     #[error("a different computer answered")]
     DifferentComputer,
     #[error("cancelled")]

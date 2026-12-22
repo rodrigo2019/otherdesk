@@ -6,12 +6,10 @@
 //! know the other's key beforehand; whether to trust it is decided afterwards,
 //! by pairing or by finding it among the paired computers.
 //!
-//! Pairing uses the handshake hash. Both ends of one handshake compute the same
-//! hash, while a machine in the middle would run two handshakes with two
-//! different hashes, so a 6-digit code drawn from it matches on both screens
-//! only when the two computers talk to each other directly.
+//! Both ends of one handshake compute the same hash of it, while a machine in
+//! the middle would run two handshakes with two different hashes. Pairing
+//! ([`crate::pairing`]) starts from there.
 
-use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -26,28 +24,13 @@ const PROLOGUE: &[u8] = b"otherdesk/1";
 const MAX_NOISE_MESSAGE: usize = 65_535;
 const MAX_PLAINTEXT: usize = MAX_NOISE_MESSAGE - 16;
 
-/// The 6-digit code both screens show while pairing, e.g. `482 913`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PairingCode(pub u32);
-
-impl PairingCode {
-    fn from_handshake_hash(hash: &[u8]) -> Self {
-        let n = u32::from_be_bytes(hash[..4].try_into().expect("hash is at least 4 bytes"));
-        PairingCode(n % 1_000_000)
-    }
-}
-
-impl fmt::Display for PairingCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:03} {:03}", self.0 / 1000, self.0 % 1000)
-    }
-}
-
 /// A connection after the handshake, split so one thread can read while
 /// others write.
 pub struct Channel {
     pub remote: DeviceId,
-    pub code: PairingCode,
+    /// The handshake's hash: the same on both ends, and on no other
+    /// connection.
+    pub(crate) handshake: [u8; 32],
     pub reader: SecureReader,
     pub writer: SecureWriter,
 }
@@ -90,7 +73,7 @@ fn handshake(mut tcp: TcpStream, me: &Identity, initiator: bool, deadline: Optio
     if remote == me.id {
         return Err(Error::Handshake("connected to itself"));
     }
-    let code = PairingCode::from_handshake_hash(hs.get_handshake_hash());
+    let hash = hs.get_handshake_hash().try_into().map_err(|_| Error::Handshake("a hash of another length"))?;
     let noise = Arc::new(hs.into_stateless_transport_mode()?);
     let reader = SecureReader {
         tcp: tcp.try_clone()?,
@@ -102,7 +85,7 @@ fn handshake(mut tcp: TcpStream, me: &Identity, initiator: bool, deadline: Optio
         deadline,
     };
     let writer = SecureWriter { tcp, noise, nonce: 0, buf: Vec::with_capacity(MAX_PLAINTEXT) };
-    Ok(Channel { remote, code, reader, writer })
+    Ok(Channel { remote, handshake: hash, reader, writer })
 }
 
 fn write_chunk(tcp: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
@@ -245,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn both_sides_learn_each_other_and_agree_on_the_code() {
+    fn both_sides_learn_each_other_and_agree_on_the_hash() {
         let (_da, a) = identity("a");
         let (_db, b) = identity("b");
         let (a_id, b_id) = (a.id, b.id);
@@ -256,17 +239,17 @@ mod tests {
             let mut ch = accept(tcp, &b).unwrap();
             let got = read_message(&mut ch.reader).unwrap();
             write_message(&mut ch.writer, &got).unwrap();
-            (ch.remote, ch.code)
+            (ch.remote, ch.handshake)
         });
         let mut ch = connect(TcpStream::connect(addr).unwrap(), &a).unwrap();
         // Larger than one Noise message, so it is split and reassembled.
         let big = Message::Clipboard(ClipboardContent::Text("x".repeat(300_000)));
         write_message(&mut ch.writer, &big).unwrap();
         assert_eq!(read_message(&mut ch.reader).unwrap(), big);
-        let (server_saw, server_code) = server.join().unwrap();
+        let (server_saw, server_hash) = server.join().unwrap();
         assert_eq!(ch.remote, b_id);
         assert_eq!(server_saw, a_id);
-        assert_eq!(ch.code, server_code);
+        assert_eq!(ch.handshake, server_hash);
     }
 
     #[test]
@@ -290,11 +273,5 @@ mod tests {
         assert!(read_whole(&mut reading, &mut buf, Some(deadline)).is_err());
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
         assert!(set_up(tcp, &a, false, Instant::now()).is_err());
-    }
-
-    #[test]
-    fn pairing_codes_are_six_digits() {
-        assert_eq!(PairingCode(4_213).to_string(), "004 213");
-        assert_eq!(PairingCode::from_handshake_hash(&[0xff; 32]).0, u32::MAX % 1_000_000);
     }
 }
