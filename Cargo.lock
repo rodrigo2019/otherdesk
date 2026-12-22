@@ -4134,6 +4134,7 @@ name = "otherdesk-app"
 version = "0.6.2"
 dependencies = [
  "otherdesk-core",
+ "otherdesk-proto",
  "otherdesk-update",
  "png",
  "rune",

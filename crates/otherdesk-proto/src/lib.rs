@@ -25,6 +25,10 @@ pub const SCREEN_PORT: u16 = 47_481;
 /// bound. Big enough for a full-screen screenshot on the clipboard.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+/// Largest frame accepted from a computer before it is known to be paired:
+/// what is said until then is short.
+pub const MAX_STRANGER_FRAME_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Message {
     /// First message each side sends once the channel is encrypted.
@@ -576,10 +580,17 @@ fn write_json<W: Write + ?Sized, T: Serialize>(w: &mut W, value: &T) -> Result<(
 }
 
 fn read_json<R: Read + ?Sized, T: serde::de::DeserializeOwned>(r: &mut R) -> Result<T, ProtoError> {
+    read_json_within(r, || MAX_FRAME_BYTES)
+}
+
+fn read_json_within<R: Read + ?Sized, T: serde::de::DeserializeOwned>(
+    r: &mut R,
+    most: impl FnOnce() -> usize,
+) -> Result<T, ProtoError> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME_BYTES {
+    if len > most() {
         return Err(ProtoError::TooLarge(len));
     }
     let mut body = vec![0u8; len];
@@ -1070,7 +1081,7 @@ pub enum ProtoError {
     Io(#[from] std::io::Error),
     #[error("malformed message: {0}")]
     Malformed(#[from] serde_json::Error),
-    #[error("frame of {0} bytes is over the 64 MiB limit")]
+    #[error("a message of {0} bytes is over the limit")]
     TooLarge(usize),
 }
 
@@ -1108,6 +1119,12 @@ pub fn write_frame<W: Write + ?Sized>(w: &mut W, frame: &[u8]) -> Result<(), Pro
 
 pub fn read_message<R: Read + ?Sized>(r: &mut R) -> Result<Message, ProtoError> {
     read_json(r)
+}
+
+/// [`read_message`], of at most `most()` bytes: asked once a message starts
+/// to arrive, however long that took, and before making room for it.
+pub fn read_message_within<R: Read + ?Sized>(r: &mut R, most: impl FnOnce() -> usize) -> Result<Message, ProtoError> {
+    read_json_within(r, most)
 }
 
 #[cfg(test)]
@@ -1486,5 +1503,11 @@ mod tests {
         let wire = u32::MAX.to_be_bytes();
         let err = read_message(&mut wire.as_slice()).unwrap_err();
         assert!(matches!(err, ProtoError::TooLarge(_)));
+        // And ones over what the caller takes, with none of it read.
+        let wire = encode_frame(&Message::PairConfirm).unwrap();
+        let mut rest = wire.as_slice();
+        let err = read_message_within(&mut rest, || 4).unwrap_err();
+        assert!(matches!(err, ProtoError::TooLarge(n) if n == wire.len() - 4 && rest.len() == n));
+        assert_eq!(read_message_within(&mut wire.as_slice(), || 100).unwrap(), Message::PairConfirm);
     }
 }
