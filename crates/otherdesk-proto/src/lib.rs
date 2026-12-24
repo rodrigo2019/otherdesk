@@ -291,7 +291,7 @@ pub struct StreamTuning {
     pub preferred: Option<VideoCodec>,
     pub refresh_hz: Option<u32>,
     /// Show the computer on a virtual display of the watcher's size and
-    /// `refresh_hz`, its own monitors off meanwhile. A computer that can't,
+    /// `refresh_hz`, its main monitor meanwhile. A computer that can't,
     /// or an older one, goes by `match_screen`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub virtual_display: bool,

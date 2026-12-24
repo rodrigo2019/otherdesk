@@ -6,11 +6,12 @@
 //! plugging its monitor in and out: the monitor is there for as long as the
 //! driver's device is enabled, and the driver reads its display modes from
 //! a file each time that happens. So turning the display on is writing the
-//! mode, enabling the device and showing Windows on that monitor alone;
-//! turning it off is the same backwards. The driver's own pipe, which any
-//! program may write to, isn't used.
+//! mode, enabling the device and making that monitor the main one, with the
+//! computer's own, which stay on, beside it; turning it off is the same
+//! backwards. The driver's own pipe, which any program may write to, isn't
+//! used.
 //!
-//! The arrangement with only the virtual display is never saved: once its
+//! The arrangement with the virtual display is never saved: once its
 //! device is disabled, Windows goes back to the monitors in Settings, also
 //! when it was another program that disabled it because this one crashed
 //! ([`guard`]).
@@ -20,6 +21,7 @@
 #![allow(unsafe_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -45,11 +47,14 @@ use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID,
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::core::{HRESULT, PCWSTR, w};
 
 use super::service::protected_log_dir;
-use super::session::{Owned, is_elevated};
+use super::session::{Owned, is_elevated, is_system};
+use crate::screen::HeldDisplay;
 use crate::{PlatformError, Result};
 
 const HARDWARE_ID: &str = r"Root\MttVDD";
@@ -130,6 +135,13 @@ pub enum State {
 pub struct Shown {
     pub mode: Mode,
     pub is_virtual: bool,
+    /// The one with the taskbar, where new windows open.
+    pub is_main: bool,
+}
+
+/// Whether the virtual display is on in `mode`, as the main monitor.
+fn shows(now: &[Shown], mode: Mode) -> bool {
+    now.contains(&Shown { mode, is_virtual: true, is_main: true })
 }
 
 /// What the driver reads each time its device is enabled.
@@ -411,6 +423,30 @@ impl Arrangement {
         Arrangement { paths: vec![path], modes: vec![source] }
     }
 
+    /// These monitors, as they are among themselves, and the one at `path`,
+    /// in `mode`, as the main one: at the corner everything counts from,
+    /// with the others to its right.
+    fn beside(mut self, path: DISPLAYCONFIG_PATH_INFO, mode: Mode) -> Self {
+        let mut new = Self::only(path, mode);
+        let place = |m: &mut DISPLAYCONFIG_MODE_INFO| {
+            // SAFETY: plain numbers either way; the kind says whether they are a place.
+            (m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE).then_some(unsafe { m.Anonymous.sourceMode.position })
+        };
+        // The leftmost touches it: Windows allows no gaps.
+        if let Some(first) = self.modes.iter_mut().filter_map(place).min_by_key(|p| (p.x, p.y)) {
+            for m in &mut self.modes {
+                if let Some(p) = place(m) {
+                    m.Anonymous.sourceMode.position = POINTL { x: p.x - first.x + mode.width as i32, y: p.y - first.y };
+                }
+            }
+        }
+        // The others' paths count their modes from the start.
+        new.paths[0].sourceInfo.Anonymous.modeInfoIdx = self.modes.len() as u32;
+        new.paths.append(&mut self.paths);
+        self.modes.append(&mut new.modes);
+        Arrangement { paths: new.paths, modes: self.modes }
+    }
+
     fn shown(&self, device: Option<&Device>) -> Vec<Shown> {
         let shown = |path: &DISPLAYCONFIG_PATH_INFO| {
             // SAFETY: queried without virtual modes, so the plain index is
@@ -424,6 +460,7 @@ impl Arrangement {
             Some(Shown {
                 mode: Mode { width: source.width, height: source.height, hz },
                 is_virtual: device.is_some_and(|d| belongs(path.targetInfo.adapterId, d)),
+                is_main: (source.position.x, source.position.y) == (0, 0),
             })
         };
         self.paths.iter().filter_map(shown).collect()
@@ -619,24 +656,30 @@ impl VirtualDisplay {
             }))
         })?
         .ok_or_else(|| PlatformError::Os("Windows didn't notice the virtual display".into()))?;
-        Arrangement::only(path, mode).show()?;
-        let wanted = [Shown { mode, is_virtual: true }];
+        display.before.clone().beside(path, mode).show()?;
+        let own = display.before.paths.len();
         let mut last = Vec::new();
         let right = wait_for(|| {
             last = Arrangement::now()?.shown(Some(&device));
-            Ok((last == wanted).then_some(()))
+            Ok((shows(&last, mode) && last.len() == own + 1).then_some(()))
         })?;
         match right {
             Some(()) => Ok(display),
-            None => Err(PlatformError::Os(format!("Windows shows {last:?} instead of the virtual display at {mode}"))),
+            None => Err(PlatformError::Os(format!(
+                "Windows shows {last:?} instead of {own} monitors and the virtual display at {mode}"
+            ))),
         }
     }
 }
 
 impl Drop for VirtualDisplay {
     fn drop(&mut self) {
-        // The monitors first, so there is one to go to when the virtual
-        // one leaves.
+        if self.before.paths.is_empty() {
+            // A computer with no monitor: none to wait for.
+            let _ = take_away();
+            return;
+        }
+        // The monitors first, as they were, before the virtual one leaves.
         let _ = self.before.show();
         let _ = turn_off_to(&self.before.shown(None));
     }
@@ -662,7 +705,7 @@ fn turn_off_to(wanted: &[Shown]) -> Result<()> {
         let _ = arrange(how);
         let real = wait_for(|| {
             let shown = Arrangement::now()?.shown(Some(&device));
-            Ok(shown.iter().any(|s| !s.is_virtual).then_some(()))
+            Ok((!shown.is_empty() && shown.iter().all(|s| !s.is_virtual)).then_some(()))
         });
         if matches!(real, Ok(Some(()))) {
             return disabled;
@@ -672,9 +715,13 @@ fn turn_off_to(wanted: &[Shown]) -> Result<()> {
     Err(PlatformError::Os("no monitor came back on".into()))
 }
 
-/// How long the display stays on once no stream needs it: one that starts
-/// again (another quality, a connection that dropped) finds it there.
-const LINGER: Duration = Duration::from_secs(3);
+/// How long the display stays on while nobody watches: one who comes back
+/// finds it there, with no wait. Less if someone uses this computer.
+const KEEP: Duration = Duration::from_secs(10 * 60);
+/// Input this soon after the watcher left is still the watcher's.
+const LEAVING: Duration = Duration::from_secs(1);
+/// How often to look whether someone uses this computer meanwhile.
+const LOOK_HERE: Duration = Duration::from_millis(250);
 /// How long a stream waits for others to let go of a display that has
 /// another mode, before it makes do with that one.
 const LET_GO: Duration = Duration::from_secs(2);
@@ -685,83 +732,165 @@ const AT_MOST: Duration = Duration::from_secs(6);
 /// The one virtual display, which the streams of this program share.
 struct Shared {
     on: Option<(Mode, VirtualDisplay)>,
-    streams: usize,
-    /// Counts the times a stream took it, so the wait after the last one
-    /// sees that another came and went meanwhile.
-    taken: u64,
+    /// Counts the times it came on: a stream of a time before lost it.
+    turn: u64,
+    /// The streams of this turn that someone looks at now.
+    watching: usize,
+    /// Since when there are none.
+    unwatched: Option<Instant>,
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared { on: None, streams: 0, taken: 0 });
+static SHARED: Mutex<Shared> = Mutex::new(Shared { on: None, turn: 0, watching: 0, unwatched: None });
 static LET_GO_OF: Condvar = Condvar::new();
 
 fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Keeps the virtual display on for a stream, until dropped.
-pub(crate) struct Held(());
+impl Shared {
+    fn turn_off(&mut self) {
+        self.on = None;
+        // Whoever still holds it finds it gone.
+        self.turn += 1;
+        self.watching = 0;
+        self.unwatched = None;
+    }
+
+    fn one_more(&mut self) {
+        self.watching += 1;
+        self.unwatched = None;
+    }
+
+    fn one_less(&mut self) {
+        self.watching -= 1;
+        if self.watching == 0 {
+            self.unwatched = Some(Instant::now());
+        }
+        LET_GO_OF.notify_all();
+    }
+}
+
+/// The virtual display, for a stream.
+pub(crate) struct Held {
+    turn: u64,
+    watching: AtomicBool,
+}
+
+impl HeldDisplay for Held {
+    fn watched(&self, yes: bool) {
+        let mut now = shared();
+        if now.turn == self.turn && self.watching.swap(yes, Ordering::SeqCst) != yes {
+            if yes { now.one_more() } else { now.one_less() }
+        }
+    }
+
+    fn gone(&self) -> bool {
+        shared().turn != self.turn
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut now = shared();
-        now.streams -= 1;
-        LET_GO_OF.notify_all();
-        if now.streams > 0 {
-            return;
-        }
-        let taken = now.taken;
-        drop(now);
-        let off = move || {
-            std::thread::sleep(LINGER);
-            let mut now = shared();
-            if now.streams == 0 && now.taken == taken {
-                super::session::follow_input_desktop();
-                now.on = None;
-            }
-        };
-        if std::thread::Builder::new().name("otherdesk-virtual-display".into()).spawn(off).is_err() {
-            shared().on = None;
-        }
+        // It stays on for the next stream, until `keep` turns it off.
+        self.watched(false);
     }
 }
 
 /// Turns the virtual display on in `mode` for a stream. While another
 /// computer watches it in a mode of its own, that one stays. Needs the
-/// driver, and to be the service's screen host: nobody else may.
+/// driver, and to be the service's screen host: the service turns it off
+/// if this program ends without doing so.
 pub(crate) fn hold(mode: Mode) -> Result<Held> {
     if state()? == State::NotInstalled {
         return Err(PlatformError::NotInstalled("The virtual display"));
     }
-    if !is_elevated() {
+    if !is_system() {
         return Err(PlatformError::NotInstalled("The Otherdesk service, which the virtual display needs,"));
     }
     let (done, result) = mpsc::channel();
     // On a thread of its own: Windows may take its time, and only a thread
     // on the desktop that shows may arrange the monitors.
-    std::thread::Builder::new()
-        .name("otherdesk-virtual-display".into())
-        .spawn(move || {
-            super::session::follow_input_desktop();
-            // Nobody waiting any more drops it, which turns it off.
-            let _ = done.send(take(mode));
-        })
-        .map_err(|e| PlatformError::Os(format!("turning on the virtual display: {e}")))?;
+    spawn(move || {
+        super::session::follow_input_desktop();
+        // Nobody waiting any more drops it.
+        let _ = done.send(take(mode));
+    })?;
     result.recv_timeout(AT_MOST).unwrap_or_else(|_| Err(PlatformError::Os("the virtual display took too long".into())))
 }
 
+fn spawn(f: impl FnOnce() + Send + 'static) -> Result<()> {
+    std::thread::Builder::new()
+        .name("otherdesk-virtual-display".into())
+        .spawn(f)
+        .map(drop)
+        .map_err(|e| PlatformError::Os(format!("turning on the virtual display: {e}")))
+}
+
 fn take(mode: Mode) -> Result<Held> {
-    let other = |s: &mut Shared| s.streams > 0 && s.on.as_ref().is_some_and(|(m, _)| *m != mode);
-    let (mut now, _) = LET_GO_OF.wait_timeout_while(shared(), LET_GO, other).unwrap_or_else(|e| e.into_inner());
-    // Another mode, or someone turned it off behind this program's back.
-    if now.streams == 0 && (now.on.as_ref().is_some_and(|(m, _)| *m != mode) || state()? != State::On) {
-        now.on = None;
+    let others = |s: &mut Shared| s.watching > 0 && s.on.as_ref().is_some_and(|(m, _)| *m != mode);
+    let (mut now, _) = LET_GO_OF.wait_timeout_while(shared(), LET_GO, others).unwrap_or_else(|e| e.into_inner());
+    // Another mode, or someone changed the monitors since.
+    let right = now.on.as_ref().is_some_and(|(m, _)| *m == mode) && shown().is_ok_and(|s| shows(&s, mode));
+    if now.watching == 0 && !right && now.on.is_some() {
+        now.turn_off();
     }
     if now.on.is_none() {
         now.on = Some((mode, VirtualDisplay::turn_on(mode)?));
+        let turn = now.turn;
+        if let Err(e) = spawn(move || keep(turn)) {
+            now.turn_off();
+            return Err(e);
+        }
     }
-    now.streams += 1;
-    now.taken += 1;
-    Ok(Held(()))
+    now.one_more();
+    Ok(Held { turn: now.turn, watching: AtomicBool::new(true) })
+}
+
+/// Turns the display off once nobody watches it and someone uses this
+/// computer, whose windows may be on a monitor they can't see, or after
+/// [`KEEP`].
+fn keep(turn: u64) {
+    loop {
+        std::thread::sleep(LOOK_HERE);
+        let mut now = shared();
+        if now.turn != turn {
+            return;
+        }
+        let Some(alone) = now.unwatched.map(|t| t.elapsed()) else { continue };
+        if alone >= KEEP || last_input().is_some_and(|ago| used_since_left(alone, ago)) {
+            super::session::follow_input_desktop();
+            now.turn_off();
+            return;
+        }
+    }
+}
+
+/// Whether input `ago` came from someone here, when the last watcher left
+/// `alone` ago.
+fn used_since_left(alone: Duration, ago: Duration) -> bool {
+    ago + LEAVING < alone
+}
+
+/// How long ago the mouse or keyboard of this session was last used.
+fn last_input() -> Option<Duration> {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: a struct with its size.
+    unsafe { GetLastInputInfo(&mut last).as_bool() }
+        // SAFETY: a plain call. Both count in 32 bits, and wrap around.
+        .then(|| Duration::from_millis(unsafe { GetTickCount() }.wrapping_sub(last.dwTime).into()))
+}
+
+/// Turns the display off for a stream that wants this computer's own
+/// monitors, unless another computer watches it. True if it was on.
+pub(crate) fn let_go() -> bool {
+    let watched = |s: &mut Shared| s.on.is_some() && s.watching > 0;
+    let (mut now, _) = LET_GO_OF.wait_timeout_while(shared(), LET_GO, watched).unwrap_or_else(|e| e.into_inner());
+    if now.on.is_none() || now.watching > 0 {
+        return false;
+    }
+    super::session::follow_input_desktop();
+    now.turn_off();
+    true
 }
 
 /// Turns the virtual display off if a program that is gone left it on.
@@ -828,6 +957,57 @@ mod tests {
         assert!(!is_path_of(path, r"ROOT\DISPLAY\0000"));
         assert!(!is_path_of(path, r"ROOT\DISPLAY\000"));
         assert!(!is_path_of(r"\\?\PCI#VEN_10DE#4&1#{x}", r"ROOT\DISPLAY\0001"));
+    }
+
+    fn monitor(id: u32, mode: Mode, at: (i32, i32)) -> Arrangement {
+        let mut path = DISPLAYCONFIG_PATH_INFO::default();
+        path.sourceInfo.id = id;
+        let mut one = Arrangement::only(path, mode);
+        one.modes[0].Anonymous.sourceMode.position = POINTL { x: at.0, y: at.1 };
+        one
+    }
+
+    #[test]
+    fn the_own_monitors_stay_beside_the_virtual_one() {
+        let full_hd = |hz| Mode { width: 1920, height: 1080, hz };
+        // The main one in the middle, the left one lower.
+        let mut own = Arrangement::default();
+        for (i, (hz, at)) in [(180, (0, 0)), (144, (-1920, 200)), (60, (1920, -50))].into_iter().enumerate() {
+            let mut one = monitor(i as u32, full_hd(hz), at);
+            one.paths[0].sourceInfo.Anonymous.modeInfoIdx = i as u32;
+            own.paths.append(&mut one.paths);
+            own.modes.append(&mut one.modes);
+        }
+        let mode = Mode { width: 2880, height: 1800, hz: 120 };
+        let mut path = DISPLAYCONFIG_PATH_INFO::default();
+        path.sourceInfo.id = 9;
+        let all = own.beside(path, mode);
+        let places: Vec<_> = all
+            .paths
+            .iter()
+            .map(|p| {
+                // SAFETY: made above, with source modes only.
+                let at =
+                    unsafe { all.modes[p.sourceInfo.Anonymous.modeInfoIdx as usize].Anonymous.sourceMode.position };
+                (p.sourceInfo.id, (at.x, at.y))
+            })
+            .collect();
+        assert_eq!(places, [(9, (0, 0)), (0, (4800, -200)), (1, (2880, 0)), (2, (6720, -250))]);
+        let shown = all.shown(None);
+        assert_eq!(shown.iter().map(|s| s.mode).collect::<Vec<_>>(), [mode, full_hd(180), full_hd(144), full_hd(60)]);
+        assert_eq!(shown.iter().filter(|s| s.is_main).count(), 1);
+        assert!(shown[0].is_main);
+        // With no monitor at all, it is the only one.
+        assert_eq!(Arrangement::default().beside(path, mode).shown(None).len(), 1);
+    }
+
+    #[test]
+    fn only_input_after_the_watcher_left_is_someone_here() {
+        let s = Duration::from_secs;
+        assert!(!used_since_left(s(20), s(20)), "the watcher's last");
+        assert!(!used_since_left(s(20), s(3600)));
+        assert!(!used_since_left(Duration::ZERO, Duration::ZERO));
+        assert!(used_since_left(s(20), s(5)));
     }
 
     #[test]

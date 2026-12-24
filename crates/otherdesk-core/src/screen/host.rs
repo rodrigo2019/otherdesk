@@ -44,9 +44,15 @@ pub(super) struct FromWatcher {
     pub(super) rematch: AtomicBool,
     /// Why the watcher doesn't get the virtual display it asked for.
     pub(super) no_virtual_display: Option<Fallback>,
+    /// The virtual display it gets, until the stream ends.
+    pub(super) display: Mutex<Option<Box<dyn HeldDisplay>>>,
 }
 
 impl FromWatcher {
+    fn display(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn HeldDisplay>>> {
+        self.display.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(super) fn credits(&self) -> std::sync::MutexGuard<'_, policy::Credits> {
         self.feedback.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -144,7 +150,10 @@ fn capture_after(
 
 /// Turns on the virtual display the watcher asked for, if it did: held by
 /// what this returns, or why there is none.
-fn virtual_display(screens: &dyn Screens, request: &Request) -> std::result::Result<Option<Box<dyn Send>>, Fallback> {
+fn virtual_display(
+    screens: &dyn Screens,
+    request: &Request,
+) -> std::result::Result<Option<Box<dyn HeldDisplay>>, Fallback> {
     let Some(tuning) = request.tuning.filter(|t| t.virtual_display) else { return Ok(None) };
     screens.virtual_display(request.most, tuning.refresh_hz.unwrap_or(60)).map(Some).map_err(|e| {
         eprintln!("otherdesk: no virtual display: {e}");
@@ -171,15 +180,17 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, mut r
     let Some(screens) = inner.screens.clone() else {
         return refuse(ch, "that computer can't share its screen");
     };
-    // Before the capture, which then finds it as the main monitor; let go
-    // of after it, as this returns.
+    // Before the capture, which then finds it as the main monitor.
     let (display, no_virtual_display) = match virtual_display(&*screens, &request) {
         Ok(display) => (display, None),
         Err(why) => (None, Some(why)),
     };
     // It has the watcher's size already.
     request.match_screen &= display.is_none();
-    let settling = display.is_some() || no_virtual_display == Some(Fallback::VirtualDisplay);
+    let settling = match (&display, no_virtual_display) {
+        (Some(_), _) | (None, Some(Fallback::VirtualDisplay)) => true,
+        _ => screens.own_monitors(),
+    };
     let capture = match capture_after(inner, &*screens, &name, settling) {
         Ok(c) => c,
         Err(e) => return refuse(ch, &e.to_string()),
@@ -212,6 +223,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, mut r
         flow,
         sound: AtomicBool::new(request.sound == Some(true)),
         no_virtual_display,
+        display: Mutex::new(display),
         ..Default::default()
     });
     *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
@@ -287,6 +299,9 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, mut r
                     }
                     Message::Visible(visible) => {
                         from.flow().visible(visible, Instant::now());
+                        if let Some(display) = &*from.display() {
+                            display.watched(visible);
+                        }
                         from.wake.notify_one();
                     }
                     Message::Ping => {
@@ -343,12 +358,14 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, mut r
     inner.state().audio_links.remove(&(remote, serial));
     inner.state().watchers.retain(|(s, _)| *s != serial);
     inner.changed();
-    drop(display);
+    // The thread reading from the watcher may last a little longer.
+    drop(from.display().take());
 }
 
 /// Ends a live stream once `remote` may no longer see this screen: it was
-/// unpaired, or the screen is no longer shared. Also tells it when the
-/// streams that were here before it are gone.
+/// unpaired, or the screen is no longer shared. Also when its virtual
+/// display went while it wasn't looking: it asks again as it comes back.
+/// Tells it, too, when the streams that were here before it are gone.
 pub(super) fn guard(
     inner: &Inner,
     remote: DeviceId,
@@ -369,6 +386,9 @@ pub(super) fn guard(
             overlaps = false;
             from.rematch.store(true, Ordering::SeqCst);
             from.wake.notify_one();
+        }
+        if from.display().as_ref().is_some_and(|d| d.gone()) {
+            break;
         }
         // The person's Otherdesk, another process, changes the files. One
         // that can't be read leaves what was known.

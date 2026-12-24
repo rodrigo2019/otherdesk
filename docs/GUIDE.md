@@ -489,8 +489,8 @@ defaults for frame rate and color, set those two controls to **Auto**.
   **Smoothest** three, trading extra delay for steadier motion.
 - **Resolution**: **Match this screen** asks the other computer to match
   this screen's shape while you're watching. **Virtual display** shows it at
-  this screen's exact size and refresh rate instead, with its own monitors
-  off (see [Virtual display](#virtual-display)). **Keep theirs** leaves the
+  this screen's exact size and refresh rate instead, on an extra monitor
+  (see [Virtual display](#virtual-display)). **Keep theirs** leaves the
   remote monitor alone. With the first and the last, the picture can be
   resized to fit.
 
@@ -523,12 +523,15 @@ and refresh rate, so each of its pixels is one pixel here, with no black bars.
   SignPath Foundation. It is offered on x64 computers only: on ARM ones it
   has been reported not to install or not to show its monitor. This computer
   needs nothing extra, whatever its processor.
-- **The other computer's own monitors are off while you watch**, and it has a
-  single screen. A few seconds after you leave they come back as they were.
-  Windows may move open windows in between.
-- If the screen host or the service stops halfway, the monitors come back by
-  themselves. If one ever stays black, restart that computer, or run
-  `otherdesk virtual-display off` there as administrator.
+- The other computer's own monitors stay on. The virtual one is one more, and
+  the main one meanwhile: the taskbar and new windows are on it. Windows open
+  on the others stay there; change monitor to see them.
+- When you leave, it waits for you for up to 10 minutes, so coming back takes
+  no longer than usual. As soon as someone uses that computer's mouse or
+  keyboard while nobody watches, it goes away, its windows move to a monitor
+  they can see, and the taskbar goes back to where it was.
+- If the screen host or the service stops halfway, it goes away by itself. If
+  it ever stays, run `otherdesk virtual-display off` there as administrator.
 - Everything may look small the first time: set the scale in the other
   computer's Settings → Display while you watch it. Windows remembers it for
   the virtual display.

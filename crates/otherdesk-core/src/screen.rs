@@ -30,9 +30,9 @@ use std::time::{Duration, Instant};
 
 use otherdesk_platform::scroll;
 use otherdesk_platform::{
-    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, InputInjector, Monitor, PlatformError,
-    PointerShape, Rate, SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture, SoundDecoder, SoundEncoder,
-    SoundPlayer, VideoCodec, VideoFormat, VideoFrame, VideoOptions, Viewer, video_size,
+    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, HeldDisplay, InputEvent, InputInjector, Monitor,
+    PlatformError, PointerShape, Rate, SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture, SoundDecoder,
+    SoundEncoder, SoundPlayer, VideoCodec, VideoFormat, VideoFrame, VideoOptions, Viewer, video_size,
 };
 use otherdesk_proto::{
     Acceleration, Adaptive, Engine, Fallback, FrameFeedback, Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate,
@@ -1584,6 +1584,8 @@ mod tests {
         assert!(matches!(answer, Message::ScreenReady(_)), "{answer:?}");
         assert_eq!(told(&mut ch), Some(Fallback::NoVirtualDisplay));
         assert_eq!((screens.matched(), screens.virtual_displays().0), (vec![(2880, 1800)], vec![]));
+        // One kept for somebody else is in the way of it.
+        assert_eq!(screens.own_monitors_asked(), 1);
         ch.writer.shutdown();
         wait_for("the first stream to end", || host.snapshot().watched_by.is_empty());
 
@@ -1594,11 +1596,23 @@ mod tests {
         assert_eq!(screens.virtual_displays(), (vec![(2880, 1800, 120)], 1));
         // Nothing to match: it is that size.
         assert_eq!(screens.matched().len(), 1);
-        ch.writer.shutdown();
+        assert_eq!(screens.own_monitors_asked(), 1);
+        // Left for a while, it waits for the watcher to come back.
+        assert!(screens.virtual_display_watched());
+        write_message(&mut ch.writer, &Message::Visible(false)).unwrap();
+        wait_for("it to be left", || !screens.virtual_display_watched());
+        write_message(&mut ch.writer, &Message::Visible(true)).unwrap();
+        wait_for("it to be watched again", || screens.virtual_display_watched());
+        assert_eq!(screens.virtual_displays().1, 1);
+        // Someone there needs their monitors: the stream ends with it.
+        write_message(&mut ch.writer, &Message::Visible(false)).unwrap();
+        screens.use_here();
         wait_for("it to be let go of", || screens.virtual_displays().1 == 0);
+        wait_for("its stream to end", || host.snapshot().watched_by.is_empty());
 
         let _ch = dial_screen(&host, &watcher, (2880, 1800));
         assert_eq!(screens.virtual_displays().0.len(), 1);
+        assert_eq!(screens.own_monitors_asked(), 2);
     }
 
     #[test]

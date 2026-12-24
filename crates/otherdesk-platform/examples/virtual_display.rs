@@ -8,8 +8,8 @@
 //! virtual_display uninstall
 //! ```
 //!
-//! As administrator. While the virtual display is on, the computer's own
-//! monitors are off.
+//! As administrator. While the virtual display is on it is the main monitor,
+//! beside the computer's own.
 
 #[cfg(windows)]
 fn main() {

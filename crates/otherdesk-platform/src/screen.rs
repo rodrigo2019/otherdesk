@@ -131,6 +131,15 @@ impl Decoding {
     }
 }
 
+/// A virtual display, for a stream. Once let go of it stays on a while, for
+/// the watcher to come back to.
+pub trait HeldDisplay: Send + Sync {
+    /// Whether the watcher looks at it now, as it does at first.
+    fn watched(&self, yes: bool);
+    /// It was turned off: nobody watched, and someone uses this computer.
+    fn gone(&self) -> bool;
+}
+
 /// This computer's screen, as it changes.
 pub trait Capture: Send {
     /// Interval between distinct source pictures, excluding pointer updates.
@@ -492,12 +501,16 @@ pub trait Screens: Send + Sync {
     fn viewer(&self, title: &str, desktop: Option<&DesktopId>) -> Result<Arc<dyn Viewer>>;
     /// Replays another computer's input on this screen.
     fn injector(&self) -> Result<Box<dyn InputInjector>>;
-    /// Shows this computer on a virtual display of `size` at `hz`, its own
-    /// monitors off, until what this returns is dropped. Streams that ask
-    /// at the same time share one. An error, with everything as it was,
-    /// where it can't.
-    fn virtual_display(&self, _size: (u32, u32), _hz: u32) -> Result<Box<dyn Send>> {
+    /// Gives this computer a virtual display of `size` at `hz` as its main
+    /// monitor, beside its own, for a stream. Streams that ask at the same
+    /// time share one. An error, with everything as it was, where it can't.
+    fn virtual_display(&self, _size: (u32, u32), _hz: u32) -> Result<Box<dyn HeldDisplay>> {
         Err(PlatformError::Unsupported)
+    }
+    /// For a stream that shows this computer's own monitors: takes away a
+    /// virtual display kept for one who may come back. True if it did.
+    fn own_monitors(&self) -> bool {
+        false
     }
     /// A picture of each monitor (as [`Capture::monitors`] numbers them),
     /// made smaller to fit in `most`, pointer left out: cheap enough to
@@ -1011,6 +1024,9 @@ struct MemoryScreensState {
     virtual_driver: bool,
     virtual_displays: Vec<(u32, u32, u32)>,
     virtual_held: usize,
+    virtual_watched: bool,
+    virtual_gone: bool,
+    own_monitors: usize,
 }
 
 impl MemoryScreens {
@@ -1073,6 +1089,22 @@ impl MemoryScreens {
         (st.virtual_displays.clone(), st.virtual_held)
     }
 
+    /// Whether someone looks at its virtual display.
+    pub fn virtual_display_watched(&self) -> bool {
+        self.lock().virtual_watched
+    }
+
+    /// Someone sits down at this "computer", which takes the virtual
+    /// display away.
+    pub fn use_here(&self) {
+        self.lock().virtual_gone = true;
+    }
+
+    /// How many streams asked for its own monitors.
+    pub fn own_monitors_asked(&self) -> usize {
+        self.lock().own_monitors
+    }
+
     /// Plugs its speakers in, or pulls them out for the next to use them.
     pub fn plug_speakers(&self, there: bool) {
         self.lock().no_speakers = !there;
@@ -1128,14 +1160,20 @@ impl Screens for MemoryScreens {
         Ok(Box::new(MemoryInjector(self.clone(), Held::default())))
     }
 
-    fn virtual_display(&self, (width, height): (u32, u32), hz: u32) -> Result<Box<dyn Send>> {
+    fn virtual_display(&self, (width, height): (u32, u32), hz: u32) -> Result<Box<dyn HeldDisplay>> {
         let mut st = self.lock();
         if !st.virtual_driver {
             return Err(PlatformError::NotInstalled("The virtual display"));
         }
         st.virtual_displays.push((width, height, hz));
         st.virtual_held += 1;
+        (st.virtual_watched, st.virtual_gone) = (true, false);
         Ok(Box::new(MemoryVirtualDisplay(self.clone())))
+    }
+
+    fn own_monitors(&self) -> bool {
+        self.lock().own_monitors += 1;
+        false
     }
 
     fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<Frame>> {
@@ -1213,6 +1251,16 @@ impl Drop for MemoryInjector {
 }
 
 struct MemoryVirtualDisplay(MemoryScreens);
+
+impl HeldDisplay for MemoryVirtualDisplay {
+    fn watched(&self, yes: bool) {
+        self.0.lock().virtual_watched = yes;
+    }
+
+    fn gone(&self) -> bool {
+        self.0.lock().virtual_gone
+    }
+}
 
 impl Drop for MemoryVirtualDisplay {
     fn drop(&mut self) {

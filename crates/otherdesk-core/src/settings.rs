@@ -62,7 +62,7 @@ pub struct StreamSettings {
     /// after), so its picture fills this screen pixel for pixel.
     pub match_resolution: bool,
     /// Ask the other computer to show itself on a virtual display of this
-    /// screen's size and refresh rate instead, its own monitors off
+    /// screen's size and refresh rate instead, which is its main monitor
     /// meanwhile. Where it can't, `match_resolution` says what it does.
     pub virtual_display: bool,
     /// Play the other computer's sound here, while its screen shows. Not
@@ -214,7 +214,7 @@ mod tests {
         assert!(old.overlay);
         assert_eq!(StreamSettings::default().adaptive, Adaptive::Detail);
         assert!(!StreamSettings::default().overlay);
-        // It turns the other computer's monitors off: only when chosen.
+        // It changes the other computer's main monitor: only when chosen.
         assert!(!old.virtual_display && !StreamSettings::default().virtual_display);
     }
 

@@ -1199,7 +1199,7 @@ fn advanced_stream(p: &Palette, stream: &StreamSettings) -> Vec<El> {
         },
     );
     let about = if stream.virtual_display {
-        "The other computer shows itself at this screen's exact size and refresh rate, with its own monitors off until you leave. It needs the virtual display driver, an option in its setup."
+        "The other computer shows itself at this screen's exact size and refresh rate, on an extra monitor beside its own. It needs the virtual display driver, an option in its setup."
     } else if stream.match_resolution {
         "The other computer tries to match this screen's shape, then switches back when you leave."
     } else {

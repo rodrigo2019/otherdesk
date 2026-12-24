@@ -345,7 +345,7 @@ checked against a pinned SHA-256), and writes the setups to
 
 `crates/otherdesk-platform/examples/virtual_display.rs` turns it on and off a few
 times on a real x64 computer, kills the program that has it on, and checks that
-the monitors come back each time. They go off for a few seconds. With the driver
+the monitors are as before each time. They may flicker. With the driver
 installed and nobody watching, as administrator:
 
 ```powershell
