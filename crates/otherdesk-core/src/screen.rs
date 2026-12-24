@@ -30,9 +30,9 @@ use std::time::{Duration, Instant};
 
 use otherdesk_platform::scroll;
 use otherdesk_platform::{
-    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, InputEvent, InputInjector, Monitor, PlatformError,
-    PointerShape, Rate, SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture, SoundDecoder, SoundEncoder,
-    SoundPlayer, VideoCodec, VideoFormat, VideoFrame, VideoOptions, Viewer, video_size,
+    Capture, Decoder, DesktopId, Desktops, Encoder, Frame, HeldDisplay, InputEvent, InputInjector, Monitor,
+    PlatformError, PointerShape, Rate, SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture, SoundDecoder,
+    SoundEncoder, SoundPlayer, VideoCodec, VideoFormat, VideoFrame, VideoOptions, Viewer, video_size,
 };
 use otherdesk_proto::{
     Acceleration, Adaptive, Engine, Fallback, FrameFeedback, Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate,
@@ -209,7 +209,9 @@ mod tests {
     use crate::node::tests::{not_redialed, pair, wait_for};
     use crate::node::{Node, NodeConfig};
     use crate::settings::Settings;
-    use otherdesk_platform::{Frame, InputEvent, MemoryDesktops, MemoryScreens, MemoryViewer, MouseButton, Shortcut};
+    use otherdesk_platform::{
+        Frame, InputEvent, MemoryDesktops, MemoryScreens, MemoryViewer, MouseButton, OwnMonitors, Shortcut,
+    };
 
     #[test]
     fn fast_mouse_motion_keeps_its_distance_and_order_around_buttons_and_keys() {
@@ -1538,6 +1540,10 @@ mod tests {
     }
 
     fn ask_screen(host: &Node, me: &Node, screen: (u16, u16)) -> (Channel, Message) {
+        ask_screen_tuned(host, me, screen, StreamTuning::default())
+    }
+
+    fn ask_screen_tuned(host: &Node, me: &Node, screen: (u16, u16), tuning: StreamTuning) -> (Channel, Message) {
         let tcp = TcpStream::connect(crate::node::tests::addr(host)).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1553,11 +1559,66 @@ mod tests {
             sound: Some(true),
             places: false,
             adaptive: Some(Adaptive::Detail),
-            tuning: Some(StreamTuning::default()),
+            tuning: Some(tuning),
         };
         write_message(&mut ch.writer, &watch).unwrap();
         let answer = read_message(&mut ch.reader).unwrap();
         (ch, answer)
+    }
+
+    #[test]
+    fn a_virtual_display_is_on_only_for_streams_that_ask_and_its_lack_is_told() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let screens = MemoryScreens::new();
+        screens.set_screen(Frame::filled(8, 8, [1, 2, 3, 255]));
+        let host = node_with_screens(ha.path(), "host", &screens, &MemoryDesktops::new(&["Main"]));
+        let watcher = crate::node::tests::node(hb.path(), "watcher");
+        pair(&host, &watcher);
+        let own_monitors = OwnMonitors::Unchanged;
+        let tuning = StreamTuning { virtual_display: true, own_monitors, refresh_hz: Some(120), ..Default::default() };
+        let told = |ch: &mut Channel| loop {
+            if let ScreenUpdate::Report(report) = read_update(&mut ch.reader).unwrap() {
+                break report.fallback;
+            }
+        };
+
+        // Without the driver the screen shows anyway, in its best mode.
+        let (mut ch, answer) = ask_screen_tuned(&host, &watcher, (2880, 1800), tuning);
+        assert!(matches!(answer, Message::ScreenReady(_)), "{answer:?}");
+        assert_eq!(told(&mut ch), Some(Fallback::NoVirtualDisplay));
+        assert_eq!((screens.matched(), screens.virtual_displays().0), (vec![(2880, 1800)], vec![]));
+        // One kept for somebody else is in the way of it.
+        assert_eq!(screens.own_monitors_asked(), 1);
+        ch.writer.shutdown();
+        wait_for("the first stream to end", || host.snapshot().watched_by.is_empty());
+
+        screens.install_virtual_display();
+        let (mut ch, answer) = ask_screen_tuned(&host, &watcher, (2880, 1800), tuning);
+        assert!(matches!(answer, Message::ScreenReady(_)), "{answer:?}");
+        assert_ne!(told(&mut ch), Some(Fallback::NoVirtualDisplay));
+        assert_eq!(screens.virtual_displays(), (vec![(2880, 1800, 120, own_monitors)], 1));
+        // It is what shows, though it isn't the main monitor.
+        assert_eq!(screens.captured(), [None, Some(1)]);
+        // Nothing to match: it is that size.
+        assert_eq!(screens.matched().len(), 1);
+        assert_eq!(screens.own_monitors_asked(), 1);
+        // Left for a while, it waits for the watcher to come back.
+        assert!(screens.virtual_display_watched());
+        write_message(&mut ch.writer, &Message::Visible(false)).unwrap();
+        wait_for("it to be left", || !screens.virtual_display_watched());
+        write_message(&mut ch.writer, &Message::Visible(true)).unwrap();
+        wait_for("it to be watched again", || screens.virtual_display_watched());
+        assert_eq!(screens.virtual_displays().1, 1);
+        // Someone there needs their monitors: the stream ends with it.
+        write_message(&mut ch.writer, &Message::Visible(false)).unwrap();
+        screens.use_here();
+        wait_for("it to be let go of", || screens.virtual_displays().1 == 0);
+        wait_for("its stream to end", || host.snapshot().watched_by.is_empty());
+
+        let _ch = dial_screen(&host, &watcher, (2880, 1800));
+        assert_eq!(screens.virtual_displays().0.len(), 1);
+        assert_eq!(screens.own_monitors_asked(), 2);
+        assert_eq!(screens.captured().last(), Some(&None));
     }
 
     #[test]

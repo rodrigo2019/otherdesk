@@ -1,7 +1,8 @@
 ﻿; Otherdesk's setup: the app (otherdesk-app.exe) and the command line and
 ; service (otherdesk.exe) in Program Files, and, each a box on the Tasks
-; page, the Otherdesk service, WinFsp for other computers' files in
-; Explorer, starting with Windows and a desktop icon. Built by
+; page, the Otherdesk service, the virtual display driver (x64), WinFsp for
+; other computers' files in Explorer, starting with Windows and a desktop
+; icon. Built by
 ; scripts\installer.ps1, which passes the version, the architecture (one
 ; setup each for x64 and ARM64) and the WinFsp installer.
 ;
@@ -112,6 +113,8 @@ english.GroupThisComputer=This computer:
 brazilianportuguese.GroupThisComputer=Este computador:
 english.TaskService=Let paired computers use it locked, on the sign-in screen and on administrator prompts (Otherdesk service)
 brazilianportuguese.TaskService=Deixar computadores pareados usá-lo bloqueado, na tela de entrada e nos avisos de administrador (serviço do Otherdesk)
+english.TaskVirtualDisplay=Let it be shown at the exact size of the screen it is watched on (installs a virtual display driver; needs the service)
+brazilianportuguese.TaskVirtualDisplay=Deixar mostrá-lo no tamanho exato da tela de quem assiste (instala um driver de tela virtual; precisa do serviço)
 english.TaskStartup=Start Otherdesk with Windows
 brazilianportuguese.TaskStartup=Iniciar o Otherdesk com o Windows
 english.GroupOtherComputers=Other computers:
@@ -120,6 +123,10 @@ english.TaskWinFsp=Show their files in Explorer, next to This PC (installs WinFs
 brazilianportuguese.TaskWinFsp=Mostrar os arquivos deles no Explorer, ao lado de Este Computador (instala o WinFsp)
 english.InstallingWinFsp=Installing WinFsp...
 brazilianportuguese.InstallingWinFsp=Instalando o WinFsp...
+english.InstallingVirtualDisplay=Installing the virtual display driver... The screen may flicker.
+brazilianportuguese.InstallingVirtualDisplay=Instalando o driver de tela virtual... A tela pode piscar.
+english.VirtualDisplayFailed=The virtual display driver could not be installed (%1). Otherdesk works without it: other computers show this one at its own resolution. To try again, run setup again.
+brazilianportuguese.VirtualDisplayFailed=Não foi possível instalar o driver de tela virtual (%1). O Otherdesk funciona sem ele: os outros computadores mostram este na resolução dele. Para tentar de novo, execute o instalador outra vez.
 english.StartingService=Starting the Otherdesk service...
 brazilianportuguese.StartingService=Iniciando o serviço do Otherdesk...
 english.RemovingService=Removing the Otherdesk service...
@@ -131,6 +138,11 @@ brazilianportuguese.ServiceFailed=Não foi possível iniciar o serviço do Other
 
 [Tasks]
 Name: "service"; Description: "{cm:TaskService}"; GroupDescription: "{cm:GroupThisComputer}"
+#ifdef VirtualDisplayDir
+; A driver, so only for who asks: unticked, and an update that asks nothing
+; never adds it. Offered only where it isn't installed yet.
+Name: "virtualdisplay"; Description: "{cm:TaskVirtualDisplay}"; GroupDescription: "{cm:GroupThisComputer}"; Flags: unchecked; Check: VirtualDisplayMissing
+#endif
 Name: "startup"; Description: "{cm:TaskStartup}"; GroupDescription: "{cm:GroupThisComputer}"
 #ifdef WinFspMsi
 ; Offered only where WinFsp isn't installed yet.
@@ -150,6 +162,12 @@ Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}\licenses"; DestName: 
 ; WinFsp's own unmodified installer (GPLv3 with the FLOSS exception),
 ; run once and deleted.
 Source: "{#WinFspMsi}"; DestDir: "{tmp}"; DestName: "winfsp.msi"; Flags: deleteafterinstall; Tasks: winfsp
+#endif
+
+#ifdef VirtualDisplayDir
+; The signed driver, unmodified (MIT). Windows keeps its own copy.
+Source: "{#VirtualDisplayDir}\MttVDD.*"; DestDir: "{tmp}\virtual-display"; Flags: deleteafterinstall; Tasks: virtualdisplay
+Source: "{#SourcePath}\licenses\VirtualDisplayDriver.txt"; DestDir: "{app}\licenses"; DestName: "LICENSE-VirtualDisplayDriver.txt"; Flags: ignoreversion
 #endif
 
 ; A folder in Start with the app and its uninstaller (which Settings, Apps
@@ -184,6 +202,8 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#MyAppExe} /F"; Flags: runhidd
 ; Stops and removes the service and its firewall rule, and puts back the
 ; Ctrl+Alt+Del policy if installing it changed that.
 Filename: "{app}\{#MyCliExe}"; Parameters: "service uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "Service"
+; Only the one Otherdesk installed.
+Filename: "{app}\{#MyCliExe}"; Parameters: "virtual-display uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "VirtualDisplay"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Otherdesk"""; Flags: runhidden; RunOnceId: "FirewallApp"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Otherdesk (command line)"""; Flags: runhidden; RunOnceId: "FirewallCli"
 
@@ -216,6 +236,13 @@ var
 begin
   // WinFsp writes its folder in the 32-bit registry view.
   Result := not (RegQueryStringValue(HKLM32, 'SOFTWARE\WinFsp', 'InstallDir', Dir) and DirExists(Dir));
+end;
+
+// Where any Virtual Display Driver, Otherdesk's or someone else's, looks up
+// its settings (DRIVER_KEY in win32\virtual_display.rs).
+function VirtualDisplayMissing(): Boolean;
+begin
+  Result := not RegValueExists(HKLM64, 'SOFTWARE\MikeTheTech\VirtualDisplayDriver', 'VDDPATH');
 end;
 
 function RelaunchAfterUpdate(): Boolean;
@@ -320,6 +347,20 @@ begin
     SuppressibleMsgBox(FmtMessage(CustomMessage('WinFspFailed'), [Why(Started, Code)]), mbError, MB_OK, IDOK);
 end;
 
+// `otherdesk virtual-display install` with the driver unpacked. Windows asks
+// the person whether they trust who signed it.
+procedure InstallVirtualDisplay();
+var
+  Code: Integer;
+  Started: Boolean;
+begin
+  SetStatus('InstallingVirtualDisplay');
+  Started := Exec(ExpandConstant('{app}\{#MyCliExe}'),
+    ExpandConstant('virtual-display install "{tmp}\virtual-display\MttVDD.inf"'), '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if not Started or (Code <> 0) then
+    SuppressibleMsgBox(FmtMessage(CustomMessage('VirtualDisplayFailed'), [Why(Started, Code)]), mbError, MB_OK, IDOK);
+end;
+
 // `otherdesk service install` from Program Files. The service uses one
 // person's Otherdesk folder (their identity and paired computers): the one
 // given (/HOME, which the service passes when it runs setup itself, as
@@ -411,6 +452,11 @@ begin
 #ifdef WinFspMsi
     if WizardIsTaskSelected('winfsp') then
       InstallWinFsp();
+#endif
+#ifdef VirtualDisplayDir
+    // Before the service, whose screen host uses it.
+    if WizardIsTaskSelected('virtualdisplay') then
+      InstallVirtualDisplay();
 #endif
     if WantService() then
       InstallService()
