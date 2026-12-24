@@ -38,11 +38,16 @@ use iroh::endpoint::{
     Builder, ConnectError, ConnectingError, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
     presets,
 };
+use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
 use n0_future::StreamExt;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use crate::bridge::{Bridge, Lookup, Way};
 use crate::identity::{DeviceId, Identity};
 
 /// The protocol name both ends of an iroh connection must agree on.
@@ -191,6 +196,8 @@ pub(crate) struct Internet {
     me: DeviceId,
     servers: Servers,
     bind: Bind,
+    /// The way to the relay, through this network's proxy if it has one.
+    bridge: Bridge,
     started: Instant,
     handlers: Arc<Handlers>,
     /// The meeting points this computer waits at, each for one paired
@@ -221,8 +228,15 @@ impl Peer {
 }
 
 impl Internet {
-    /// Starts listening for paired computers on the internet.
-    pub fn start(me: &Identity, servers: Servers, bind: Bind, handlers: Handlers) -> io::Result<Arc<Internet>> {
+    /// Starts listening for paired computers on the internet, reaching the
+    /// servers through the proxies `lookup` says.
+    pub fn start(
+        me: &Identity,
+        servers: Servers,
+        bind: Bind,
+        lookup: Lookup,
+        handlers: Handlers,
+    ) -> io::Result<Arc<Internet>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("otherdesk-internet")
@@ -232,7 +246,8 @@ impl Internet {
             .keep_alive_interval(KEEP_ALIVE)
             .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(io::Error::other)?))
             .build();
-        let mut builder = endpoint_on(&servers, bind, secret_key(me), ALPN).transport_config(transport);
+        let bridge = rt.block_on(Bridge::start(lookup))?;
+        let mut builder = endpoint_on(&servers, bind, &bridge, secret_key(me), ALPN).transport_config(transport);
         match bind {
             Bind::Everywhere => {}
             Bind::Loopback => {
@@ -252,6 +267,7 @@ impl Internet {
             me: me.id,
             servers,
             bind,
+            bridge,
             started: Instant::now(),
             handlers: handlers.clone(),
             meetings: Mutex::default(),
@@ -308,13 +324,25 @@ impl Internet {
             Servers::Relay(url) => url.host_str().unwrap_or("the relay").to_owned(),
             Servers::N0 => "number 0's servers".to_owned(),
         };
+        // The proxy said why itself.
+        let way = self.bridge.way();
+        if let Some(Way::Refused(why)) = way {
+            return Reach::Failing(format!("can't reach {server} ({why})"));
+        }
+        let failing = |why: String| {
+            // It let us through, or seemed to: what it doesn't allow it can
+            // also answer itself, in the server's place.
+            let proxied =
+                if way == Some(Way::Proxied) { " through this network's proxy, which may not allow it" } else { "" };
+            Reach::Failing(format!("can't reach {server}{proxied}{why}"))
+        };
         // The first line says what went wrong; the rest, where in iroh.
         let why = relays.iter().find_map(|r| r.last_error()).map(ToString::to_string);
         match why.as_deref().and_then(|w| w.lines().next()).map(str::trim).filter(|w| !w.is_empty()) {
-            Some(why) => Reach::Failing(format!("can't reach {server} ({why})")),
+            Some(why) => failing(format!(" ({why})")),
             // No relay answered at all: a wrong address, a server that is
             // down, or no internet here.
-            None if self.started.elapsed() >= RELAY_GRACE => Reach::Failing(format!("can't reach {server}")),
+            None if self.started.elapsed() >= RELAY_GRACE => failing(String::new()),
             None => Reach::Connecting,
         }
     }
@@ -441,8 +469,9 @@ impl Internet {
     fn meeting_point(&self, peer: DeviceId, shared: [u8; 32]) -> io::Result<Endpoint> {
         // A few bytes, once: through the relay, with no direct path looked
         // for (nor ports opened on the router for it).
-        let builder = endpoint_on(&self.servers, self.bind, meeting_key(&shared, &self.me, &peer), MEET_ALPN)
-            .clear_ip_transports();
+        let builder =
+            endpoint_on(&self.servers, self.bind, &self.bridge, meeting_key(&shared, &self.me, &peer), MEET_ALPN)
+                .clear_ip_transports();
         let point = self.rt().block_on(builder.bind()).map_err(io::Error::other)?;
         let (me, ours, handlers) = (self.me, self.here(), self.handlers.clone());
         let waiting = point.clone();
@@ -498,22 +527,84 @@ impl Internet {
 }
 
 /// An endpoint on `servers` with `secret` as its iroh key, not bound yet.
-fn endpoint_on(servers: &Servers, bind: Bind, secret: SecretKey, alpn: &[u8]) -> Builder {
+fn endpoint_on(servers: &Servers, bind: Bind, bridge: &Bridge, secret: SecretKey, alpn: &[u8]) -> Builder {
     let builder = match servers {
         Servers::N0 => Endpoint::builder(presets::N0),
         Servers::Relay(url) => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::custom([url.clone()])),
     };
-    let builder = builder.secret_key(secret).alpns(vec![alpn.to_vec()]);
+    let builder = builder.secret_key(secret).alpns(vec![alpn.to_vec()]).ca_tls_config(trusted());
+    // A relay without HTTPS is one being tried out, on this network.
+    let builder = match servers {
+        Servers::Relay(url) if url.scheme() == "http" => builder,
+        _ => builder.proxy_url(bridge.url.parse().expect("the bridge's address is one")),
+    };
     // Tests run a relay on this computer, with a certificate of its own.
     #[cfg(test)]
-    let builder = if bind != Bind::Everywhere {
-        builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
-    } else {
-        builder
-    };
+    let builder =
+        if bind != Bind::Everywhere { builder.ca_tls_config(CaTlsConfig::insecure_skip_verify()) } else { builder };
     #[cfg(not(test))]
     let _ = bind;
     builder
+}
+
+/// Whose certificates the servers may show: those the web trusts, and those
+/// Windows does here, such as a company's whose proxy reads what goes by. It
+/// reads nothing of ours: what paired computers say is encrypted between
+/// them, inside.
+fn trusted() -> CaTlsConfig {
+    CaTlsConfig::custom_server_cert_verifier(Arc::new(|crypto| {
+        // Windows alone isn't enough: it gets the web's authorities one by
+        // one as they are first needed, which this check doesn't wait for.
+        Ok(Arc::new(Either {
+            web: CaTlsConfig::embedded().server_cert_verifier(crypto.clone())?,
+            here: CaTlsConfig::system().server_cert_verifier(crypto)?,
+        }))
+    }))
+}
+
+/// Takes a certificate that either of two verifiers does.
+#[derive(Debug)]
+struct Either {
+    web: Arc<dyn ServerCertVerifier>,
+    here: Arc<dyn ServerCertVerifier>,
+}
+
+impl ServerCertVerifier for Either {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let by = |v: &Arc<dyn ServerCertVerifier>| {
+            v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        };
+        by(&self.web).or_else(|_| by(&self.here))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.web.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.web.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.web.supported_verify_schemes()
+    }
 }
 
 /// The iroh key of the meeting point where `waits` waits for `comes`: both

@@ -16,6 +16,7 @@ use otherdesk_proto::{
     UpdateReply, encode_frame, read_message, read_message_within, write_message,
 };
 
+use crate::bridge::system_proxies;
 use crate::clipboard::{Copied, Polled, SharedClipboard};
 use crate::discovery::{Discovery, Found, local_addresses};
 use crate::drives::{DriveState, Mount};
@@ -73,6 +74,12 @@ const MEET_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 }
 /// Between two tries, at the same addresses, to reach a computer connected
 /// over the internet on the local network instead: it may be back on it.
 const LAN_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+/// How long a saved address may take to answer: less than one the computer
+/// was just at, as most are from other networks and all of them are tried.
+const SAVED_TIMEOUT: Duration = Duration::from_secs(1);
+/// Between two tries at the saved addresses of a computer that isn't
+/// connected.
+const SAVED_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 /// How long a computer may take to wake up before it is said not to.
 pub(crate) const WAKING_FOR: Duration = Duration::from_secs(150);
 /// How long "didn't wake up" is said afterwards.
@@ -427,6 +434,8 @@ pub(crate) struct Inner {
     pub(crate) screen_host: bool,
     /// Where the internet endpoint binds.
     internet_bind: Mutex<Bind>,
+    /// Which proxies the internet goes through.
+    internet_proxies: Mutex<crate::bridge::Lookup>,
     /// Reaching paired computers over the internet, while turned on.
     internet: Mutex<Option<Arc<Internet>>>,
     /// Why the internet couldn't be turned on, if it couldn't.
@@ -472,6 +481,9 @@ pub(crate) struct State {
     /// When each computer connected over the internet was last tried on the
     /// local network, and where.
     tried_lan: HashMap<DeviceId, (Instant, Vec<SocketAddr>)>,
+    /// When the saved addresses of each computer not connected were last
+    /// tried.
+    tried_saved: HashMap<DeviceId, Instant>,
     /// Paired computers whose screens show here: what each stream carries.
     pub(crate) streams: HashMap<DeviceId, Streaming>,
 }
@@ -482,6 +494,22 @@ struct FoundComputer {
     fullname: String,
     /// The protocol it announced, if it did.
     protocol: Option<u16>,
+}
+
+/// Where to dial a computer on the local network.
+#[derive(Debug, Default, PartialEq)]
+struct Places {
+    /// Where discovery sees it, or it listened since this Otherdesk started.
+    near: Vec<SocketAddr>,
+    /// Where else it listened before, as kept on disk. It may be long gone
+    /// from there, with another computer in its place.
+    saved: Vec<SocketAddr>,
+}
+
+impl From<Vec<SocketAddr>> for Places {
+    fn from(near: Vec<SocketAddr>) -> Self {
+        Places { near, saved: Vec::new() }
+    }
 }
 
 /// A computer being dialed.
@@ -602,6 +630,7 @@ impl Node {
                 updates: HashMap::new(),
                 met: HashMap::new(),
                 tried_lan: HashMap::new(),
+                tried_saved: HashMap::new(),
                 streams: HashMap::new(),
             }),
             notify,
@@ -618,6 +647,8 @@ impl Node {
             stopped: AtomicBool::new(false),
             screen_host,
             internet_bind: Mutex::new(if config.local_only { Bind::Loopback } else { Bind::Everywhere }),
+            // Tests go by their own, not this computer's.
+            internet_proxies: Mutex::new(if cfg!(test) { Arc::new(|_| Vec::new()) } else { system_proxies() }),
             internet: Mutex::new(None),
             internet_error: Mutex::new(None),
         });
@@ -1203,18 +1234,44 @@ impl State {
         addrs
     }
 
-    /// Paired computers not connected nor being dialed, and where to dial
-    /// on the local network; `online` says whether they can be dialed over
-    /// the internet: where they said, or at their meeting point when it is
-    /// time to look there again.
-    fn to_redial(&self, online: bool) -> Vec<(DeviceId, Vec<SocketAddr>)> {
-        self.paired
-            .iter()
-            .filter(|(id, _)| !self.sessions.contains_key(id) && !self.dialing.contains_key(id))
-            .map(|(id, p)| (id, self.addrs_of(&id), online && (p.internet.is_some() || self.meeting_due(&id))))
-            .filter(|(_, addrs, online)| !addrs.is_empty() || *online)
-            .map(|(id, addrs, _)| (id, addrs))
-            .collect()
+    /// Where else paired computer `id` listened before, latest first: all
+    /// there is after a restart, where discovery doesn't get through.
+    fn saved_addrs_of(&self, id: &DeviceId) -> Vec<SocketAddr> {
+        let near = self.addrs_of(id);
+        let saved = self.paired.get(id).map(|p| p.addrs.as_slice()).unwrap_or_default();
+        saved.iter().filter(|addr| !near.contains(addr)).copied().collect()
+    }
+
+    /// Where to dial computer `id` on the local network now, if it is
+    /// paired, not connected and not being dialed. Its saved addresses are
+    /// there once every [`SAVED_EVERY`], and kept as tried. `online` says
+    /// whether the internet is on: it may then be dialed there even with
+    /// nowhere to dial here, where it said, or at their meeting point when
+    /// it is time to look there again.
+    fn redial_due(&mut self, id: &DeviceId, online: bool) -> Option<Places> {
+        if self.sessions.contains_key(id) || self.dialing.contains_key(id) {
+            return None;
+        }
+        let paired = self.paired.get(id)?;
+        let online = online && (paired.internet.is_some() || self.meeting_due(id));
+        let near = self.addrs_of(id);
+        let mut saved = self.saved_addrs_of(id);
+        if self.tried_saved.get(id).is_some_and(|at| at.elapsed() < SAVED_EVERY) {
+            saved.clear();
+        }
+        if near.is_empty() && saved.is_empty() && !online {
+            return None;
+        }
+        if !saved.is_empty() {
+            self.tried_saved.insert(*id, Instant::now());
+        }
+        Some(Places { near, saved })
+    }
+
+    /// [`State::redial_due`] for every paired computer.
+    fn redials_due(&mut self, online: bool) -> Vec<(DeviceId, Places)> {
+        let ids: Vec<DeviceId> = self.paired.iter().map(|(id, _)| id).collect();
+        ids.into_iter().filter_map(|id| Some((id, self.redial_due(&id, online)?))).collect()
     }
 }
 
@@ -1249,6 +1306,7 @@ impl State {
         self.updates.remove(id);
         self.met.remove(id);
         self.tried_lan.remove(id);
+        self.tried_saved.remove(id);
         self.problems.remove(id);
         self.paired.remove(id)
     }
@@ -1326,14 +1384,18 @@ impl State {
 
     /// Where to try paired computer `id` on the local network now, when it
     /// is connected over the internet and may be on this network too:
-    /// discovery sees it here, or it listened here when last connected on
-    /// it. Each place is tried once every [`LAN_EVERY`]; somewhere new, at
+    /// discovery sees it here, or it listened here when connected on it
+    /// before. Each place is tried once every [`LAN_EVERY`]; somewhere new, at
     /// once. Kept as tried.
     fn lan_due(&mut self, id: &DeviceId) -> Option<Vec<SocketAddr>> {
         let over_internet =
             self.sessions.get(id).is_some_and(|s| s.phase == Phase::Connected && s.route == Route::Internet);
-        let addrs = self.addrs_of(id);
-        if !over_internet || addrs.is_empty() {
+        if !over_internet {
+            return None;
+        }
+        let mut addrs = self.addrs_of(id);
+        addrs.extend(self.saved_addrs_of(id));
+        if addrs.is_empty() {
             return None;
         }
         if self.tried_lan.get(id).is_some_and(|(at, tried)| at.elapsed() < LAN_EVERY && *tried == addrs) {
@@ -1487,7 +1549,8 @@ fn start_internet(inner: &Arc<Inner>) {
         }),
     };
     let bind = *lock(&inner.internet_bind);
-    match Internet::start(&inner.me, servers, bind, handlers) {
+    let proxies = lock(&inner.internet_proxies).clone();
+    match Internet::start(&inner.me, servers, bind, proxies, handlers) {
         Ok(internet) => *lock(&inner.internet) = Some(internet),
         Err(e) => {
             eprintln!("otherdesk: can't reach the internet: {e}");
@@ -1567,10 +1630,10 @@ fn upkeep_loop(inner: Weak<Inner>) {
         let (to_dial, closer) = {
             let mut st = node.state();
             st.sessions.values_mut().for_each(ping);
-            (st.to_redial(online), st.lans_due())
+            (st.redials_due(online), st.lans_due())
         };
-        for (id, addrs) in to_dial {
-            dial(&node, Some(id), addrs);
+        for (id, places) in to_dial {
+            dial(&node, Some(id), places);
         }
         for (id, addrs) in closer {
             dial_lan(&node, id, addrs);
@@ -1648,7 +1711,7 @@ fn on_found(inner: &Arc<Inner>, found: Found) {
                 st.found.insert(id, FoundComputer { name, addrs, fullname, protocol });
                 // Connected over the internet, and here on this network too.
                 let closer = st.lan_due(&id).map(|addrs| (id, addrs));
-                (st.to_redial(online).into_iter().find(|(redial, _)| *redial == id), closer)
+                (st.redial_due(&id, online).map(|places| (id, places)), closer)
             }
             Found::Down { fullname } => {
                 st.found.retain(|_, f| f.fullname != fullname);
@@ -1656,8 +1719,8 @@ fn on_found(inner: &Arc<Inner>, found: Found) {
             }
         }
     };
-    if let Some((id, addrs)) = dial_now {
-        dial(inner, Some(id), addrs);
+    if let Some((id, places)) = dial_now {
+        dial(inner, Some(id), places);
     }
     if let Some((id, addrs)) = closer {
         dial_lan(inner, id, addrs);
@@ -1666,8 +1729,12 @@ fn on_found(inner: &Arc<Inner>, found: Found) {
 }
 
 /// Tries each address in turn on a background thread; the first where `id`
-/// (or anyone, with `None`) answers becomes the connection.
-fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
+/// (or anyone, with `None`) answers becomes the connection. A paired computer
+/// that isn't at the near ones is dialed over the internet, and at the saved
+/// ones: those last, so that old addresses don't hold up the internet, unless
+/// this computer can't use it.
+fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, places: impl Into<Places>) {
+    let Places { near, saved } = places.into();
     let this = Dial {
         number: inner.next_serial.fetch_add(1, Ordering::SeqCst),
         cancelled: Arc::default(),
@@ -1687,45 +1754,76 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
     let inner = inner.clone();
     spawn("otherdesk-dial", move || {
         let over = || this.cancelled() || inner.stopped.load(Ordering::SeqCst);
+        // An address that answers may still be the wrong machine (another
+        // network's 192.168.0.x, a computer that took its address since, or
+        // ourselves); then try the next.
+        let at = |addr: &SocketAddr, within: Duration| {
+            TcpStream::connect_timeout(addr, within)
+                .map_err(Error::from)
+                .and_then(|tcp| {
+                    let dial = Some(&this);
+                    run_connection(&inner, tcp, Origin { dialed: true, expected: id, dial, ..Default::default() })
+                })
+                .map_err(|e| Problem::of(&e))
+        };
+        let at_near = || {
+            let mut problem = Problem::Unreachable;
+            for addr in &near {
+                if over() || this.begun() {
+                    break;
+                }
+                match at(addr, CONNECT_TIMEOUT) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => problem = problem.or(e),
+                }
+            }
+            Err(problem)
+        };
+        // Whether the internet may be of use now: it is on, and its relay
+        // isn't out of reach.
+        let online = || inner.internet().is_some_and(|internet| !matches!(internet.reach(), Reach::Failing(_)));
+        let internet_first = online();
+        let at_saved = || {
+            let mut problem = Problem::Unreachable;
+            // Discovery sees it somewhere else meanwhile: dialed there next.
+            let seen = || id.is_some_and(|id| inner.state().addrs_of(&id).iter().any(|addr| !near.contains(addr)));
+            for addr in &saved {
+                // And once the internet is back, it comes first again.
+                if over() || this.begun() || seen() || (!internet_first && online()) {
+                    break;
+                }
+                match at(addr, SAVED_TIMEOUT) {
+                    Ok(()) => return Ok(()),
+                    // To be expected of an old address: nothing to tell.
+                    Err(Problem::DifferentComputer) => {}
+                    Err(e) => problem = problem.or(e),
+                }
+            }
+            Err(problem)
+        };
+        let at_internet = || match id {
+            Some(id) if !over() && !this.begun() => dial_online(&inner, id, &this),
+            _ => Err(Problem::Unreachable),
+        };
+        let mut ways: [&dyn Fn() -> std::result::Result<(), Problem>; 3] = [&at_near, &at_saved, &at_internet];
+        if internet_first {
+            ways.swap(1, 2);
+        }
         let mut connected = false;
         let mut problem = Problem::Unreachable;
-        for addr in &addrs {
-            if over() {
-                break;
-            }
-            // An address that answers may still be the wrong machine (another
-            // network's 192.168.0.x, a computer that took its address since,
-            // or ourselves); then try the next.
-            let tried = TcpStream::connect_timeout(addr, CONNECT_TIMEOUT).map_err(Error::from).and_then(|tcp| {
-                let dial = Some(&this);
-                run_connection(&inner, tcp, Origin { dialed: true, expected: id, dial, ..Default::default() })
-            });
-            match tried {
+        for way in ways {
+            match way() {
                 Ok(()) => {
                     connected = true;
                     break;
                 }
-                Err(e) => problem = problem.or(Problem::of(&e)),
-            }
-            if this.begun() {
-                break;
-            }
-        }
-        // Not on this network: over the internet.
-        if let Some(id) = id
-            && !connected
-            && !this.begun()
-            && !over()
-        {
-            match dial_online(&inner, id, &this) {
-                Ok(()) => connected = true,
-                Err(online) => problem = problem.or(online),
+                Err(e) => problem = problem.or(e),
             }
         }
         let failed = (!connected && !over()).then_some(problem);
         if let (None, Some(problem)) = (id, &failed) {
             // No computer to say it of.
-            eprintln!("otherdesk: can't connect to {}: {problem}", addrs[0]);
+            eprintln!("otherdesk: can't connect to {}: {problem}", near[0]);
         }
         // Unless a newer dial marked it since (this one's connection was
         // made, and ended): that one takes it away when it's done.
@@ -1752,14 +1850,21 @@ fn dial(inner: &Arc<Inner>, id: Option<DeviceId>, addrs: Vec<SocketAddr>) {
 fn dial_lan(inner: &Arc<Inner>, id: DeviceId, addrs: Vec<SocketAddr>) {
     let inner = inner.clone();
     spawn("otherdesk-dial", move || {
+        // Not any more once it is unpaired, too.
+        let over_internet = || {
+            inner.state().sessions.get(&id).is_some_and(|s| s.route == Route::Internet)
+                && !inner.stopped.load(Ordering::SeqCst)
+        };
         for addr in addrs {
-            let over_internet = inner.state().sessions.get(&id).is_some_and(|s| s.route == Route::Internet);
-            if !over_internet || inner.stopped.load(Ordering::SeqCst) {
+            if !over_internet() {
                 return;
             }
             let Ok(tcp) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
                 continue;
             };
+            if !over_internet() {
+                return;
+            }
             // Another network's computer at that address, say: the next.
             if run_connection(&inner, tcp, Origin { dialed: true, expected: Some(id), ..Default::default() }).is_ok() {
                 return;
@@ -2270,8 +2375,7 @@ fn routes_to(inner: &Inner, id: DeviceId) -> Vec<Route> {
     if let Some(s) = st.sessions.get(&id).filter(|s| s.phase == Phase::Connected) {
         routes.push(s.route);
     }
-    let saved = st.paired.get(&id).map(|p| p.addrs.clone()).unwrap_or_default();
-    for addr in st.addrs_of(&id).into_iter().chain(saved) {
+    for addr in st.addrs_of(&id).into_iter().chain(st.saved_addrs_of(&id)) {
         if !routes.contains(&Route::Lan(addr)) {
             routes.push(Route::Lan(addr));
         }
@@ -2508,6 +2612,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// Keeps `n` from dialing `other` by itself, for tests that play `other`
+    /// and expect something else to arrive: it is marked as being dialed.
+    pub(crate) fn not_redialed(n: &Node, other: DeviceId) {
+        let dial = Dial { number: 0, cancelled: Arc::default(), begun: Arc::default() };
+        n.0.state().dialing.insert(other, dial);
+    }
+
     fn code_of(n: &Node, other: DeviceId) -> Option<PairingCode> {
         match status_of(n, other)? {
             Status::Pairing { code, .. } => Some(code),
@@ -2593,6 +2704,119 @@ pub(crate) mod tests {
                 && status_of(&a, b.id()) == Some(Status::Connected)
                 && status_of(&b, a.id()) == Some(Status::Connected)
         });
+    }
+
+    #[test]
+    fn after_a_restart_it_reconnects_where_the_other_was_saved_to_be() {
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        pair(&a, &b);
+        a.shutdown();
+        wait_for("B to notice", || status_of(&b, a.id()) == Some(Status::Paired));
+        // It listens on another port now, where B doesn't know to dial it.
+        let a2 = node(ha.path(), "desk-a");
+        assert!(a2.0.state().addrs_of(&b.id()).is_empty(), "nothing but the disk says where B is");
+        wait_for("A to reconnect by itself", || {
+            status_of(&a2, b.id()) == Some(Status::Connected) && status_of(&b, a2.id()) == Some(Status::Connected)
+        });
+        assert_eq!(a2.0.state().sessions.get(&b.id()).unwrap().initiator, a2.id());
+    }
+
+    #[test]
+    fn saved_addresses_that_lead_elsewhere_are_passed_over() {
+        let (ha, hb, hc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        let c = node(hc.path(), "desk-c");
+        pair(&a, &b);
+        a.shutdown();
+        wait_for("B to notice", || status_of(&b, a.id()) == Some(Status::Paired));
+        // Nothing answers at the latest; C has the one before; then B's.
+        let mut saved = PairedStore::load(ha.path()).unwrap();
+        saved.set_addrs(&b.id(), vec![NOWHERE, addr(&c), addr(&b)]).unwrap();
+
+        let a2 = node(ha.path(), "desk-a");
+        wait_for("A to reach B", || {
+            assert_eq!(status_of(&a2, c.id()), None, "A doesn't ask C to pair");
+            assert_eq!(status_of(&c, a2.id()), None);
+            status_of(&a2, b.id()) == Some(Status::Connected)
+        });
+        // The one that worked is tried first from now on.
+        wait_for("A to save it", || {
+            PairedStore::load(ha.path()).unwrap().get(&b.id()).unwrap().addrs == [addr(&b), NOWHERE, addr(&c)]
+        });
+    }
+
+    #[test]
+    fn a_computer_that_took_a_saved_address_is_not_a_problem() {
+        let (ha, hc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let c = node(hc.path(), "desk-c");
+        let b = DeviceId([7; 32]);
+        {
+            let mut st = a.0.state();
+            st.paired.insert(b, "desk-b".into()).unwrap();
+            st.paired.set_addrs(&b, vec![addr(&c)]).unwrap();
+        }
+        wait_for("A to try it", || problem_with(&a, b).is_some());
+        assert_eq!(problem_with(&a, b), Some(Problem::Unreachable));
+        assert_eq!(status_of(&a, c.id()), None);
+        assert_eq!(status_of(&c, a.id()), None);
+    }
+
+    #[test]
+    fn saved_addresses_are_tried_now_and_then_after_the_others() {
+        let home = tempfile::tempdir().unwrap();
+        let a = node(home.path(), "desk-a");
+        let b = DeviceId([7; 32]);
+        let at = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut st = a.0.state();
+        st.paired.insert(b, "desk-b".into()).unwrap();
+        // Nowhere to dial.
+        assert_eq!(st.redial_due(&b, false), None);
+
+        st.paired.set_addrs(&b, vec![at(1), at(2)]).unwrap();
+        let tried =
+            |near: &[SocketAddr], saved: &[SocketAddr]| Some(Places { near: near.to_vec(), saved: saved.to_vec() });
+        assert_eq!(st.redial_due(&b, false), tried(&[], &[at(1), at(2)]));
+        // Not again at once; where it was just now, yes, and only once.
+        assert_eq!(st.redial_due(&b, false), None);
+        st.last_addr.insert(b, at(1));
+        assert_eq!(st.redial_due(&b, false), tried(&[at(1)], &[]));
+        *st.tried_saved.get_mut(&b).unwrap() -= SAVED_EVERY;
+        assert_eq!(st.redial_due(&b, false), tried(&[at(1)], &[at(2)]));
+
+        // Forgotten, there is nowhere left; seen by discovery, neither.
+        st.forget(&b).unwrap();
+        assert_eq!(st.redial_due(&b, false), None);
+        let found =
+            FoundComputer { name: "desk-b".into(), addrs: vec![at(3)], fullname: String::new(), protocol: None };
+        st.found.insert(b, found);
+        assert_eq!(st.redial_due(&b, true), None);
+    }
+
+    #[test]
+    fn unpairing_ends_the_tries_at_saved_addresses() {
+        let home = tempfile::tempdir().unwrap();
+        let a = node(home.path(), "desk-a");
+        let b = DeviceId([7; 32]);
+        // The first keeps A waiting: it answers, and then says nothing.
+        let (first, second) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
+        {
+            let mut st = a.0.state();
+            st.paired.insert(b, "desk-b".into()).unwrap();
+            let addrs = vec![first.local_addr().unwrap(), second.local_addr().unwrap()];
+            st.paired.set_addrs(&b, addrs).unwrap();
+        }
+        let (held, _) = first.accept().unwrap();
+        a.unpair(b).unwrap();
+        drop(held);
+        first.set_nonblocking(true).unwrap();
+        second.set_nonblocking(true).unwrap();
+        std::thread::sleep(PING_EVERY + SAVED_EVERY);
+        assert!(first.accept().is_err() && second.accept().is_err(), "A goes on dialing it");
+        assert_eq!(status_of(&a, b), None);
     }
 
     #[test]
@@ -3335,12 +3559,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// Takes `n` off the local network `other` is on: it forgets where
-    /// `other` listens there and drops the connection to it.
+    /// An address where nothing answers, as a computer's old one does from
+    /// another network.
+    const NOWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
+
+    /// Takes `n` off the local network `other` is on, and drops the
+    /// connection to it. Both really are on this computer, where `other`
+    /// would still answer: the address `n` keeps for it leads nowhere
+    /// instead.
     fn leave_the_network(n: &Node, other: DeviceId) {
         let mut st = n.0.state();
         st.last_addr.clear();
         st.found.clear();
+        st.paired.set_addrs(&other, vec![NOWHERE]).unwrap();
         if let Some(session) = st.sessions.get(&other) {
             session.outbox.close();
         }
@@ -3388,6 +3619,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn saved_addresses_do_not_hold_up_the_internet() {
+        internet_despite_saved_addresses(true);
+    }
+
+    #[test]
+    fn saved_addresses_do_not_hold_up_the_internet_once_it_is_back() {
+        internet_despite_saved_addresses(false);
+    }
+
+    /// Restarts a computer whose saved addresses lead nowhere, and has it
+    /// connect over the internet: first dialing with it there (`online`), or
+    /// as soon as it runs, when the relay may still be out of reach.
+    fn internet_despite_saved_addresses(online: bool) {
+        let relay = relay();
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = node(ha.path(), "desk-a");
+        let b = node(hb.path(), "desk-b");
+        turn_internet_on(&a, &relay);
+        turn_internet_on(&b, &relay);
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+        part(&a, &b);
+        a.shutdown();
+        wait_for("B to notice", || !b.0.state().sessions.contains_key(&a.id()));
+        // Each answers and then says nothing: worse than not answering.
+        let holes: Vec<TcpListener> = (0..4).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        let mut saved = PairedStore::load(ha.path()).unwrap();
+        saved.set_addrs(&b.id(), holes.iter().map(|hole| hole.local_addr().unwrap()).collect()).unwrap();
+        // Only A dials, so that it is A's order that is seen.
+        not_redialed(&b, a.id());
+
+        let a2 = node(ha.path(), "desk-a");
+        if online {
+            not_redialed(&a2, b.id());
+            wait_for("the relay to take A", || a2.snapshot().me.internet == InternetStatus::Online);
+            a2.0.state().dialing.remove(&b.id());
+        }
+        connect_over_internet(&a2, &b);
+        for hole in &holes {
+            hole.set_nonblocking(true).unwrap();
+        }
+        assert!(holes[1..].iter().all(|hole| hole.accept().is_err()), "the internet waited for them");
+    }
+
+    #[test]
     fn where_nothing_gets_through_they_go_through_the_relay() {
         let relay = relay();
         let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -3411,12 +3687,58 @@ pub(crate) mod tests {
         wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("pelo relay".into())));
     }
 
+    /// As from inside a company: the relay's name means nothing on this
+    /// network, and the way out is a proxy that asks for the Windows sign-in.
+    #[cfg(windows)]
+    #[test]
+    fn copies_cross_a_company_proxy() {
+        use crate::bridge::testing::{Asks, FakeProxy};
+        let mut relay = relay();
+        let port = relay.url.trim_end_matches('/').rsplit_once(':').unwrap().1.to_owned();
+        relay.url = format!("https://relay.corp.invalid:{port}/");
+        let proxy = FakeProxy::start(Asks::Ntlm { closing: false });
+        let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (clip_a, clip_b) = (MemoryClipboard::new(), MemoryClipboard::new());
+        let a = node_with_clipboard(ha.path(), "desk-a", Some(clip_a.clone()));
+        let b = node_with_clipboard(hb.path(), "desk-b", Some(clip_b.clone()));
+        for n in [&a, &b] {
+            *lock(&n.0.internet_bind) = Bind::RelayOnly;
+            *lock(&n.0.internet_proxies) = proxy.lookup();
+            turn_internet_on(n, &relay);
+        }
+        pair(&a, &b);
+        wait_for("each to say how to reach it", || knows_how_to_reach(&a, b.id()) && knows_how_to_reach(&b, a.id()));
+        leave_the_network(&a, b.id());
+        leave_the_network(&b, a.id());
+        connect_over_internet(&a, &b);
+        clip_a.set(ClipData::Text("pelo proxy".into()));
+        wait_for("the copy to reach B", || clip_b.get() == Some(ClipData::Text("pelo proxy".into())));
+        clip_b.set(ClipData::Text("e de volta".into()));
+        wait_for("the copy to reach A", || clip_a.get() == Some(ClipData::Text("e de volta".into())));
+        assert!(proxy.opened.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn a_proxy_that_does_not_allow_the_relay_is_said() {
+        use crate::bridge::testing::{Asks, FakeProxy};
+        let home = tempfile::tempdir().unwrap();
+        let n = node(home.path(), "desk-a");
+        *lock(&n.0.internet_bind) = Bind::RelayOnly;
+        *lock(&n.0.internet_proxies) = FakeProxy::start(Asks::Forbids).lookup();
+        n.set_settings(Settings { internet: Some("https://relay.corp.invalid".into()), ..n.settings() }).unwrap();
+        let why = "can't reach relay.corp.invalid (this network's proxy didn't allow it: 403)";
+        wait_for("it to say so", || n.snapshot().me.internet == InternetStatus::Unreachable(why.into()));
+    }
+
     /// Takes both off the network they share, for good: neither finds the
     /// other there again.
     fn part(a: &Node, b: &Node) {
         let apart = |n: &Node, other: &Node| {
             let st = n.0.state();
-            !st.sessions.contains_key(&other.id()) && !st.dialing.contains_key(&other.id()) && st.last_addr.is_empty()
+            !st.sessions.contains_key(&other.id())
+                && !st.dialing.contains_key(&other.id())
+                && st.last_addr.is_empty()
+                && st.saved_addrs_of(&other.id()) == [NOWHERE]
         };
         wait_for("both to be apart", || {
             // One may have dialed the other back before that one left too.
@@ -3704,9 +4026,13 @@ pub(crate) mod tests {
         assert_eq!(st.lan_due(&b.id()), Some(vec![elsewhere, addr(&b)]));
         st.tried_lan.get_mut(&b.id()).unwrap().0 -= LAN_EVERY;
         assert!(st.lan_due(&b.id()).is_some());
-        // Nowhere on this network: nothing to try.
+        // As after a restart, unseen by discovery: where it is saved to have
+        // listened.
         st.found.clear();
         st.last_addr.clear();
+        assert_eq!(st.lan_due(&b.id()), Some(vec![addr(&b)]));
+        // Nowhere on this network: nothing to try.
+        st.paired.set_addrs(&b.id(), Vec::new()).unwrap();
         assert_eq!(st.lan_due(&b.id()), None);
         // Put back, so that the connection ends as it should.
         st.sessions.get_mut(&b.id()).unwrap().route = Route::Lan(addr(&b));
@@ -3793,6 +4119,7 @@ pub(crate) mod tests {
             st.paired.insert(b.id(), "desk-b".into()).unwrap();
             st.paired.remember_addr(&b.id(), addr(&b)).unwrap();
         }
+        not_redialed(&a, b.id());
         assert!(matches!(a.update_remote(b.id()).unwrap(), UpdateReply::Refused(_)));
         assert!(lock(&asked).is_empty());
     }
@@ -3813,6 +4140,7 @@ pub(crate) mod tests {
                 st.paired.insert(b_id, "desk-b".into()).unwrap();
                 st.paired.remember_addr(&b_id, b_addr).unwrap();
             }
+            not_redialed(&a, b_id);
             let other_version = std::thread::spawn(move || {
                 let (tcp, _) = listener.accept().unwrap();
                 let mut ch = secure::accept(tcp, &b).unwrap();
@@ -3853,6 +4181,7 @@ pub(crate) mod tests {
             st.paired.insert(b_id, "desk-b".into()).unwrap();
             st.paired.remember_addr(&b_id, listener.local_addr().unwrap()).unwrap();
         }
+        not_redialed(&a, b_id);
         // An old one says hello, can't read `Update` and hangs up.
         let old = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();

@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-pub use otherdesk_proto::{Acceleration, Engine, Monitor, PointerShape, Side, VideoCodec, VideoFormat};
+pub use otherdesk_proto::{Acceleration, Engine, Monitor, OwnMonitors, PointerShape, Side, VideoCodec, VideoFormat};
 
 use crate::desktops::DesktopId;
 use crate::input::{Held, InputEvent, InputInjector, InputSink, Shortcut};
@@ -129,6 +129,18 @@ impl Decoding {
         let _ = until;
         true
     }
+}
+
+/// A virtual display, for a stream. Once let go of it stays on a while, for
+/// the watcher to come back to.
+pub trait HeldDisplay: Send + Sync {
+    /// Which of the monitors it is, as [`Screens::capture`] numbers them;
+    /// `None` if it can't tell.
+    fn monitor(&self) -> Option<usize>;
+    /// Whether the watcher looks at it now, as it does at first.
+    fn watched(&self, yes: bool);
+    /// It was turned off: nobody watched, and someone uses this computer.
+    fn gone(&self) -> bool;
 }
 
 /// This computer's screen, as it changes.
@@ -492,6 +504,17 @@ pub trait Screens: Send + Sync {
     fn viewer(&self, title: &str, desktop: Option<&DesktopId>) -> Result<Arc<dyn Viewer>>;
     /// Replays another computer's input on this screen.
     fn injector(&self) -> Result<Box<dyn InputInjector>>;
+    /// Gives this computer a virtual display of `size` at `hz` for a
+    /// stream, its own monitors as `own` says. Streams that ask at the same
+    /// time share one. An error, with everything as it was, where it can't.
+    fn virtual_display(&self, _size: (u32, u32), _hz: u32, _own: OwnMonitors) -> Result<Box<dyn HeldDisplay>> {
+        Err(PlatformError::Unsupported)
+    }
+    /// For a stream that shows this computer's own monitors: takes away a
+    /// virtual display kept for one who may come back. True if it did.
+    fn own_monitors(&self) -> bool {
+        false
+    }
     /// A picture of each monitor (as [`Capture::monitors`] numbers them),
     /// made smaller to fit in `most`, pointer left out: cheap enough to
     /// take a few times a second next to a [`Capture`], without disturbing
@@ -999,6 +1022,17 @@ struct MemoryScreensState {
     /// Captures of the screen open now, and whether there can be only one.
     captures: usize,
     one_capture: bool,
+    /// Whether it has the virtual display driver, the displays asked of it
+    /// (width, height, Hz, own monitors), oldest first, and how many are
+    /// held now.
+    virtual_driver: bool,
+    virtual_displays: Vec<(u32, u32, u32, OwnMonitors)>,
+    virtual_held: usize,
+    virtual_watched: bool,
+    virtual_gone: bool,
+    own_monitors: usize,
+    /// The monitors captures were asked for, oldest first.
+    captured: Vec<Option<usize>>,
 }
 
 impl MemoryScreens {
@@ -1049,6 +1083,40 @@ impl MemoryScreens {
         self.lock().one_capture = true;
     }
 
+    /// Installs the virtual display driver on this "computer".
+    pub fn install_virtual_display(&self) {
+        self.lock().virtual_driver = true;
+    }
+
+    /// The virtual displays asked of it so far (width, height, Hz, own
+    /// monitors), and how many are held now.
+    pub fn virtual_displays(&self) -> (Vec<(u32, u32, u32, OwnMonitors)>, usize) {
+        let st = self.lock();
+        (st.virtual_displays.clone(), st.virtual_held)
+    }
+
+    /// Whether someone looks at its virtual display.
+    pub fn virtual_display_watched(&self) -> bool {
+        self.lock().virtual_watched
+    }
+
+    /// The monitor each capture was asked for so far, `None` for the main
+    /// one.
+    pub fn captured(&self) -> Vec<Option<usize>> {
+        self.lock().captured.clone()
+    }
+
+    /// Someone sits down at this "computer", which takes the virtual
+    /// display away.
+    pub fn use_here(&self) {
+        self.lock().virtual_gone = true;
+    }
+
+    /// How many streams asked for its own monitors.
+    pub fn own_monitors_asked(&self) -> usize {
+        self.lock().own_monitors
+    }
+
     /// Plugs its speakers in, or pulls them out for the next to use them.
     pub fn plug_speakers(&self, there: bool) {
         self.lock().no_speakers = !there;
@@ -1065,13 +1133,15 @@ impl MemoryScreens {
 }
 
 impl Screens for MemoryScreens {
-    fn capture(&self, _monitor: Option<usize>) -> Result<Box<dyn Capture>> {
+    fn capture(&self, monitor: Option<usize>) -> Result<Box<dyn Capture>> {
         let mut st = self.lock();
+        st.captured.push(monitor);
         if st.one_capture && st.captures > 0 {
             return Err(PlatformError::Os("the screen is captured already".into()));
         }
         st.captures += 1;
-        Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None, holds_mode: false }))
+        let showing = monitor.unwrap_or(0);
+        Ok(Box::new(MemoryCapture { screens: self.clone(), seen: 0, frame: None, holds_mode: false, showing }))
     }
 
     fn encoder(&self, _width: u32, _height: u32, options: &VideoOptions) -> Result<Box<dyn Encoder>> {
@@ -1102,6 +1172,22 @@ impl Screens for MemoryScreens {
 
     fn injector(&self) -> Result<Box<dyn InputInjector>> {
         Ok(Box::new(MemoryInjector(self.clone(), Held::default())))
+    }
+
+    fn virtual_display(&self, (width, height): (u32, u32), hz: u32, own: OwnMonitors) -> Result<Box<dyn HeldDisplay>> {
+        let mut st = self.lock();
+        if !st.virtual_driver {
+            return Err(PlatformError::NotInstalled("The virtual display"));
+        }
+        st.virtual_displays.push((width, height, hz, own));
+        st.virtual_held += 1;
+        (st.virtual_watched, st.virtual_gone) = (true, false);
+        Ok(Box::new(MemoryVirtualDisplay(self.clone())))
+    }
+
+    fn own_monitors(&self) -> bool {
+        self.lock().own_monitors += 1;
+        false
     }
 
     fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<Frame>> {
@@ -1178,11 +1264,35 @@ impl Drop for MemoryInjector {
     }
 }
 
+struct MemoryVirtualDisplay(MemoryScreens);
+
+impl HeldDisplay for MemoryVirtualDisplay {
+    /// Right of its only other monitor.
+    fn monitor(&self) -> Option<usize> {
+        Some(1)
+    }
+
+    fn watched(&self, yes: bool) {
+        self.0.lock().virtual_watched = yes;
+    }
+
+    fn gone(&self) -> bool {
+        self.0.lock().virtual_gone
+    }
+}
+
+impl Drop for MemoryVirtualDisplay {
+    fn drop(&mut self) {
+        self.0.lock().virtual_held -= 1;
+    }
+}
+
 struct MemoryCapture {
     screens: MemoryScreens,
     seen: u64,
     frame: Option<Frame>,
     holds_mode: bool,
+    showing: usize,
 }
 
 impl Drop for MemoryCapture {
@@ -1196,6 +1306,10 @@ impl Drop for MemoryCapture {
 }
 
 impl Capture for MemoryCapture {
+    fn showing(&self) -> usize {
+        self.showing
+    }
+
     fn next(&mut self, timeout: Duration) -> Result<bool> {
         let st = self.screens.lock();
         if st.changes == self.seen {

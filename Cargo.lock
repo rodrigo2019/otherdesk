@@ -2806,6 +2806,7 @@ dependencies = [
  "rustls-cert-file-reader",
  "rustls-cert-reloadable-resolver",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -4119,7 +4120,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4131,7 +4132,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-app"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "otherdesk-core",
  "otherdesk-proto",
@@ -4145,8 +4146,9 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
+ "base64 0.22.1",
  "dirs",
  "if-addrs 0.16.0",
  "iroh",
@@ -4155,6 +4157,7 @@ dependencies = [
  "otherdesk-platform",
  "otherdesk-proto",
  "png",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -4166,7 +4169,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-platform"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -4182,7 +4185,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-proto"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4192,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "otherdesk-update"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "otherdesk-platform",
  "serde_json",

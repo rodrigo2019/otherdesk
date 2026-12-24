@@ -16,6 +16,9 @@ untick:
 - **the Otherdesk service**, so paired computers can use this one locked, on
   the sign-in screen and on administrator prompts (see
   [the service](#locked-signing-in-uac-prompts-the-service));
+- **the virtual display driver** (x64 only, unticked at first), to show this
+  computer at the exact size of the screen it is watched on (see
+  [Virtual display](#virtual-display));
 - **starting with Windows**, in the tray;
 - **[WinFsp](https://winfsp.dev)**, for other computers' files in Explorer,
   offered only where it isn't installed yet.
@@ -136,6 +139,12 @@ there tries an address you type, such as `192.168.1.20` (add the port, as in
 `192.168.1.20:50000`, when the other computer shows another than 47480 under
 *This computer*).
 
+Once paired, you don't need to type it again. Otherdesk keeps the last four
+addresses where each paired computer was on the local network, and looks for it
+there every few seconds, also after a restart and where computers can't find
+each other automatically. If its address changed meanwhile and it still isn't
+found, connect by address once more.
+
 ## Over the internet
 
 Pair two computers once on the same local network; after that they can find
@@ -165,6 +174,25 @@ on the relay that only the two of them can work out from their pairing. Both
 need the same protocol, with the internet on through the same servers.
 Until they have met, the computer says under its name that it is being looked
 for.
+
+### Behind a company's proxy
+
+Where the internet is only reached through a proxy, Otherdesk uses the one
+Windows is set to use, and signs in to it with your Windows account if it asks.
+There is nothing to set up. Computers then talk through the relay, over HTTPS,
+which is plenty for the clipboard; the screen is slower than on a direct
+connection.
+
+The proxy still decides what it lets through. When it turns the relay away, the
+line under **Over the internet** says so, and only whoever runs the proxy can
+allow it. Some block number 0's public servers; ask them to allow yours, and
+whether sharing a clipboard with a computer of your own is fine there. A proxy
+that asks for a password of its own isn't supported.
+
+A VPN may also cut a computer off from others on the same network. They then
+need the internet to reach each other, even side by side. When the VPN
+disconnects, or whoever runs it lets the other computer's address through, they
+go back to the local network by themselves.
 
 Under **Paired computers**, a connected computer says whether it's on the
 **Local network** or on the internet, directly or through the relay. A computer
@@ -460,8 +488,11 @@ defaults for frame rate and color, set those two controls to **Auto**.
   if the connection or decoder falls behind. **Normal** allows two and
   **Smoothest** three, trading extra delay for steadier motion.
 - **Resolution**: **Match this screen** asks the other computer to match
-  this screen's shape while you're watching. **Keep theirs** leaves the
-  remote monitor alone. In either case the picture can be resized to fit.
+  this screen's shape while you're watching. **Virtual display** shows it at
+  this screen's exact size and refresh rate instead, on an extra monitor
+  (see [Virtual display](#virtual-display)). **Keep theirs** leaves the
+  remote monitor alone. With the first and the last, the picture can be
+  resized to fit.
 
 In `otherdesk run`, type `settings` to see your choices. For example, type
 `profile smooth` and then `fps 60` to favor motion but cap it at 60 fps.
@@ -475,8 +506,58 @@ chroma auto|4:4:4|4:2:0
 acceleration auto|off
 codec auto|h264|hevc|av1
 delay 1|2|3
-resolution match|keep
+resolution match|virtual|keep
+monitors unchanged|secondary|off
 ```
+
+#### Virtual display
+
+A computer whose monitor has fewer pixels than this screen looks soft here:
+its picture is enlarged to fit. With **Resolution** on **Virtual display**, it
+shows itself on a monitor that exists only in Windows, with this screen's size
+and refresh rate, so each of its pixels is one pixel here, with no black bars.
+
+- The other computer needs the virtual display driver, a box in its setup
+  that starts unticked, and the Otherdesk service. The driver is
+  [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver),
+  which Otherdesk doesn't make; Windows asks whether you trust its signer,
+  SignPath Foundation. It is offered on x64 computers only: on ARM ones it
+  has been reported not to install or not to show its monitor. This computer
+  needs nothing extra, whatever its processor.
+- **Their own monitors**, which shows under **Resolution** once **Virtual
+  display** is chosen, says what the other computer's monitors do meanwhile:
+  - **Unchanged**: nothing changes on them. The virtual display is one more
+    monitor, to the right of theirs, and starts with only the wallpaper: the
+    taskbar and new windows stay on their main one, unless Windows there is
+    set to show the taskbar on all displays. Suits using both computers side
+    by side.
+  - **Secondary** (at first): they stay on, but the virtual display is the
+    main one, with the taskbar and new windows. Windows open on the others
+    stay there; change monitor to see them.
+  - **Off**: they turn off, and every window is on the virtual display. Suits
+    being away from that computer. Its screens stay black for whoever
+    is there until you leave.
+- When you leave, it waits for you for up to 10 minutes, so coming back takes
+  no longer than usual. With **Secondary** and **Off** it goes away sooner if
+  someone uses that computer's mouse or keyboard while nobody watches: its
+  windows move to a monitor they can see, and the monitors and the taskbar go
+  back to how they were. With **Unchanged** it stays the 10 minutes.
+- If the screen host or the service stops halfway, it goes away by itself. If
+  it ever stays, run `otherdesk virtual-display off` there as administrator.
+- Everything may look small the first time: set the scale in the other
+  computer's Settings → Display while you watch it. Windows remembers it for
+  the virtual display.
+- While two computers watch at once, the size and the choice for the monitors
+  of the first one stay.
+- Where the virtual display can't be used, the screen shows anyway, matched or
+  not as chosen before, and **Connections** says why.
+- While it is on, any program on that computer can send the driver commands,
+  such as to change how many virtual displays there are. Otherdesk doesn't use
+  that way in, but can't close it.
+
+`otherdesk virtual-display status` says whether it is installed and on, and
+`otherdesk virtual-display uninstall`, as administrator, removes the driver.
+Uninstalling Otherdesk removes it too, if Otherdesk installed it.
 
 #### What makes it sharp
 

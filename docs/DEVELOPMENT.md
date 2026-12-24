@@ -337,8 +337,21 @@ later:
 
 It builds both setups, each for its own processor whatever this computer's is
 (`-Architecture x64` or `arm64` for one), downloads WinFsp's installer once into
-`installer\deps` (checked against a pinned SHA-256) and writes the setups to
+`installer\deps`, and the virtual display driver for the x64 setup (each
+checked against a pinned SHA-256), and writes the setups to
 `dist\installer`. `installer\art\generate.py` draws the wizard's images.
+
+### Trying the virtual display
+
+`crates/otherdesk-platform/examples/virtual_display.rs` turns it on and off on
+a real x64 computer, once for each thing its own monitors can do meanwhile,
+kills the program that has it on, and checks that the monitors are as before
+each time. They may flicker. With the driver installed and nobody watching, as
+administrator:
+
+```powershell
+cargo run --release -p otherdesk-platform --example virtual_display -- test 2880x1800@120
+```
 
 ## Releasing
 

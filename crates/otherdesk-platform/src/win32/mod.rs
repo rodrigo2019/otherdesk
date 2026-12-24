@@ -12,6 +12,7 @@ pub(crate) mod keymap;
 pub(crate) mod net;
 pub(crate) mod notch;
 pub(crate) mod pacing;
+pub(crate) mod proxy;
 pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod shell;
@@ -19,6 +20,7 @@ mod sidebar;
 mod sound;
 pub(crate) mod stats;
 pub(crate) mod viewer;
+pub(crate) mod virtual_display;
 mod virtual_files;
 pub(crate) mod winfsp;
 
@@ -30,7 +32,10 @@ use arboard::{Error as ClipError, ImageData};
 use crate::Result;
 use crate::clipboard::{ClipData, Clipboard, FileSource, FilesPut, Image, VirtualFile, os_error};
 use crate::desktops::DesktopId;
-use crate::screen::{Acceleration, Capture, Decoder, Encoder, Screens, VideoCodec, VideoFormat, VideoOptions, Viewer};
+use crate::screen::{
+    Acceleration, Capture, Decoder, Encoder, HeldDisplay, OwnMonitors, Screens, VideoCodec, VideoFormat, VideoOptions,
+    Viewer,
+};
 
 pub(crate) struct WindowsClipboard {
     inner: arboard::Clipboard,
@@ -166,6 +171,16 @@ impl Screens for WindowsScreens {
 
     fn injector(&self) -> Result<Box<dyn crate::input::InputInjector>> {
         Ok(Box::new(input::SendInputInjector::default()))
+    }
+
+    fn virtual_display(&self, (width, height): (u32, u32), hz: u32, own: OwnMonitors) -> Result<Box<dyn HeldDisplay>> {
+        // Video needs even sides.
+        let mode = virtual_display::Mode { width: width & !1, height: height & !1, hz: hz.clamp(24, 240) };
+        Ok(Box::new(virtual_display::hold(mode, own)?))
+    }
+
+    fn own_monitors(&self) -> bool {
+        virtual_display::let_go()
     }
 
     fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<crate::screen::Frame>> {

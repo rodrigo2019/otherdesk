@@ -424,6 +424,8 @@ impl StreamMeter {
                 Fallback::Decoder => "decoder failed",
                 Fallback::Throughput => "codec too slow",
                 Fallback::Lossless => "lossless unavailable",
+                Fallback::NoVirtualDisplay => "the virtual display needs its driver and the Otherdesk service there",
+                Fallback::VirtualDisplay => "virtual display unavailable",
             }),
             limited_by: host.limited_by.map(|why| match why {
                 StreamLimit::Refresh => "refresh rate",

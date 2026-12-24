@@ -281,6 +281,26 @@ pub enum Engine {
     Mixed,
 }
 
+/// What a computer's own monitors do while it shows on a virtual display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OwnMonitors {
+    /// Nothing changes on them, the main one included: the virtual display
+    /// is one more.
+    Unchanged,
+    /// They stay on, but the virtual display is the main one, with the
+    /// taskbar and new windows.
+    #[default]
+    Secondary,
+    /// They turn off: everything is on the virtual display.
+    Off,
+}
+
+impl OwnMonitors {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamTuning {
@@ -290,6 +310,14 @@ pub struct StreamTuning {
     pub acceleration: Acceleration,
     pub preferred: Option<VideoCodec>,
     pub refresh_hz: Option<u32>,
+    /// Show the computer on a virtual display of the watcher's size and
+    /// `refresh_hz`. A computer that can't, or an older one, goes by
+    /// `match_screen`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_display: bool,
+    /// With `virtual_display`.
+    #[serde(skip_serializing_if = "OwnMonitors::is_default")]
+    pub own_monitors: OwnMonitors,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -311,6 +339,11 @@ pub enum Fallback {
     Decoder,
     Throughput,
     Lossless,
+    /// The virtual display asked for needs its driver and the Otherdesk
+    /// service there. Like the next one, told only to who asked for it.
+    NoVirtualDisplay,
+    /// It couldn't be turned on.
+    VirtualDisplay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

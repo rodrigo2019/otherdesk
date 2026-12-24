@@ -15,9 +15,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
     Acceleration, Adaptive, Chroma, Computer, DesktopId, DeviceId, DriveState, Event, FrameRate, InternetStatus, Link,
-    Node, NodeConfig, RemoteUpdate, Settings, Status, StreamProfile, StreamQuality, StreamSettings, Streaming,
-    UpdateReply, VideoCodec, Wake, computer_name, default_home, human_bytes, megabits, millis, service, system_screens,
-    wake_paired,
+    Node, NodeConfig, OwnMonitors, RemoteUpdate, Settings, Status, StreamProfile, StreamQuality, StreamSettings,
+    Streaming, UpdateReply, VideoCodec, Wake, computer_name, default_home, human_bytes, megabits, millis, service,
+    system_screens, virtual_display, wake_paired,
 };
 
 #[derive(Parser)]
@@ -52,6 +52,12 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// The virtual display (Windows, x64), for showing this computer at the
+    /// exact size of the screen it is watched on.
+    VirtualDisplay {
+        #[command(subcommand)]
+        action: VirtualDisplayAction,
+    },
     /// Wake a paired computer up (Wake-on-LAN), by name.
     Wake {
         /// Its name, or how it starts.
@@ -66,6 +72,22 @@ enum Command {
         #[arg(long)]
         port: Option<u16>,
     },
+}
+
+#[derive(Subcommand)]
+enum VirtualDisplayAction {
+    /// Install its driver; needs an administrator's prompt.
+    Install {
+        /// The driver's `.inf` file.
+        inf: PathBuf,
+    },
+    /// Turn it off and remove its driver; needs an administrator's prompt.
+    Uninstall,
+    /// Turn it off, if something left it on, and the monitors back on;
+    /// needs an administrator's prompt.
+    Off,
+    /// Whether it is installed and on.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -118,7 +140,10 @@ commands:
   acceleration A     auto or off for troubleshooting
   delay 1|2|3        pictures on their way at once: 1 shows each soonest, 3 is smoothest
   codec C            the codec to ask for: auto, h264, hevc or av1
-  resolution match|keep  switch the other computer's monitor to suit this screen while shown here, or not
+  resolution match|virtual|keep  switch the other computer's monitor to suit this screen while
+                     shown here, show it on a virtual display of this screen's size, or neither
+  monitors unchanged|secondary|off  with the virtual display, the other computer's own
+                     monitors: as always, on but not the main one, or off
   hear on|off        play the other computer's sound here while its screen shows
   stats on|off       keep the connection's stats in a corner of the other computer's screen
   diagnostics        show live stream details and any fallback
@@ -131,6 +156,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Run { port, name, no_clipboard, local } => run(port, name, no_clipboard, local),
         Command::Service { action } => service_command(action),
+        Command::VirtualDisplay { action } => virtual_display_command(action),
         Command::Wake { computer } => match wake_paired(&default_home(), &computer) {
             Ok(woken) => {
                 println!("sent {} the packets that wake it up", woken.name);
@@ -146,6 +172,43 @@ fn main() -> Result<()> {
         },
         Command::ScreenHost { home, port } => screen_host(home, port),
     }
+}
+
+fn virtual_display_command(action: VirtualDisplayAction) -> Result<()> {
+    use virtual_display::State;
+    let state = virtual_display::state().context("could not look for the virtual display")?;
+    match action {
+        VirtualDisplayAction::Install { inf } => match state {
+            // Setup may ask again.
+            State::Off | State::On => println!("already installed"),
+            State::NotInstalled | State::SomeoneElses => {
+                virtual_display::install(&inf).context("could not install the virtual display")?;
+                println!("installed");
+            }
+        },
+        VirtualDisplayAction::Uninstall => match state {
+            State::NotInstalled => println!("not installed"),
+            State::SomeoneElses => println!("left alone: another program installed it"),
+            State::Off | State::On => {
+                virtual_display::uninstall().context("could not remove the virtual display")?;
+                println!("removed");
+            }
+        },
+        VirtualDisplayAction::Off => {
+            let was_on = virtual_display::put_monitors_back().context("could not turn the virtual display off")?;
+            println!("{}", if was_on { "turned off" } else { "it wasn't on" });
+        }
+        VirtualDisplayAction::Status => println!(
+            "virtual display: {}",
+            match state {
+                State::NotInstalled => "not installed",
+                State::SomeoneElses => "installed by another program, which Otherdesk leaves alone",
+                State::Off => "installed, off",
+                State::On => "on",
+            }
+        ),
+    }
+    Ok(())
 }
 
 fn service_command(action: ServiceAction) -> Result<()> {
@@ -193,6 +256,12 @@ fn screen_host(home: PathBuf, port: Option<u16>) -> Result<()> {
         // setup runs with nobody there to let it.
         updater: Some(Arc::new(move |who: &str| reply(otherdesk_update::unattended::update(&for_updates), who))),
     };
+    // A screen host that ended without its goodbyes left it on.
+    match virtual_display::put_monitors_back() {
+        Ok(true) => eprintln!("turned off a virtual display left on"),
+        Ok(false) => {}
+        Err(e) => eprintln!("the virtual display: {e}"),
+    }
     let node = Node::start_screen_host(config).context("could not start the screen host")?;
     eprintln!("screen host for {} listening on port {}", home.display(), node.port());
     // Setup closed the person's Otherdesk to update it: it comes back.
@@ -327,7 +396,7 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
             (
                 Some(
                     what @ ("profile" | "quality" | "fps" | "chroma" | "acceleration" | "delay" | "codec"
-                    | "resolution" | "hear" | "stats"),
+                    | "resolution" | "monitors" | "hear" | "stats"),
                 ),
                 Some(value),
             ) => {
@@ -410,11 +479,20 @@ fn settings(node: &Node) {
         Some(VideoCodec::Av1) => "av1",
         Some(VideoCodec::Lossless) => "lossless",
     };
-    let resolution = if s.stream.match_resolution { "match" } else { "keep" };
+    let resolution = match (s.stream.virtual_display, s.stream.match_resolution) {
+        (true, _) => "virtual",
+        (false, true) => "match",
+        (false, false) => "keep",
+    };
+    let monitors = match s.stream.own_monitors {
+        OwnMonitors::Unchanged => "unchanged",
+        OwnMonitors::Secondary => "secondary",
+        OwnMonitors::Off => "off",
+    };
     let hear = if s.stream.sound { "on" } else { "off" };
     let stats = if s.stream.overlay { "on" } else { "off" };
     println!(
-        "streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}, sound {hear}, stats {stats}",
+        "streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}, their monitors {monitors}, sound {hear}, stats {stats}",
         s.stream.in_flight
     );
     println!("{}", video_preferences(s.stream));
@@ -540,7 +618,15 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("codec", "h264") => stream.codec = Some(VideoCodec::H264),
         ("codec", "hevc") => stream.codec = Some(VideoCodec::Hevc),
         ("codec", "av1") => stream.codec = Some(VideoCodec::Av1),
-        ("resolution", "match" | "keep") => stream.match_resolution = value == "match",
+        // Keeps what to do where there is no virtual display.
+        ("resolution", "virtual") => stream.virtual_display = true,
+        ("resolution", "match" | "keep") => {
+            stream.virtual_display = false;
+            stream.match_resolution = value == "match";
+        }
+        ("monitors", "unchanged") => stream.own_monitors = OwnMonitors::Unchanged,
+        ("monitors", "secondary") => stream.own_monitors = OwnMonitors::Secondary,
+        ("monitors", "off") => stream.own_monitors = OwnMonitors::Off,
         ("hear", "on" | "off") => stream.sound = value == "on",
         ("stats", "on" | "off") => stream.overlay = value == "on",
         ("hear", _) => bail!("expected `hear on` or `hear off`"),
@@ -551,7 +637,8 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("acceleration", _) => bail!("expected `acceleration auto` or `acceleration off`"),
         ("quality", _) => bail!("expected `quality auto`, `motion`, `best`, `balanced`, `saver` or `lossless`"),
         ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
-        ("resolution", _) => bail!("expected `resolution match` or `resolution keep`"),
+        ("resolution", _) => bail!("expected `resolution match`, `virtual` or `keep`"),
+        ("monitors", _) => bail!("expected `monitors unchanged`, `secondary` or `off`"),
         _ => bail!("expected `codec auto`, `codec h264`, `codec hevc` or `codec av1`"),
     }
     if what == "quality" {
@@ -783,6 +870,8 @@ mod streaming_tests {
             ("acceleration", "off"),
             ("codec", "hevc"),
             ("resolution", "keep"),
+            ("resolution", "virtual"),
+            ("monitors", "unchanged"),
             ("hear", "off"),
             ("stats", "on"),
         ] {
@@ -803,6 +892,8 @@ mod streaming_tests {
             );
             assert_eq!(settings.codec, Some(VideoCodec::Hevc));
             assert!(!settings.match_resolution && !settings.sound && settings.overlay);
+            assert!(settings.virtual_display);
+            assert_eq!(settings.own_monitors, OwnMonitors::Unchanged);
             assert!(
                 video_preferences(settings)
                     .contains(&format!("profile {name}, fps 120, chroma 4:2:0, acceleration off"))
