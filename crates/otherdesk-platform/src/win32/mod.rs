@@ -33,7 +33,8 @@ use crate::Result;
 use crate::clipboard::{ClipData, Clipboard, FileSource, FilesPut, Image, VirtualFile, os_error};
 use crate::desktops::DesktopId;
 use crate::screen::{
-    Acceleration, Capture, Decoder, Encoder, HeldDisplay, Screens, VideoCodec, VideoFormat, VideoOptions, Viewer,
+    Acceleration, Capture, Decoder, Encoder, HeldDisplay, OwnMonitors, Screens, VideoCodec, VideoFormat, VideoOptions,
+    Viewer,
 };
 
 pub(crate) struct WindowsClipboard {
@@ -172,10 +173,10 @@ impl Screens for WindowsScreens {
         Ok(Box::new(input::SendInputInjector::default()))
     }
 
-    fn virtual_display(&self, (width, height): (u32, u32), hz: u32) -> Result<Box<dyn HeldDisplay>> {
+    fn virtual_display(&self, (width, height): (u32, u32), hz: u32, own: OwnMonitors) -> Result<Box<dyn HeldDisplay>> {
         // Video needs even sides.
         let mode = virtual_display::Mode { width: width & !1, height: height & !1, hz: hz.clamp(24, 240) };
-        Ok(Box::new(virtual_display::hold(mode)?))
+        Ok(Box::new(virtual_display::hold(mode, own)?))
     }
 
     fn own_monitors(&self) -> bool {

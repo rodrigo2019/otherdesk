@@ -5,8 +5,8 @@ use std::net::IpAddr;
 
 use otherdesk_core::{
     Acceleration, Adaptive, Chroma, Computer, DeviceId, DriveState, Engine, FrameRate, InternetStatus, Link,
-    N0_SERVERS, PROTOCOL_VERSION, Problem, Quality, RemoteUpdate, Settings, Snapshot, Status, StreamProfile,
-    StreamQuality, StreamSettings, Streaming, UpdateReply, VideoCodec, Wake, megabits, millis,
+    N0_SERVERS, OwnMonitors, PROTOCOL_VERSION, Problem, Quality, RemoteUpdate, Settings, Snapshot, Status,
+    StreamProfile, StreamQuality, StreamSettings, Streaming, UpdateReply, VideoCodec, Wake, megabits, millis,
 };
 use otherdesk_update::{Download, is_newer};
 use rune::{Align, Color, El, Tx, col, el, icon, row, text, text_input};
@@ -1199,13 +1199,31 @@ fn advanced_stream(p: &Palette, stream: &StreamSettings) -> Vec<El> {
         },
     );
     let about = if stream.virtual_display {
-        "The other computer shows itself at this screen's exact size and refresh rate, on an extra monitor beside its own. It needs the virtual display driver, an option in its setup."
+        "The other computer shows itself at this screen's exact size and refresh rate, on an extra monitor only you see. It needs the virtual display driver, an option in its setup."
     } else if stream.match_resolution {
         "The other computer tries to match this screen's shape, then switches back when you leave."
     } else {
         "The other computer keeps its own resolution; its picture is made smaller to fit this screen if it has to."
     };
     add("resolution", "Resolution", 126.0, resolution, about);
+
+    if stream.virtual_display {
+        let own = choices(
+            stream.own_monitors,
+            [("Unchanged", OwnMonitors::Unchanged), ("Secondary", OwnMonitors::Secondary), ("Off", OwnMonitors::Off)],
+            |s, own| s.own_monitors = own,
+        );
+        let about = match stream.own_monitors {
+            OwnMonitors::Unchanged => {
+                "They keep the taskbar and new windows; the virtual display is one more monitor. Suits using both computers at once."
+            }
+            OwnMonitors::Secondary => "They stay on, but the taskbar and new windows are on the virtual display.",
+            OwnMonitors::Off => {
+                "Everything is on the virtual display. They come back when someone uses that computer after you leave, or 10 minutes later."
+            }
+        };
+        add("own-monitors", "Their own monitors", 100.0, own, about);
+    }
     rows
 }
 

@@ -15,9 +15,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use otherdesk_core::{
     Acceleration, Adaptive, Chroma, Computer, DesktopId, DeviceId, DriveState, Event, FrameRate, InternetStatus, Link,
-    Node, NodeConfig, RemoteUpdate, Settings, Status, StreamProfile, StreamQuality, StreamSettings, Streaming,
-    UpdateReply, VideoCodec, Wake, computer_name, default_home, human_bytes, megabits, millis, service, system_screens,
-    virtual_display, wake_paired,
+    Node, NodeConfig, OwnMonitors, RemoteUpdate, Settings, Status, StreamProfile, StreamQuality, StreamSettings,
+    Streaming, UpdateReply, VideoCodec, Wake, computer_name, default_home, human_bytes, megabits, millis, service,
+    system_screens, virtual_display, wake_paired,
 };
 
 #[derive(Parser)]
@@ -142,6 +142,8 @@ commands:
   codec C            the codec to ask for: auto, h264, hevc or av1
   resolution match|virtual|keep  switch the other computer's monitor to suit this screen while
                      shown here, show it on a virtual display of this screen's size, or neither
+  monitors unchanged|secondary|off  with the virtual display, the other computer's own
+                     monitors: as always, on but not the main one, or off
   hear on|off        play the other computer's sound here while its screen shows
   stats on|off       keep the connection's stats in a corner of the other computer's screen
   diagnostics        show live stream details and any fallback
@@ -394,7 +396,7 @@ fn run(port: Option<u16>, name: Option<String>, no_clipboard: bool, local: bool)
             (
                 Some(
                     what @ ("profile" | "quality" | "fps" | "chroma" | "acceleration" | "delay" | "codec"
-                    | "resolution" | "hear" | "stats"),
+                    | "resolution" | "monitors" | "hear" | "stats"),
                 ),
                 Some(value),
             ) => {
@@ -482,10 +484,15 @@ fn settings(node: &Node) {
         (false, true) => "match",
         (false, false) => "keep",
     };
+    let monitors = match s.stream.own_monitors {
+        OwnMonitors::Unchanged => "unchanged",
+        OwnMonitors::Secondary => "secondary",
+        OwnMonitors::Off => "off",
+    };
     let hear = if s.stream.sound { "on" } else { "off" };
     let stats = if s.stream.overlay { "on" } else { "off" };
     println!(
-        "streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}, sound {hear}, stats {stats}",
+        "streaming here: quality {quality}, delay {}, codec {codec}, resolution {resolution}, their monitors {monitors}, sound {hear}, stats {stats}",
         s.stream.in_flight
     );
     println!("{}", video_preferences(s.stream));
@@ -617,6 +624,9 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
             stream.virtual_display = false;
             stream.match_resolution = value == "match";
         }
+        ("monitors", "unchanged") => stream.own_monitors = OwnMonitors::Unchanged,
+        ("monitors", "secondary") => stream.own_monitors = OwnMonitors::Secondary,
+        ("monitors", "off") => stream.own_monitors = OwnMonitors::Off,
         ("hear", "on" | "off") => stream.sound = value == "on",
         ("stats", "on" | "off") => stream.overlay = value == "on",
         ("hear", _) => bail!("expected `hear on` or `hear off`"),
@@ -628,6 +638,7 @@ fn stream_setting(mut stream: StreamSettings, what: &str, value: &str) -> Result
         ("quality", _) => bail!("expected `quality auto`, `motion`, `best`, `balanced`, `saver` or `lossless`"),
         ("delay", _) => bail!("expected `delay 1`, `delay 2` or `delay 3`"),
         ("resolution", _) => bail!("expected `resolution match`, `virtual` or `keep`"),
+        ("monitors", _) => bail!("expected `monitors unchanged`, `secondary` or `off`"),
         _ => bail!("expected `codec auto`, `codec h264`, `codec hevc` or `codec av1`"),
     }
     if what == "quality" {
@@ -860,6 +871,7 @@ mod streaming_tests {
             ("codec", "hevc"),
             ("resolution", "keep"),
             ("resolution", "virtual"),
+            ("monitors", "unchanged"),
             ("hear", "off"),
             ("stats", "on"),
         ] {
@@ -881,6 +893,7 @@ mod streaming_tests {
             assert_eq!(settings.codec, Some(VideoCodec::Hevc));
             assert!(!settings.match_resolution && !settings.sound && settings.overlay);
             assert!(settings.virtual_display);
+            assert_eq!(settings.own_monitors, OwnMonitors::Unchanged);
             assert!(
                 video_preferences(settings)
                     .contains(&format!("profile {name}, fps 120, chroma 4:2:0, acceleration off"))

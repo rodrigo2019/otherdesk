@@ -8,8 +8,9 @@
 //! virtual_display uninstall
 //! ```
 //!
-//! As administrator. While the virtual display is on it is the main monitor,
-//! beside the computer's own.
+//! As administrator. The test leaves the computer's own monitors as they are
+//! the first time, makes them secondary the second and turns them off the
+//! third.
 
 #[cfg(windows)]
 fn main() {
@@ -32,7 +33,7 @@ mod windows {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use otherdesk_platform::virtual_display::{self as vd, Mode, State, VirtualDisplay};
+    use otherdesk_platform::virtual_display::{self as vd, Mode, OwnMonitors, State, VirtualDisplay};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -40,7 +41,7 @@ mod windows {
     const LOOK: Duration = Duration::from_secs(5);
     /// The monitors come back after this whatever happens.
     const AT_MOST: Duration = Duration::from_secs(45);
-    const TIMES: u32 = 3;
+    const TIMES: [OwnMonitors; 3] = [OwnMonitors::Unchanged, OwnMonitors::Secondary, OwnMonitors::Off];
 
     pub fn run() -> Result<()> {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,7 +64,7 @@ mod windows {
             // The two below are started by `test`.
             ["hold", mode] => {
                 let _guard = guard()?;
-                let _display = VirtualDisplay::turn_on(mode.parse()?)?;
+                let _display = VirtualDisplay::turn_on(mode.parse()?, OwnMonitors::Off)?;
                 println!("on");
                 std::io::stdout().flush()?;
                 std::thread::sleep(AT_MOST);
@@ -111,10 +112,10 @@ mod windows {
         let before = vd::shown()?;
         report.line(&format!("Testing {mode}. Monitors before: {before:?}"))?;
         let mut wrong = 0;
-        for i in 1..=TIMES {
-            if let Err(e) = on_and_off(mode, i, &before, &report) {
+        for own in TIMES {
+            if let Err(e) = on_and_off(mode, own, &before, &report) {
                 wrong += 1;
-                report.line(&format!("{i}: FAILED: {e}"))?;
+                report.line(&format!("{own:?}: FAILED: {e}"))?;
             }
             std::thread::sleep(Duration::from_secs(2));
         }
@@ -124,23 +125,23 @@ mod windows {
         }
         report.line(&format!("At the end: {:?}. Monitors: {:?}", vd::state()?, vd::shown()?))?;
         if wrong > 0 {
-            return Err(format!("{wrong} of {} failed", TIMES + 1).into());
+            return Err(format!("{wrong} of {} failed", TIMES.len() + 1).into());
         }
         report.line("All went well.")
     }
 
-    fn on_and_off(mode: Mode, i: u32, before: &[vd::Shown], report: &Report) -> Result<()> {
+    fn on_and_off(mode: Mode, own: OwnMonitors, before: &[vd::Shown], report: &Report) -> Result<()> {
         let mut guard = guard()?;
         let result = (|| {
             let start = Instant::now();
-            let display = VirtualDisplay::turn_on(mode)?;
+            let display = VirtualDisplay::turn_on(mode, own)?;
             let on = start.elapsed();
             let shown = vd::shown()?;
             std::thread::sleep(LOOK);
             let start = Instant::now();
             drop(display);
             let off = start.elapsed();
-            report.line(&format!("{i}: on in {} ms {shown:?}, off in {} ms", on.as_millis(), off.as_millis()))?;
+            report.line(&format!("{own:?}: on in {} ms {shown:?}, off in {} ms", on.as_millis(), off.as_millis()))?;
             same_as(before)
         })();
         // Everything is back: nothing left for it to do.

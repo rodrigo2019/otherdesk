@@ -756,8 +756,8 @@ fn end_host(host: Host) {
 }
 
 /// Turns the virtual display off if the screen host, now gone, left it on:
-/// it is the main monitor meanwhile, and nobody here can see it. A program in `session`
-/// does it, as the service's own has no monitors to arrange.
+/// nobody here can see it, and it may be the only monitor. A program in
+/// `session` does it, as the service's own has no monitors to arrange.
 fn put_monitors_back(session: u32) {
     use super::virtual_display::{State, state, take_away};
     let on = || matches!(state(), Ok(State::On));

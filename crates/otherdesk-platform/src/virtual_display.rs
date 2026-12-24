@@ -4,6 +4,8 @@
 //! there is none.
 
 #[cfg(windows)]
+pub use crate::screen::OwnMonitors;
+#[cfg(windows)]
 pub use crate::win32::virtual_display::{
     Mode, Shown, State, VirtualDisplay, guard, install, put_monitors_back, shown, state, turn_off, uninstall,
 };

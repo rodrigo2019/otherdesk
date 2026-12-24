@@ -37,8 +37,8 @@ pub use node::{
 };
 pub use otherdesk_platform::{DesktopId, service, system_screens, virtual_display};
 pub use otherdesk_proto::{
-    Acceleration, Adaptive, Chroma, Engine, FrameRate, PROTOCOL_VERSION, StreamProfile, StreamQuality, UpdateReply,
-    VideoCodec, VideoFormat,
+    Acceleration, Adaptive, Chroma, Engine, FrameRate, OwnMonitors, PROTOCOL_VERSION, StreamProfile, StreamQuality,
+    UpdateReply, VideoCodec, VideoFormat,
 };
 pub use problem::Problem;
 pub use quality::{Latency, Quality, Streaming, megabits, millis};

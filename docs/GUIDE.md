@@ -507,6 +507,7 @@ acceleration auto|off
 codec auto|h264|hevc|av1
 delay 1|2|3
 resolution match|virtual|keep
+monitors unchanged|secondary|off
 ```
 
 #### Virtual display
@@ -523,19 +524,31 @@ and refresh rate, so each of its pixels is one pixel here, with no black bars.
   SignPath Foundation. It is offered on x64 computers only: on ARM ones it
   has been reported not to install or not to show its monitor. This computer
   needs nothing extra, whatever its processor.
-- The other computer's own monitors stay on. The virtual one is one more, and
-  the main one meanwhile: the taskbar and new windows are on it. Windows open
-  on the others stay there; change monitor to see them.
+- **Their own monitors**, which shows under **Resolution** once **Virtual
+  display** is chosen, says what the other computer's monitors do meanwhile:
+  - **Unchanged**: nothing changes on them. The virtual display is one more
+    monitor, to the right of theirs, and starts with only the wallpaper: the
+    taskbar and new windows stay on their main one, unless Windows there is
+    set to show the taskbar on all displays. Suits using both computers side
+    by side.
+  - **Secondary** (at first): they stay on, but the virtual display is the
+    main one, with the taskbar and new windows. Windows open on the others
+    stay there; change monitor to see them.
+  - **Off**: they turn off, and every window is on the virtual display. Suits
+    being away from that computer. Its screens stay black for whoever
+    is there until you leave.
 - When you leave, it waits for you for up to 10 minutes, so coming back takes
-  no longer than usual. As soon as someone uses that computer's mouse or
-  keyboard while nobody watches, it goes away, its windows move to a monitor
-  they can see, and the taskbar goes back to where it was.
+  no longer than usual. With **Secondary** and **Off** it goes away sooner if
+  someone uses that computer's mouse or keyboard while nobody watches: its
+  windows move to a monitor they can see, and the monitors and the taskbar go
+  back to how they were. With **Unchanged** it stays the 10 minutes.
 - If the screen host or the service stops halfway, it goes away by itself. If
   it ever stays, run `otherdesk virtual-display off` there as administrator.
 - Everything may look small the first time: set the scale in the other
   computer's Settings → Display while you watch it. Windows remembers it for
   the virtual display.
-- While two computers watch at once, the size of the first one stays.
+- While two computers watch at once, the size and the choice for the monitors
+  of the first one stay.
 - Where the virtual display can't be used, the screen shows anyway, matched or
   not as chosen before, and **Connections** says why.
 - While it is on, any program on that computer can send the driver commands,

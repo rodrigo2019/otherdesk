@@ -209,7 +209,9 @@ mod tests {
     use crate::node::tests::{not_redialed, pair, wait_for};
     use crate::node::{Node, NodeConfig};
     use crate::settings::Settings;
-    use otherdesk_platform::{Frame, InputEvent, MemoryDesktops, MemoryScreens, MemoryViewer, MouseButton, Shortcut};
+    use otherdesk_platform::{
+        Frame, InputEvent, MemoryDesktops, MemoryScreens, MemoryViewer, MouseButton, OwnMonitors, Shortcut,
+    };
 
     #[test]
     fn fast_mouse_motion_keeps_its_distance_and_order_around_buttons_and_keys() {
@@ -1572,7 +1574,8 @@ mod tests {
         let host = node_with_screens(ha.path(), "host", &screens, &MemoryDesktops::new(&["Main"]));
         let watcher = crate::node::tests::node(hb.path(), "watcher");
         pair(&host, &watcher);
-        let tuning = StreamTuning { virtual_display: true, refresh_hz: Some(120), ..Default::default() };
+        let own_monitors = OwnMonitors::Unchanged;
+        let tuning = StreamTuning { virtual_display: true, own_monitors, refresh_hz: Some(120), ..Default::default() };
         let told = |ch: &mut Channel| loop {
             if let ScreenUpdate::Report(report) = read_update(&mut ch.reader).unwrap() {
                 break report.fallback;
@@ -1593,7 +1596,9 @@ mod tests {
         let (mut ch, answer) = ask_screen_tuned(&host, &watcher, (2880, 1800), tuning);
         assert!(matches!(answer, Message::ScreenReady(_)), "{answer:?}");
         assert_ne!(told(&mut ch), Some(Fallback::NoVirtualDisplay));
-        assert_eq!(screens.virtual_displays(), (vec![(2880, 1800, 120)], 1));
+        assert_eq!(screens.virtual_displays(), (vec![(2880, 1800, 120, own_monitors)], 1));
+        // It is what shows, though it isn't the main monitor.
+        assert_eq!(screens.captured(), [None, Some(1)]);
         // Nothing to match: it is that size.
         assert_eq!(screens.matched().len(), 1);
         assert_eq!(screens.own_monitors_asked(), 1);
@@ -1613,6 +1618,7 @@ mod tests {
         let _ch = dial_screen(&host, &watcher, (2880, 1800));
         assert_eq!(screens.virtual_displays().0.len(), 1);
         assert_eq!(screens.own_monitors_asked(), 2);
+        assert_eq!(screens.captured().last(), Some(&None));
     }
 
     #[test]

@@ -120,18 +120,28 @@ impl ToWatcher {
 /// Windows lets a program capture a monitor only once at a time, and the
 /// stream that computer had before, told to end just now, can take a
 /// moment to let go of it. So can Windows to have a monitor ready that just
-/// came on (`settling`).
+/// came on (`settling`). `monitor` is the one to capture, the main one
+/// if `None`, or if it isn't there in the end.
 fn capture_after(
     inner: &Inner,
     screens: &dyn Screens,
     name: &str,
+    monitor: Option<usize>,
     settling: bool,
 ) -> otherdesk_platform::Result<Box<dyn Capture>> {
     let older = || inner.state().watchers.iter().filter(|(_, n)| n == name).map(|(s, _)| *s).collect::<Vec<_>>();
     let started = Instant::now();
     loop {
         let before = older();
-        let e = match screens.capture(None) {
+        let e = match screens.capture(monitor) {
+            // Another one, while it comes on.
+            Ok(capture)
+                if settling && monitor.is_some_and(|m| m != capture.showing()) && started.elapsed() < CAPTURE_WAIT =>
+            {
+                drop(capture);
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             Ok(capture) => return Ok(capture),
             Err(e) => e,
         };
@@ -155,7 +165,8 @@ fn virtual_display(
     request: &Request,
 ) -> std::result::Result<Option<Box<dyn HeldDisplay>>, Fallback> {
     let Some(tuning) = request.tuning.filter(|t| t.virtual_display) else { return Ok(None) };
-    screens.virtual_display(request.most, tuning.refresh_hz.unwrap_or(60)).map(Some).map_err(|e| {
+    let hz = tuning.refresh_hz.unwrap_or(60);
+    screens.virtual_display(request.most, hz, tuning.own_monitors).map(Some).map_err(|e| {
         eprintln!("otherdesk: no virtual display: {e}");
         match e {
             PlatformError::NotInstalled(_) | PlatformError::Unsupported => Fallback::NoVirtualDisplay,
@@ -180,7 +191,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, mut r
     let Some(screens) = inner.screens.clone() else {
         return refuse(ch, "that computer can't share its screen");
     };
-    // Before the capture, which then finds it as the main monitor.
+    // Before the capture, which is then of that one.
     let (display, no_virtual_display) = match virtual_display(&*screens, &request) {
         Ok(display) => (display, None),
         Err(why) => (None, Some(why)),
@@ -191,7 +202,8 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, mut r
         (Some(_), _) | (None, Some(Fallback::VirtualDisplay)) => true,
         _ => screens.own_monitors(),
     };
-    let capture = match capture_after(inner, &*screens, &name, settling) {
+    let monitor = display.as_ref().and_then(|d| d.monitor());
+    let capture = match capture_after(inner, &*screens, &name, monitor, settling) {
         Ok(c) => c,
         Err(e) => return refuse(ch, &e.to_string()),
     };
