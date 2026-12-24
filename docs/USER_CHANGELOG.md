@@ -6,6 +6,33 @@ under **This computer**.
 
 ---
 
+## Version 0.8.0 - December 24, 2026
+
+### Sharp, even when the other monitor is smaller
+
+The other computer can now show itself at this screen's exact size and refresh rate, whatever monitor it has. Under **Advanced**, set **Resolution** to **Virtual display**.
+
+- The other computer needs a driver, on x64 only. Run the new setup there and tick the box that lets it be shown at the exact size of the screen it is watched on. It needs the Otherdesk service too.
+- Update both computers. Where the virtual display can't be used, the screen shows as before, and **Connections** says why.
+
+### Choose what the other monitors do
+
+With **Virtual display** on, **Their own monitors** says what happens to the monitors of the computer you are watching.
+
+- **Unchanged** leaves them alone and adds one more, for using both computers at once.
+- **Secondary** keeps them on, with the taskbar and new windows on the virtual display.
+- **Off** turns them off and puts everything on the virtual display, for when you are away.
+
+### Works through a company proxy
+
+**Over the internet** now goes through the proxy Windows is set to use, and signs in with your Windows account when the proxy asks. It follows a VPN that connects or disconnects.
+
+### Reconnects by itself after a restart
+
+A paired computer that isn't found automatically, such as one across a VPN, now connects again at the last address it had. You no longer have to type the address again.
+
+---
+
 ## Version 0.7.0 - December 21, 2026
 
 ### Update both computers

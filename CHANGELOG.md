@@ -9,6 +9,8 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-24
+
 ### Added
 
 - **Resolution** has a third choice, **Virtual display** (`resolution virtual`): the other computer shows itself on a virtual monitor with this screen's exact size and refresh rate. **Their own monitors** (`monitors unchanged|secondary|off`) says what its monitors do meanwhile: stay as they are, stay on with the virtual one as the main one, or turn off. The virtual monitor waits up to 10 minutes for you to come back; except with **Unchanged**, less if someone uses that computer. It needs the Virtual Display Driver there, a new box in the x64 setup that starts unticked, and the Otherdesk service. Where it can't be used, the stream goes on as before and **Connections** says why. The virtual monitor goes also when the screen host or the service ends without turning it off.
@@ -256,7 +258,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.0...v0.6.1
