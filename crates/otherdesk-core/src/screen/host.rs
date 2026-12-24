@@ -42,6 +42,8 @@ pub(super) struct FromWatcher {
     /// The streams that were here before this one are gone, and with them
     /// the display mode they may have held.
     pub(super) rematch: AtomicBool,
+    /// Why the watcher doesn't get the virtual display it asked for.
+    pub(super) no_virtual_display: Option<Fallback>,
 }
 
 impl FromWatcher {
@@ -111,8 +113,14 @@ impl ToWatcher {
 /// Captures the screen for a new stream to the computer called `name`.
 /// Windows lets a program capture a monitor only once at a time, and the
 /// stream that computer had before, told to end just now, can take a
-/// moment to let go of it.
-fn capture_after(inner: &Inner, screens: &dyn Screens, name: &str) -> otherdesk_platform::Result<Box<dyn Capture>> {
+/// moment to let go of it. So can Windows to have a monitor ready that just
+/// came on (`settling`).
+fn capture_after(
+    inner: &Inner,
+    screens: &dyn Screens,
+    name: &str,
+    settling: bool,
+) -> otherdesk_platform::Result<Box<dyn Capture>> {
     let older = || inner.state().watchers.iter().filter(|(_, n)| n == name).map(|(s, _)| *s).collect::<Vec<_>>();
     let started = Instant::now();
     loop {
@@ -123,17 +131,33 @@ fn capture_after(inner: &Inner, screens: &dyn Screens, name: &str) -> otherdesk_
         };
         // Tried again once one of them ended.
         while older() == before {
-            if before.is_empty() || started.elapsed() >= CAPTURE_WAIT {
+            if (before.is_empty() && !settling) || started.elapsed() >= CAPTURE_WAIT {
                 return Err(e);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(if settling { 100 } else { 10 }));
+            if settling {
+                break;
+            }
         }
     }
 }
 
+/// Turns on the virtual display the watcher asked for, if it did: held by
+/// what this returns, or why there is none.
+fn virtual_display(screens: &dyn Screens, request: &Request) -> std::result::Result<Option<Box<dyn Send>>, Fallback> {
+    let Some(tuning) = request.tuning.filter(|t| t.virtual_display) else { return Ok(None) };
+    screens.virtual_display(request.most, tuning.refresh_hz.unwrap_or(60)).map(Some).map_err(|e| {
+        eprintln!("otherdesk: no virtual display: {e}");
+        match e {
+            PlatformError::NotInstalled(_) | PlatformError::Unsupported => Fallback::NoVirtualDisplay,
+            PlatformError::Os(_) => Fallback::VirtualDisplay,
+        }
+    })
+}
+
 /// Sends our screen to a paired computer, on the connection it opened for
 /// it, until it closes it.
-pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, request: Request) {
+pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, mut request: Request) {
     let refuse = |mut ch: Channel, why: &str| {
         let _ = write_message(&mut ch.writer, &Message::ScreenError(why.to_owned()));
         ch.writer.shutdown();
@@ -147,7 +171,16 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
     let Some(screens) = inner.screens.clone() else {
         return refuse(ch, "that computer can't share its screen");
     };
-    let capture = match capture_after(inner, &*screens, &name) {
+    // Before the capture, which then finds it as the main monitor; let go
+    // of after it, as this returns.
+    let (display, no_virtual_display) = match virtual_display(&*screens, &request) {
+        Ok(display) => (display, None),
+        Err(why) => (None, Some(why)),
+    };
+    // It has the watcher's size already.
+    request.match_screen &= display.is_none();
+    let settling = display.is_some() || no_virtual_display == Some(Fallback::VirtualDisplay);
+    let capture = match capture_after(inner, &*screens, &name, settling) {
         Ok(c) => c,
         Err(e) => return refuse(ch, &e.to_string()),
     };
@@ -178,6 +211,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
         keyframe: AtomicBool::new(true),
         flow,
         sound: AtomicBool::new(request.sound == Some(true)),
+        no_virtual_display,
         ..Default::default()
     });
     *from.area.lock().unwrap_or_else(|e| e.into_inner()) = capture.area();
@@ -309,6 +343,7 @@ pub(crate) fn serve(inner: &Arc<Inner>, remote: DeviceId, mut ch: Channel, reque
     inner.state().audio_links.remove(&(remote, serial));
     inner.state().watchers.retain(|(s, _)| *s != serial);
     inner.changed();
+    drop(display);
 }
 
 /// Ends a live stream once `remote` may no longer see this screen: it was

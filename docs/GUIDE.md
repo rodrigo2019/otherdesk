@@ -16,6 +16,9 @@ untick:
 - **the Otherdesk service**, so paired computers can use this one locked, on
   the sign-in screen and on administrator prompts (see
   [the service](#locked-signing-in-uac-prompts-the-service));
+- **the virtual display driver** (x64 only, unticked at first), to show this
+  computer at the exact size of the screen it is watched on (see
+  [Virtual display](#virtual-display));
 - **starting with Windows**, in the tray;
 - **[WinFsp](https://winfsp.dev)**, for other computers' files in Explorer,
   offered only where it isn't installed yet.
@@ -485,8 +488,11 @@ defaults for frame rate and color, set those two controls to **Auto**.
   if the connection or decoder falls behind. **Normal** allows two and
   **Smoothest** three, trading extra delay for steadier motion.
 - **Resolution**: **Match this screen** asks the other computer to match
-  this screen's shape while you're watching. **Keep theirs** leaves the
-  remote monitor alone. In either case the picture can be resized to fit.
+  this screen's shape while you're watching. **Virtual display** shows it at
+  this screen's exact size and refresh rate instead, with its own monitors
+  off (see [Virtual display](#virtual-display)). **Keep theirs** leaves the
+  remote monitor alone. With the first and the last, the picture can be
+  resized to fit.
 
 In `otherdesk run`, type `settings` to see your choices. For example, type
 `profile smooth` and then `fps 60` to favor motion but cap it at 60 fps.
@@ -500,8 +506,42 @@ chroma auto|4:4:4|4:2:0
 acceleration auto|off
 codec auto|h264|hevc|av1
 delay 1|2|3
-resolution match|keep
+resolution match|virtual|keep
 ```
+
+#### Virtual display
+
+A computer whose monitor has fewer pixels than this screen looks soft here:
+its picture is enlarged to fit. With **Resolution** on **Virtual display**, it
+shows itself on a monitor that exists only in Windows, with this screen's size
+and refresh rate, so each of its pixels is one pixel here, with no black bars.
+
+- The other computer needs the virtual display driver, a box in its setup
+  that starts unticked, and the Otherdesk service. The driver is
+  [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver),
+  which Otherdesk doesn't make; Windows asks whether you trust its signer,
+  SignPath Foundation. It is offered on x64 computers only: on ARM ones it
+  has been reported not to install or not to show its monitor. This computer
+  needs nothing extra, whatever its processor.
+- **The other computer's own monitors are off while you watch**, and it has a
+  single screen. A few seconds after you leave they come back as they were.
+  Windows may move open windows in between.
+- If the screen host or the service stops halfway, the monitors come back by
+  themselves. If one ever stays black, restart that computer, or run
+  `otherdesk virtual-display off` there as administrator.
+- Everything may look small the first time: set the scale in the other
+  computer's Settings → Display while you watch it. Windows remembers it for
+  the virtual display.
+- While two computers watch at once, the size of the first one stays.
+- Where the virtual display can't be used, the screen shows anyway, matched or
+  not as chosen before, and **Connections** says why.
+- While it is on, any program on that computer can send the driver commands,
+  such as to change how many virtual displays there are. Otherdesk doesn't use
+  that way in, but can't close it.
+
+`otherdesk virtual-display status` says whether it is installed and on, and
+`otherdesk virtual-display uninstall`, as administrator, removes the driver.
+Uninstalling Otherdesk removes it too, if Otherdesk installed it.
 
 #### What makes it sharp
 

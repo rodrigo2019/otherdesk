@@ -61,6 +61,10 @@ pub struct StreamSettings {
     /// that suits this screen best while it is shown here (and back
     /// after), so its picture fills this screen pixel for pixel.
     pub match_resolution: bool,
+    /// Ask the other computer to show itself on a virtual display of this
+    /// screen's size and refresh rate instead, its own monitors off
+    /// meanwhile. Where it can't, `match_resolution` says what it does.
+    pub virtual_display: bool,
     /// Play the other computer's sound here, while its screen shows. Not
     /// asked of it at the start only: changing it changes the stream as it
     /// goes.
@@ -102,6 +106,7 @@ impl Default for StreamSettings {
             in_flight: 2,
             codec: None,
             match_resolution: true,
+            virtual_display: false,
             sound: true,
             overlay: false,
         }
@@ -184,6 +189,7 @@ mod tests {
                 in_flight: 1,
                 codec: Some(VideoCodec::Av1),
                 match_resolution: false,
+                virtual_display: true,
                 sound: false,
                 overlay: true,
             },
@@ -208,6 +214,8 @@ mod tests {
         assert!(old.overlay);
         assert_eq!(StreamSettings::default().adaptive, Adaptive::Detail);
         assert!(!StreamSettings::default().overlay);
+        // It turns the other computer's monitors off: only when chosen.
+        assert!(!old.virtual_display && !StreamSettings::default().virtual_display);
     }
 
     #[test]

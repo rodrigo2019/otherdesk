@@ -5,6 +5,8 @@ param(
     [switch]$SkipBuild,
     # Leave WinFsp out (no download; its box isn't offered).
     [switch]$NoWinFsp,
+    # Leave the virtual display driver out, the same way.
+    [switch]$NoVirtualDisplay,
     # Build only these architectures; both by default.
     [ValidateSet("x64", "arm64")]
     [string[]]$Architecture = @("x64", "arm64")
@@ -25,7 +27,8 @@ param(
 # x64/x86" and "MSVC ARM64" build tools, and "C++ Clang tools for Windows"
 # for ARM64). The first run downloads WinFsp's
 # installer from its GitHub release into installer\deps and checks it
-# against the SHA-256 pinned below; the same one serves both.
+# against the SHA-256 pinned below; the same one serves both. The virtual
+# display driver comes the same way, for the x64 setup only.
 #
 # Next to each setup, <setup>.build.json says which commit it was built
 # from: scripts\release.ps1 publishes no other. Nothing is noted when there
@@ -38,6 +41,15 @@ $root = Split-Path -Parent $PSScriptRoot
 # .msi and its sha256 from https://github.com/winfsp/winfsp/releases/latest.
 $winFspUrl = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
 $winFspSha256 = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19"
+
+# The virtual display driver (MIT, its license in installer\licenses), for
+# showing a computer at the size of the screen it is watched on. x64 only:
+# on ARM64 Windows has refused to install it, or not shown its monitor. To
+# update it, take the "x64.Driver.Only" .zip and its sha256 from
+# https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest.
+$virtualDisplayUrl = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip"
+$virtualDisplayFile = "VirtualDisplayDriver-26.12.3-x64.zip"
+$virtualDisplaySha256 = "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066"
 
 . (Join-Path $PSScriptRoot "clang.ps1")
 . (Join-Path $PSScriptRoot "build-record.ps1")
@@ -74,22 +86,39 @@ function Get-InnoSetupCompiler {
     throw "Inno Setup 6 (ISCC.exe) was not found. Install Inno Setup 6.6 or later from https://jrsoftware.org/isdl.php."
 }
 
-function Get-WinFsp {
+# The file from $Url, kept in installer\deps as $Name, once it is known to
+# be the one pinned.
+function Get-Dependency([string]$Url, [string]$Name, [string]$Sha256) {
     $deps = Join-Path $root "installer\deps"
-    $msi = Join-Path $deps ([IO.Path]::GetFileName($winFspUrl))
-    if (-not (Test-Path -LiteralPath $msi)) {
+    $file = Join-Path $deps $Name
+    if (-not (Test-Path -LiteralPath $file)) {
         New-Item -ItemType Directory -Force -Path $deps | Out-Null
-        Write-Host "Downloading $winFspUrl..."
+        Write-Host "Downloading $Url..."
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -UseBasicParsing -Uri $winFspUrl -OutFile "$msi.part"
-        Move-Item -LiteralPath "$msi.part" -Destination $msi -Force
+        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile "$file.part"
+        Move-Item -LiteralPath "$file.part" -Destination $file -Force
     }
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
-    if ($hash -ne $winFspSha256) {
-        Remove-Item -LiteralPath $msi -Force
-        throw "$msi has SHA-256 $hash, not $winFspSha256; deleted it."
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+    if ($hash -ne $Sha256) {
+        Remove-Item -LiteralPath $file -Force
+        throw "$file has SHA-256 $hash, not $Sha256; deleted it."
     }
-    return $msi
+    return $file
+}
+
+function Get-WinFsp {
+    return Get-Dependency $winFspUrl ([IO.Path]::GetFileName($winFspUrl)) $winFspSha256
+}
+
+# The folder with the virtual display driver, fresh from its .zip.
+function Get-VirtualDisplay {
+    $zip = Get-Dependency $virtualDisplayUrl $virtualDisplayFile $virtualDisplaySha256
+    $dir = Join-Path $root "installer\deps\virtual-display-x64"
+    Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+    foreach ($name in @("MttVDD.inf", "MttVDD.cat", "MttVDD.dll")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $dir $name))) { throw "$zip has no $name." }
+    }
+    return $dir
 }
 
 # Each setup's Rust target, and the machine its programs' PE header must
@@ -110,6 +139,7 @@ $version = Get-WorkspaceVersion
 $wizard = Join-Path $root "installer\Otherdesk.iss"
 $iscc = Get-InnoSetupCompiler
 $winFsp = if ($NoWinFsp) { $null } else { Get-WinFsp }
+$virtualDisplay = if ($NoVirtualDisplay -or $Architecture -notcontains "x64") { $null } else { Get-VirtualDisplay }
 
 foreach ($arch in $Architecture) {
     $triple = $targets[$arch].Triple
@@ -143,6 +173,9 @@ foreach ($arch in $Architecture) {
     $defines = @("/DMyAppVersion=$version", "/DMyArch=$arch")
     if ($null -ne $winFsp) {
         $defines += "/DWinFspMsi=$winFsp"
+    }
+    if ($null -ne $virtualDisplay -and $arch -eq "x64") {
+        $defines += "/DVirtualDisplayDir=$virtualDisplay"
     }
     Invoke-Native "Inno Setup ($arch)" { & $iscc /Q @defines $wizard }
 

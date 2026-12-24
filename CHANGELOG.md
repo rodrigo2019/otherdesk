@@ -11,6 +11,8 @@ What people using the app see of each version is in
 
 ### Added
 
+- **Resolution** has a third choice, **Virtual display** (`resolution virtual`): the other computer shows itself on a virtual monitor with this screen's exact size and refresh rate, its own monitors off until the stream ends. It needs the Virtual Display Driver there, a new box in the x64 setup that starts unticked, and the Otherdesk service. Where it can't be used, the stream goes on as before and **Connections** says why. The monitors come back also when the screen host or the service ends without turning it off.
+- `otherdesk virtual-display install|uninstall|off|status`.
 - Over the internet, Otherdesk goes through the proxy Windows is set to use (a setup script, automatic detection or a fixed one), asked again for each connection, so it follows a VPN that connects or disconnects. It signs in to the proxy with the Windows account (Negotiate or NTLM). Only the way to the relay and lookup servers goes through it; direct connections between computers don't. A proxy that turns it away isn't gone around, and the line under **Over the internet** says what it answered.
 
 ### Changed

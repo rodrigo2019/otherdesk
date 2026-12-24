@@ -290,6 +290,11 @@ pub struct StreamTuning {
     pub acceleration: Acceleration,
     pub preferred: Option<VideoCodec>,
     pub refresh_hz: Option<u32>,
+    /// Show the computer on a virtual display of the watcher's size and
+    /// `refresh_hz`, its own monitors off meanwhile. A computer that can't,
+    /// or an older one, goes by `match_screen`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_display: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -311,6 +316,11 @@ pub enum Fallback {
     Decoder,
     Throughput,
     Lossless,
+    /// The virtual display asked for needs its driver and the Otherdesk
+    /// service there. Like the next one, told only to who asked for it.
+    NoVirtualDisplay,
+    /// It couldn't be turned on.
+    VirtualDisplay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

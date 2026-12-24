@@ -492,6 +492,13 @@ pub trait Screens: Send + Sync {
     fn viewer(&self, title: &str, desktop: Option<&DesktopId>) -> Result<Arc<dyn Viewer>>;
     /// Replays another computer's input on this screen.
     fn injector(&self) -> Result<Box<dyn InputInjector>>;
+    /// Shows this computer on a virtual display of `size` at `hz`, its own
+    /// monitors off, until what this returns is dropped. Streams that ask
+    /// at the same time share one. An error, with everything as it was,
+    /// where it can't.
+    fn virtual_display(&self, _size: (u32, u32), _hz: u32) -> Result<Box<dyn Send>> {
+        Err(PlatformError::Unsupported)
+    }
     /// A picture of each monitor (as [`Capture::monitors`] numbers them),
     /// made smaller to fit in `most`, pointer left out: cheap enough to
     /// take a few times a second next to a [`Capture`], without disturbing
@@ -999,6 +1006,11 @@ struct MemoryScreensState {
     /// Captures of the screen open now, and whether there can be only one.
     captures: usize,
     one_capture: bool,
+    /// Whether it has the virtual display driver, the displays asked of it
+    /// (width, height, Hz), oldest first, and how many are held now.
+    virtual_driver: bool,
+    virtual_displays: Vec<(u32, u32, u32)>,
+    virtual_held: usize,
 }
 
 impl MemoryScreens {
@@ -1047,6 +1059,18 @@ impl MemoryScreens {
     /// Lets the screen be captured only once at a time, as Windows does.
     pub fn capture_once(&self) {
         self.lock().one_capture = true;
+    }
+
+    /// Installs the virtual display driver on this "computer".
+    pub fn install_virtual_display(&self) {
+        self.lock().virtual_driver = true;
+    }
+
+    /// The virtual displays asked of it so far (width, height, Hz), and how
+    /// many are held now.
+    pub fn virtual_displays(&self) -> (Vec<(u32, u32, u32)>, usize) {
+        let st = self.lock();
+        (st.virtual_displays.clone(), st.virtual_held)
     }
 
     /// Plugs its speakers in, or pulls them out for the next to use them.
@@ -1102,6 +1126,16 @@ impl Screens for MemoryScreens {
 
     fn injector(&self) -> Result<Box<dyn InputInjector>> {
         Ok(Box::new(MemoryInjector(self.clone(), Held::default())))
+    }
+
+    fn virtual_display(&self, (width, height): (u32, u32), hz: u32) -> Result<Box<dyn Send>> {
+        let mut st = self.lock();
+        if !st.virtual_driver {
+            return Err(PlatformError::NotInstalled("The virtual display"));
+        }
+        st.virtual_displays.push((width, height, hz));
+        st.virtual_held += 1;
+        Ok(Box::new(MemoryVirtualDisplay(self.clone())))
     }
 
     fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<Frame>> {
@@ -1175,6 +1209,14 @@ impl Drop for MemoryInjector {
     fn drop(&mut self) {
         let released = self.1.release_all();
         self.0.lock().injected.extend(released);
+    }
+}
+
+struct MemoryVirtualDisplay(MemoryScreens);
+
+impl Drop for MemoryVirtualDisplay {
+    fn drop(&mut self) {
+        self.0.lock().virtual_held -= 1;
     }
 }
 

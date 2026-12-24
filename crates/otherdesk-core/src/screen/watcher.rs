@@ -747,6 +747,7 @@ pub(super) fn open_stream(
             acceleration: wanted.acceleration,
             preferred: wanted.codec,
             refresh_hz: viewer.refresh_hz(),
+            virtual_display: wanted.virtual_display,
         }),
     };
     hearing.asking().0 = hearing.on();

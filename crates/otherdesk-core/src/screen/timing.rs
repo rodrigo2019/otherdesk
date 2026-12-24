@@ -201,7 +201,7 @@ impl SenderTimes {
             encode_p95: self.encode.micros(),
             send_p95: self.send.micros(),
             input_p95: from.injection.lock().unwrap_or_else(|e| e.into_inner()).micros(),
-            fallback: policy.fallback,
+            fallback: from.no_virtual_display.or(policy.fallback),
             limited_by: limit,
         };
         out.put(&ScreenUpdate::Report(report))?;

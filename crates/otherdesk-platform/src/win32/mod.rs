@@ -20,6 +20,7 @@ mod sidebar;
 mod sound;
 pub(crate) mod stats;
 pub(crate) mod viewer;
+pub(crate) mod virtual_display;
 mod virtual_files;
 pub(crate) mod winfsp;
 
@@ -167,6 +168,12 @@ impl Screens for WindowsScreens {
 
     fn injector(&self) -> Result<Box<dyn crate::input::InputInjector>> {
         Ok(Box::new(input::SendInputInjector::default()))
+    }
+
+    fn virtual_display(&self, (width, height): (u32, u32), hz: u32) -> Result<Box<dyn Send>> {
+        // Video needs even sides.
+        let mode = virtual_display::Mode { width: width & !1, height: height & !1, hz: hz.clamp(24, 240) };
+        Ok(Box::new(virtual_display::hold(mode)?))
     }
 
     fn thumbnails(&self, most: (u32, u32)) -> Result<Vec<crate::screen::Frame>> {

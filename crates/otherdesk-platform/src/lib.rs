@@ -19,6 +19,7 @@ mod screen;
 pub mod scroll;
 pub mod service;
 mod sound;
+pub mod virtual_display;
 #[cfg(windows)]
 mod win32;
 

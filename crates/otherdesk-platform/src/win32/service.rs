@@ -667,6 +667,9 @@ fn keep_host(home: &Path, stop: &Owned, sessions: &Owned, sas: Option<&Owned>) {
     if owner.is_none() {
         log(&format!("{} is in nobody's folder: anyone's screen is shown", home.display()));
     }
+    // Left on by a service that ended without its goodbyes.
+    // SAFETY: a plain call.
+    put_monitors_back(unsafe { WTSGetActiveConsoleSessionId() });
     let mut hidden = false;
     let mut host: Option<Host> = None;
     // A host that ends right away is started again less and less often.
@@ -677,14 +680,14 @@ fn keep_host(home: &Path, stop: &Owned, sessions: &Owned, sas: Option<&Owned>) {
         let console = unsafe { WTSGetActiveConsoleSessionId() };
         if host.as_ref().is_some_and(|h| h.session != console) {
             log(&format!("the console moved to session {console}"));
-            host.take().expect("checked").end();
+            end_host(host.take().expect("checked"));
         }
         let shown = person::may_show(owner.as_deref(), &person::on_screen(console));
         if console != u32::MAX && shown == Some(hidden) {
             hidden = !hidden;
             // At once: writing it down comes after.
             if hidden && let Some(h) = host.take() {
-                h.end();
+                end_host(h);
             }
             log(if hidden {
                 "someone else is using the computer: their screen isn't shown"
@@ -729,6 +732,7 @@ fn keep_host(home: &Path, stop: &Owned, sessions: &Owned, sas: Option<&Owned>) {
             // SAFETY: a process handle `h` owns.
             let _ = unsafe { GetExitCodeProcess(h.process.0, &mut code) };
             log(&format!("the screen host ended ({code})"));
+            put_monitors_back(h.session);
             if h.started.elapsed() < Duration::from_secs(30) {
                 next_start = Instant::now() + wait;
                 wait = (wait * 2).min(Duration::from_secs(30));
@@ -741,13 +745,49 @@ fn keep_host(home: &Path, stop: &Owned, sessions: &Owned, sas: Option<&Owned>) {
         }
     }
     if let Some(h) = host {
-        h.end();
+        end_host(h);
     }
 }
 
-/// Starts `otherdesk screen-host` as SYSTEM in `session`, its output going
-/// to `screen-host.log`.
+fn end_host(host: Host) {
+    let session = host.session;
+    host.end();
+    put_monitors_back(session);
+}
+
+/// Turns the virtual display off if the screen host, now gone, left it on:
+/// the computer's own monitors are off meanwhile. A program in `session`
+/// does it, as the service's own has no monitors to arrange.
+fn put_monitors_back(session: u32) {
+    use super::virtual_display::{State, state, take_away};
+    let on = || matches!(state(), Ok(State::On));
+    if !on() {
+        return;
+    }
+    let done = start_in(session, "virtual-display off").map(|process| {
+        // SAFETY: a process handle this owns.
+        unsafe { WaitForSingleObject(process.0, 8_000) == WAIT_OBJECT_0 }
+    });
+    if matches!(done, Ok(true)) && !on() {
+        log("turned off the virtual display the screen host left on");
+        return;
+    }
+    // Without its device Windows goes back to the monitors by itself.
+    match take_away() {
+        Ok(()) => log("took away the virtual display the screen host left on"),
+        Err(e) => log(&format!("the virtual display is still on: {e}")),
+    }
+}
+
+/// Starts `otherdesk screen-host` in `session`.
 fn start_host(home: &Path, session: u32) -> Result<Host> {
+    let process = start_in(session, &format!("screen-host --home \"{}\"", home.display()))?;
+    Ok(Host { process, session, started: Instant::now() })
+}
+
+/// Starts this program with `args` as SYSTEM in `session`, its output going
+/// to `screen-host.log`.
+fn start_in(session: u32, args: &str) -> Result<Owned> {
     let exe = std::env::current_exe().map_err(|e| PlatformError::Os(format!("finding this program: {e}")))?;
     // Without a safe place for its log, the screen host still runs.
     let log_path = match protected_log_dir() {
@@ -764,7 +804,7 @@ fn start_host(home: &Path, session: u32) -> Result<Host> {
         .open(&log_path)
         .map_err(|e| PlatformError::Os(format!("opening {}: {e}", log_path.display())))?;
     let out_handle = HANDLE(out.as_raw_handle());
-    let mut line = wide(&format!("\"{}\" screen-host --home \"{}\"", exe.display(), home.display()));
+    let mut line = wide(&format!("\"{}\" {args}", exe.display()));
     let mut desktop = wide("winsta0\\default");
     // SAFETY: tokens and handles owned here; strings that outlive the
     // calls.
@@ -802,9 +842,9 @@ fn start_host(home: &Path, session: u32) -> Result<Host> {
             &startup,
             &mut process,
         )
-        .map_err(|e| os("starting the screen host", e))?;
+        .map_err(|e| os(&format!("starting {args}"), e))?;
         drop(Owned(process.hThread));
-        Ok(Host { process: Owned(process.hProcess), session, started: Instant::now() })
+        Ok(Owned(process.hProcess))
     }
 }
 
