@@ -94,6 +94,14 @@ pub(crate) fn follow_input_desktop_every(every: Duration) -> bool {
     due && follow_input_desktop()
 }
 
+/// Whether this thread is on the desktop with the person's windows, not
+/// that of the lock and sign-in screens or a UAC prompt.
+pub(crate) fn on_persons_desktop() -> bool {
+    // SAFETY: a handle Windows keeps for this thread.
+    let name = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.ok().and_then(desktop_name);
+    name.is_some_and(|n| n.eq_ignore_ascii_case("default"))
+}
+
 fn desktop_name(desk: HDESK) -> Option<String> {
     let mut name = [0u16; 128];
     let mut needed = 0;

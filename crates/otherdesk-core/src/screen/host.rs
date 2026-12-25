@@ -16,7 +16,7 @@ pub(super) struct FromWatcher {
     pub(super) no_scroll: AtomicBool,
     pub(super) input_at: Mutex<Option<Instant>>,
     /// Where the watcher put the pointer lately, latest last.
-    pub(super) pointer: Mutex<VecDeque<(u16, u16)>>,
+    pub(super) pointer: PointerTrail,
     /// When the watcher last moved the pointer.
     pub(super) moved_at: Mutex<Option<Instant>>,
     /// When Windows last refused the watcher's input (a program running

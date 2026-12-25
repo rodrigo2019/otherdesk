@@ -1071,8 +1071,9 @@ pub enum InputEvent {
     Shortcut(Shortcut),
 }
 
-/// Shortcuts that can't travel as keys: Windows acts on them before any
-/// program sees them, and ignores them when a program presses them.
+/// What the watcher asks for with a button because it can't travel as
+/// keys: Windows acts on most of these before any program sees them, and
+/// ignores them when a program presses them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Shortcut {
     /// Ctrl+Shift+Esc: Task Manager.
@@ -1083,11 +1084,15 @@ pub enum Shortcut {
     /// out, Task Manager), and how the sign-in screen is reached on
     /// computers that ask for it.
     CtrlAltDel,
+    /// Moves the windows on the other monitors to the one being shown. No
+    /// keys do this.
+    BringWindows,
 }
 
 impl Shortcut {
     /// Every shortcut, in the order they are offered.
-    pub const ALL: [Shortcut; 3] = [Shortcut::CtrlAltDel, Shortcut::TaskManager, Shortcut::Lock];
+    pub const ALL: [Shortcut; 4] =
+        [Shortcut::CtrlAltDel, Shortcut::TaskManager, Shortcut::Lock, Shortcut::BringWindows];
 
     /// What it does, for a button.
     pub fn name(self) -> &'static str {
@@ -1095,15 +1100,17 @@ impl Shortcut {
             Shortcut::TaskManager => "Task Manager",
             Shortcut::Lock => "Lock",
             Shortcut::CtrlAltDel => "Security",
+            Shortcut::BringWindows => "Bring windows here",
         }
     }
 
-    /// Its keys, as Windows writes them.
+    /// Its keys, as Windows writes them; none if it has none.
     pub fn keys(self) -> &'static [&'static str] {
         match self {
             Shortcut::TaskManager => &["Ctrl", "Shift", "Esc"],
             Shortcut::Lock => &["Win", "L"],
             Shortcut::CtrlAltDel => &["Ctrl", "Alt", "Del"],
+            Shortcut::BringWindows => &[],
         }
     }
 
@@ -1113,6 +1120,7 @@ impl Shortcut {
             Shortcut::TaskManager => 1,
             Shortcut::Lock => 2,
             Shortcut::CtrlAltDel => 3,
+            Shortcut::BringWindows => 4,
         }
     }
 

@@ -93,7 +93,7 @@ pub(super) fn stream(
     let mut pointer_told = None;
     // The picture changed since it was last sent.
     let mut dirty = false;
-    let mut trail = Vec::with_capacity(POINTER_TRAIL);
+    capture.pointer_put_at(&from.pointer);
     let mut monitors_told = None;
     if request.match_screen {
         capture.match_screen(request.most);
@@ -128,6 +128,7 @@ pub(super) fn stream(
             {
                 // The one left goes back to its own display mode.
                 drop(std::mem::replace(&mut capture, other));
+                capture.pointer_put_at(&from.pointer);
                 if request.match_screen {
                     capture.match_screen(request.most);
                 }
@@ -232,9 +233,6 @@ pub(super) fn stream(
             out.put(&ScreenUpdate::Monitors { showing, monitors: list })?;
             monitors_told = Some(monitors);
         }
-        trail.clear();
-        trail.extend(from.pointer.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
-        capture.pointer_put_at(&trail);
         // A fixed rate waits for a new picture until the next slot, so it
         // follows the source's own refresh; none by then is a repeat. A
         // single look per slot would alias against a source at the same

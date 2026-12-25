@@ -300,10 +300,18 @@ is, and rest against the edge for a moment. The other monitor shows, the
 pointer comes in from that side at the same height, and the drag goes on
 there; let go where you want it. As on the computer itself, it only crosses
 where a monitor touches that edge, so dragging a window to an outer edge
-still snaps it there. The same tab, shown whenever your mouse and keyboard
-work the other computer, has a button for each shortcut Windows keeps here:
-Lock (`Win+L`), Task Manager (`Ctrl+Shift+Esc`) and, with the service,
-Security (`Ctrl+Alt+Del`).
+still snaps it there. `Win+Shift+Left` and `Win+Shift+Right` also move the
+window in front to the next monitor.
+
+To have everything on the monitor you see, click **Bring windows here** in the
+tab: every window on the others moves to it, minimized and maximized ones too.
+Windows on other virtual desktops stay, and so do those of programs running as
+administrator if the other computer has no Otherdesk service. The button is
+there when that computer had more than one monitor on as you started watching.
+
+The same tab, shown whenever your mouse and keyboard work the other computer,
+has a button for each shortcut Windows keeps here: Lock (`Win+L`), Task Manager
+(`Ctrl+Shift+Esc`) and, with the service, Security (`Ctrl+Alt+Del`).
 
 Each computer decides whether paired computers may see its screen (the switch
 at the top of **Screen & streaming**; CLI: `screen on|off`) and shows who is
@@ -530,10 +538,12 @@ and refresh rate, so each of its pixels is one pixel here, with no black bars.
     monitor, to the right of theirs, and starts with only the wallpaper: the
     taskbar and new windows stay on their main one, unless Windows there is
     set to show the taskbar on all displays. Suits using both computers side
-    by side.
+    by side. **Bring windows here**, in the tab at the top, moves the windows
+    there onto it ([Choosing a monitor](#choosing-a-monitor)).
   - **Secondary** (at first): they stay on, but the virtual display is the
     main one, with the taskbar and new windows. Windows open on the others
-    stay there; change monitor to see them.
+    stay there; change monitor to see them, or move them with **Bring windows
+    here**.
   - **Off**: they turn off, and every window is on the virtual display. Suits
     being away from that computer. Its screens stay black for whoever
     is there until you leave.

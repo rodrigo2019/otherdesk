@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::keymap::scancode_of;
-use super::session;
+use super::{session, window_mover};
 use crate::input::{Held, InputEvent, InputInjector, MouseButton, Shortcut};
 use crate::screen::ScreenArea;
 use crate::{PlatformError, Result};
@@ -136,6 +136,10 @@ fn retry(owed: &mut Owed) {
 impl InputInjector for SendInputInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<()> {
         if let &InputEvent::Shortcut(shortcut) = event {
+            if shortcut == Shortcut::BringWindows {
+                session::follow_input_desktop();
+                return window_mover::bring_to(self.area.map_or((0, 0), |a| (a.x, a.y)));
+            }
             return do_shortcut(shortcut);
         }
         // Input goes to the desktop this thread is on: keep up with the
@@ -184,6 +188,9 @@ impl InputInjector for SendInputInjector {
             offered.push(Shortcut::TaskManager);
         }
         offered.push(Shortcut::Lock);
+        if window_mover::several_monitors() {
+            offered.push(Shortcut::BringWindows);
+        }
         offered
     }
 }
@@ -243,6 +250,8 @@ fn do_shortcut(shortcut: Shortcut) -> Result<()> {
     };
     match shortcut {
         Shortcut::CtrlAltDel => session::press_ctrl_alt_del(),
+        // Needs to know the monitor: `inject` does it.
+        Shortcut::BringWindows => Ok(()),
         // SYSTEM has no session of its own to lock: the person signed in
         // locks theirs.
         Shortcut::Lock if session::is_system() => {

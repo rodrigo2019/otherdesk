@@ -64,7 +64,7 @@ use windows::core::PCWSTR;
 use super::codec::{GpuFrame, video_device};
 use crate::Result;
 use crate::clipboard::os_error;
-use crate::screen::{Capture, Frame, Monitor, PointerShape, ScreenArea, VideoFrame, fit, threads};
+use crate::screen::{Capture, Frame, Monitor, PointerShape, PointerTrail, ScreenArea, VideoFrame, fit, threads};
 
 /// How often the SDR content brightness of a monitor in HDR is looked up
 /// again, in case it was changed in Settings.
@@ -160,8 +160,10 @@ pub(crate) struct DesktopCapture {
     frame: Option<Frame>,
     /// The pointer drawn on the last frame, to notice it moved.
     pointer: Option<(HCURSOR, POINT)>,
-    /// Where the watcher put the pointer lately, 0 to 65535 both ways.
-    put_at: Vec<(u16, u16)>,
+    /// Where the watcher put the pointer lately.
+    put_at: PointerTrail,
+    /// Whether Windows draws the pointer into the picture itself.
+    drawn_in: DrawnIn,
     /// Keeps the computer and its monitors on while this captures.
     _awake: Option<awake::KeepAwake>,
     /// The pointer the watcher shows, while it is left out of the picture.
@@ -281,7 +283,8 @@ impl DesktopCapture {
                 canvas: None,
                 frame: None,
                 pointer: None,
-                put_at: Vec::new(),
+                put_at: PointerTrail::default(),
+                drawn_in: DrawnIn::default(),
                 _awake: awake::KeepAwake::new(),
                 stand_in: None,
                 follows: true,
@@ -371,6 +374,7 @@ impl DesktopCapture {
             self.canvas = None;
             self.frame = None;
             self.pointer = None;
+            self.drawn_in = DrawnIn::default();
             self.composed = false;
             self.dirty = false;
             // The monitor may have changed size (its display mode did) or
@@ -464,6 +468,10 @@ impl DesktopCapture {
             }
             // Zero when only the pointer moved.
             let present = info.LastPresentTime != 0;
+            if info.LastMouseUpdateTime != 0 {
+                self.drawn_in.told(info.PointerPosition.Visible.as_bool());
+            }
+            self.drawn_in.pictures += u32::from(present);
             let copied = (|| -> windows::core::Result<()> {
                 if present {
                     let texture: ID3D11Texture2D = resource.as_ref().ok_or(E_FAIL)?.cast()?;
@@ -533,10 +541,11 @@ impl DesktopCapture {
     }
 
     /// Whether the pointer at `at` (on the desktop) is where the watcher
-    /// put it lately.
+    /// put it lately. Looks at the trail as it is now: the watcher goes on
+    /// moving it while this waits for a picture.
     fn put_there(&self, at: POINT) -> bool {
         let (x, y) = (i64::from(at.x - self.origin.x), i64::from(at.y - self.origin.y));
-        self.put_at.iter().any(|&(px, py)| {
+        self.put_at.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(px, py)| {
             // How SendInput spreads 0 to 65535 over the screen's pixels.
             let px = i64::from(px) * i64::from(self.area.width) / 65536;
             let py = i64::from(py) * i64::from(self.area.height) / 65536;
@@ -738,8 +747,14 @@ impl Capture for DesktopCapture {
         // Where the watcher put it, with a shape it has too: it shows its
         // own there, so leave it out.
         self.follows = pointer.is_some_and(|(_, at)| self.put_there(at));
-        self.stand_in = pointer.and_then(|(cursor, at)| self.put_there(at).then(|| shape_of(cursor)).flatten());
-        let pointer = if self.stand_in.is_some() { None } else { pointer };
+        let here = pointer.map(|(_, at)| (at.x - self.origin.x, at.y - self.origin.y));
+        let on_it = |&(x, y): &(i32, i32)| {
+            (0..self.area.width as i32).contains(&x) && (0..self.area.height as i32).contains(&y)
+        };
+        let drawn_in = self.drawn_in.look(here.filter(on_it));
+        // In the picture already: another, here or there, would be a second.
+        self.stand_in = pointer.filter(|_| self.follows && !drawn_in).and_then(|(cursor, _)| shape_of(cursor));
+        let pointer = pointer.filter(|_| self.stand_in.is_none() && !drawn_in);
         if !desktop_changed && (pointer == self.pointer || self.size().is_none()) {
             return Ok(false);
         }
@@ -758,8 +773,8 @@ impl Capture for DesktopCapture {
         Ok(true)
     }
 
-    fn pointer_put_at(&mut self, recent: &[(u16, u16)]) {
-        recent.clone_into(&mut self.put_at);
+    fn pointer_put_at(&mut self, trail: &PointerTrail) {
+        self.put_at = trail.clone();
     }
 
     fn match_screen(&mut self, screen: (u32, u32)) {
@@ -844,6 +859,50 @@ fn rotate(src: &[u8], dst: &mut [u8], w: usize, h: usize, rotation: DXGI_MODE_RO
             _ => i,
         };
         dst[index] = pixel;
+    }
+}
+
+/// Tells whether Windows draws the pointer into the picture itself, as it
+/// does with pointer trails on, or on a monitor (a virtual one, say) that
+/// can't show it apart. Desktop Duplication then says nothing of the
+/// pointer, however much it moves; otherwise it tells of every move.
+#[derive(Default)]
+struct DrawnIn {
+    /// Pictures that came since the last look.
+    pictures: u32,
+    /// Where the pointer was at the last look.
+    at: Option<(i32, i32)>,
+    /// Moves in a row that came with a picture and weren't told of.
+    untold: u32,
+    yes: bool,
+}
+
+impl DrawnIn {
+    /// So many aren't a move Windows is only late to tell of.
+    const SURE: u32 = 5;
+
+    /// Windows told of the pointer, and whether it shows apart from the
+    /// picture.
+    fn told(&mut self, apart: bool) {
+        self.untold = 0;
+        if apart {
+            self.yes = false;
+        }
+    }
+
+    /// The pointer is at `at` on this monitor now, if it is on it. True
+    /// while it is drawn in.
+    fn look(&mut self, at: Option<(i32, i32)>) -> bool {
+        let came = std::mem::take(&mut self.pictures) > 0;
+        let moved = at.is_some() && self.at.is_some() && at != self.at;
+        if came && moved {
+            self.untold += 1;
+            self.yes |= self.untold >= Self::SURE;
+        }
+        if came || !moved {
+            self.at = at;
+        }
+        self.yes && at.is_some()
     }
 }
 
@@ -1740,6 +1799,73 @@ mod tests {
         eprintln!("saved to {}", path.display());
     }
 
+    #[test]
+    fn a_pointer_windows_draws_is_noticed_by_its_silence() {
+        let mut drawn = DrawnIn::default();
+        // Moves, each with a picture, that Windows tells of.
+        for x in 0..10 {
+            drawn.pictures += 1;
+            drawn.told(true);
+            assert!(!drawn.look(Some((x, 0))));
+        }
+        // One it is late to tell of, and pictures with the pointer still.
+        for _ in 0..10 {
+            drawn.pictures += 1;
+            assert!(!drawn.look(Some((10, 0))));
+        }
+        // Moves on another monitor say nothing of this one.
+        for _ in 0..10 {
+            drawn.pictures += 1;
+            assert!(!drawn.look(None));
+        }
+        drawn.told(false);
+        let seen: Vec<bool> = (0..7)
+            .map(|x| {
+                drawn.pictures += 1;
+                drawn.look(Some((x, 0)))
+            })
+            .collect();
+        assert_eq!(seen, [false, false, false, false, false, true, true]);
+        // Still or away, then shown apart again.
+        assert!(drawn.look(Some((6, 0))) && !drawn.look(None) && drawn.look(Some((6, 0))));
+        drawn.told(true);
+        assert!(!drawn.look(Some((7, 0))));
+    }
+
+    /// With pointer trails on Windows draws the pointer itself: the watcher
+    /// must not be given another. Moves the pointer, and puts both back.
+    /// Ignored by default: `cargo test -p otherdesk-platform -- --ignored
+    /// windows_draws`.
+    #[test]
+    #[ignore]
+    fn a_pointer_windows_draws_is_not_drawn_again() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, SPI_GETMOUSETRAILS, SPI_SETMOUSETRAILS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursorPos,
+            SystemParametersInfoW,
+        };
+        let once = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+        let (mut was, mut trails) = (POINT::default(), 0i32);
+        let mut seen = Vec::new();
+        // SAFETY: valid out-pointers; the setting isn't saved, and is put back.
+        unsafe {
+            GetCursorPos(&mut was).unwrap();
+            SystemParametersInfoW(SPI_GETMOUSETRAILS, 0, Some((&raw mut trails).cast()), once).unwrap();
+            for on in [5, 0] {
+                let _ = SystemParametersInfoW(SPI_SETMOUSETRAILS, on, None, once);
+                let mut capture = DesktopCapture::new(None).unwrap();
+                for i in 0..30 {
+                    let _ = SetCursorPos(400 + i * 10, 400);
+                    let _ = capture.next(Duration::from_millis(16));
+                }
+                let shown = capture.pointer.is_some() || capture.stand_in.is_some();
+                seen.push((capture.drawn_in.yes, capture.drawn_in.yes && shown));
+            }
+            let _ = SystemParametersInfoW(SPI_SETMOUSETRAILS, trails as u32, None, once);
+            let _ = SetCursorPos(was.x, was.y);
+        }
+        assert_eq!(seen, [(true, false), (false, false)]);
+    }
+
     /// Puts the pointer somewhere as a watcher would, then puts it back.
     /// Ignored by default: `cargo test -p otherdesk-platform -- --ignored
     /// our_pointer`.
@@ -1755,7 +1881,10 @@ mod tests {
         let at = (20000, 20000);
         let mut injector = super::super::input::SendInputInjector::default();
         injector.inject(&InputEvent::MouseTo { x: at.0, y: at.1 }).unwrap();
-        capture.pointer_put_at(&[at]);
+        let trail = PointerTrail::default();
+        capture.pointer_put_at(&trail);
+        // After it was handed over, as when a watcher moves it meanwhile.
+        trail.lock().unwrap().push_back(at);
         let start = Instant::now();
         let mut shape = None;
         while shape.is_none() && start.elapsed() < Duration::from_secs(2) {
@@ -1763,7 +1892,7 @@ mod tests {
             shape = capture.stand_in_pointer();
         }
         // Somewhere else: in the picture again.
-        capture.pointer_put_at(&[(40000, 40000)]);
+        *trail.lock().unwrap() = [(40000, 40000)].into();
         capture.next(Duration::from_millis(50)).unwrap();
         let after = capture.stand_in_pointer();
         // SAFETY: putting the pointer back.
