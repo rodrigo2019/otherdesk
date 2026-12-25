@@ -709,7 +709,8 @@ impl KeyLabel {
     fn width(&self, scale: f32) -> f32 {
         let caps: i32 = self.caps.iter().map(|c| c.width).sum();
         let gaps = (KEYCAP_GAP * scale).round() * (self.caps.len() as f32 - 1.0).max(0.0);
-        (2.0 * KEY_PAD_X * scale).round() + self.name.width as f32 + (KEY_NAME_GAP * scale).round() + caps as f32 + gaps
+        let apart = if self.caps.is_empty() { 0.0 } else { (KEY_NAME_GAP * scale).round() };
+        (2.0 * KEY_PAD_X * scale).round() + self.name.width as f32 + apart + caps as f32 + gaps
     }
 }
 
