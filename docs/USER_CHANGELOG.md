@@ -6,6 +6,22 @@ under **This computer**.
 
 ---
 
+## Version 0.8.1 - December 25, 2026
+
+### One mouse pointer, not two
+
+A second pointer could show on the other computer's screen, trailing behind yours. Now only one shows. The fix works on the computer you are watching, so update that one.
+
+### Bring your windows to the screen you see
+
+When the other computer has more than one monitor on, the tab at the top of its picture has a new button, **Bring windows here**. It moves the windows from the other monitors to the one you are watching, minimized and maximized ones too.
+
+- It is handy with **Virtual display**, which can start empty.
+- Update both computers to see the button.
+- To move just one window, drag it to the edge of the picture where the other monitor is and hold it there for a moment.
+
+---
+
 ## Version 0.8.0 - December 24, 2026
 
 ### Sharp, even when the other monitor is smaller

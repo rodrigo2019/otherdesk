@@ -9,6 +9,17 @@ What people using the app see of each version is in
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-25
+
+### Added
+
+- **Bring windows here**, in the tab at the top of the picture when the other computer has more than one monitor on: moves the windows on its other monitors, minimized and maximized ones too, to the one shown, such as a virtual display that starts empty.
+
+### Fixed
+
+- A second pointer no longer shows beside yours, trailing behind it. The other computer took moves that came while it waited for the next picture for someone else's and drew its pointer into the picture, all the time at a fixed frame rate.
+- The same where Windows draws the pointer into the picture itself, such as with pointer trails on or on a monitor that can't show it apart: only that one shows.
+
 ## [0.8.0] - 2026-12-24
 
 ### Added
@@ -258,7 +269,8 @@ What people using the app see of each version is in
 - `scripts/release.ps1` publishes the version as a GitHub release from this computer, with both setups, their SHA-256 and that version's What's New as its notes.
 - The app shows its version under This computer, and What's New shows what changed once after an update.
 
-[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/rodrigo2019/otherdesk/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/rodrigo2019/otherdesk/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/rodrigo2019/otherdesk/compare/v0.6.1...v0.6.2

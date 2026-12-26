@@ -180,10 +180,12 @@ pub trait Capture: Send {
     /// Where the computer watching put the pointer lately (0 to 65535
     /// across the screen both ways). While it is still there, and has a
     /// standard shape, it is left out of the picture: the watcher shows its
-    /// own, which moves without the video's delay.
-    fn pointer_put_at(&mut self, _recent: &[(u16, u16)]) {}
+    /// own, which moves without the video's delay. The trail goes on
+    /// growing while [`Capture::next`] waits, so it is looked at each time.
+    fn pointer_put_at(&mut self, _trail: &PointerTrail) {}
     /// The pointer the watcher should show over the picture: `None` while
-    /// the real one is in the picture, or hidden.
+    /// the real one is in the picture (Windows may draw it there itself),
+    /// or hidden.
     fn stand_in_pointer(&self) -> Option<PointerShape> {
         None
     }
@@ -257,6 +259,11 @@ pub fn crossing(monitors: &[Monitor], showing: usize, at: (i32, i32), size: (i32
         Some((to, landing))
     })
 }
+
+/// Where the computer watching put the pointer lately (0 to 65535 across
+/// the screen both ways), latest last: shared by who moves it and who
+/// captures it.
+pub type PointerTrail = Arc<Mutex<VecDeque<(u16, u16)>>>;
 
 /// A monitor's place on this computer's desktop, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

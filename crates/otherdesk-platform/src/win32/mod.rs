@@ -22,6 +22,7 @@ pub(crate) mod stats;
 pub(crate) mod viewer;
 pub(crate) mod virtual_display;
 mod virtual_files;
+mod window_mover;
 pub(crate) mod winfsp;
 
 use std::borrow::Cow;

@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use otherdesk_platform::scroll;
 use otherdesk_platform::{
     Capture, Decoder, DesktopId, Desktops, Encoder, Frame, HeldDisplay, InputEvent, InputInjector, Monitor,
-    PlatformError, PointerShape, Rate, SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture, SoundDecoder,
-    SoundEncoder, SoundPlayer, VideoCodec, VideoFormat, VideoFrame, VideoOptions, Viewer, video_size,
+    PlatformError, PointerShape, PointerTrail, Rate, SOUND_FRAME, ScreenArea, Screens, Signal, SoundCapture,
+    SoundDecoder, SoundEncoder, SoundPlayer, VideoCodec, VideoFormat, VideoFrame, VideoOptions, Viewer, video_size,
 };
 use otherdesk_proto::{
     Acceleration, Adaptive, Engine, Fallback, FrameFeedback, Message, PROTOCOL_VERSION, SCREEN_PORT, ScreenUpdate,
@@ -1510,6 +1510,72 @@ mod tests {
         }
         fn frame(&self) -> Option<&Frame> {
             Some(&self.0)
+        }
+    }
+
+    /// A still screen that, each time it waits for a picture, says so and
+    /// waits for the watcher to move the pointer; then says whether it
+    /// knows of that move.
+    struct MovedMeanwhile {
+        trail: PointerTrail,
+        waiting: mpsc::Sender<Option<bool>>,
+        moved: mpsc::Receiver<(u16, u16)>,
+    }
+
+    impl Capture for MovedMeanwhile {
+        fn next(&mut self, _: Duration) -> otherdesk_platform::Result<bool> {
+            let _ = self.waiting.send(None);
+            if let Ok(to) = self.moved.recv() {
+                let _ = self.waiting.send(Some(self.trail.lock().unwrap().contains(&to)));
+            }
+            Ok(false)
+        }
+        fn frame(&self) -> Option<&Frame> {
+            None
+        }
+        fn pointer_put_at(&mut self, trail: &PointerTrail) {
+            self.trail = trail.clone();
+        }
+    }
+
+    struct MovedScreens(MemoryScreens, Mutex<Option<MovedMeanwhile>>);
+
+    impl Screens for MovedScreens {
+        fn capture(&self, _: Option<usize>) -> otherdesk_platform::Result<Box<dyn Capture>> {
+            Ok(Box::new(self.1.lock().unwrap().take().expect("one capture")))
+        }
+        fn encoder(&self, w: u32, h: u32, options: &VideoOptions) -> otherdesk_platform::Result<Box<dyn Encoder>> {
+            self.0.encoder(w, h, options)
+        }
+        fn decoder(&self, format: VideoFormat) -> otherdesk_platform::Result<Box<dyn Decoder>> {
+            self.0.decoder(format)
+        }
+        fn viewer(&self, title: &str, desktop: Option<&DesktopId>) -> otherdesk_platform::Result<Arc<dyn Viewer>> {
+            self.0.viewer(title, desktop)
+        }
+        fn injector(&self) -> otherdesk_platform::Result<Box<dyn otherdesk_platform::InputInjector>> {
+            self.0.injector()
+        }
+    }
+
+    /// Otherwise the pointer it moved is taken for someone else's, and
+    /// shows a second time, in the picture.
+    #[test]
+    fn a_move_that_comes_while_waiting_for_a_picture_is_the_watchers() {
+        use otherdesk_proto::FrameRate;
+        for fps in [FrameRate::Auto, FrameRate::Fps120] {
+            let (waiting, told) = mpsc::channel();
+            let (moves, moved) = mpsc::channel();
+            let capture = MovedMeanwhile { trail: PointerTrail::default(), waiting, moved };
+            let screens = Arc::new(MovedScreens(MemoryScreens::new(), Mutex::new(Some(capture))));
+            let (from, _updates) = streamed(screens, request(StreamQuality::Max, fps), FrameFeedback::default());
+            for x in 0..20 {
+                assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok(None));
+                from.pointer.lock().unwrap().push_back((x, 7));
+                moves.send((x, 7)).unwrap();
+                assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok(Some(true)), "{fps:?}, move {x}");
+            }
+            from.end();
         }
     }
 
